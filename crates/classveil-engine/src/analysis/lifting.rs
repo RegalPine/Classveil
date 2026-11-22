@@ -590,7 +590,7 @@ impl Lifter<'_> {
         let (constant, ty) = match opcode {
             0x01 => (IrConstant::Null, VerificationType::Null),
             0x02..=0x08 => (
-                IrConstant::Int(i32::from(opcode) - 2),
+                IrConstant::Int(i32::from(opcode) - 3),
                 VerificationType::Integer,
             ),
             0x09..=0x0A => (

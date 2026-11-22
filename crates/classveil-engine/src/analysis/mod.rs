@@ -14,6 +14,7 @@
 
 pub mod cfg;
 pub mod cfg_builder;
+pub mod dataflow;
 pub mod defuse;
 pub mod diagnostics;
 pub mod dominance;
