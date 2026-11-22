@@ -127,7 +127,7 @@ impl AnalysisStage {
 }
 
 /// Location context attached to analysis diagnostics (JRX-M3-001 §13.2).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AnalysisDiagnosticContext<'a> {
     /// Method label `Class.name:descriptor`.
     pub method: Option<&'a str>,

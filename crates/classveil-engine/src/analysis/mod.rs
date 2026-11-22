@@ -13,12 +13,15 @@
 //! Unknown / Failed / Skipped (JRX-M3-001 §9).
 
 pub mod cfg;
+pub mod cfg_builder;
 pub mod diagnostics;
 pub mod error;
 pub mod limits;
 
 use serde::Serialize;
 
+pub use cfg::ControlFlowGraph;
+pub use cfg_builder::build_cfg;
 pub use diagnostics::{AnalysisDiagnosticContext, AnalysisStage, codes};
 pub use error::AnalysisError;
 pub use limits::{AnalysisBudget, AnalysisLimits, CancellationToken};
