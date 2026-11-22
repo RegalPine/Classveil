@@ -5,3 +5,7 @@
 //! implementations or operating-system APIs (JRX-TECH-003).
 
 #![forbid(unsafe_code)]
+
+pub mod error;
+
+pub use error::DomainError;

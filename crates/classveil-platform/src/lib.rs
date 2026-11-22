@@ -5,3 +5,7 @@
 //! (JRX-TECH-003, WF-008).
 
 #![forbid(unsafe_code)]
+
+pub mod error;
+
+pub use error::PlatformError;

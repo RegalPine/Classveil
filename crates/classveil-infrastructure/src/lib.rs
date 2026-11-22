@@ -6,3 +6,7 @@
 //! module is the single composition entry used by CLI and Desktop.
 
 #![forbid(unsafe_code)]
+
+pub mod error;
+
+pub use error::InfrastructureError;

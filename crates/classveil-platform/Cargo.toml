@@ -7,6 +7,7 @@ license.workspace = true
 description = "Classveil platform abstraction for operating-system capabilities"
 
 [dependencies]
+thiserror.workspace = true
 
 [lints]
 workspace = true

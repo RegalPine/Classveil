@@ -24,6 +24,9 @@ classveil-application = { path = "crates/classveil-application", version = "0.1.
 classveil-infrastructure = { path = "crates/classveil-infrastructure", version = "0.1.0" }
 classveil-platform = { path = "crates/classveil-platform", version = "0.1.0" }
 
+# Error handling (WF-005).
+thiserror = "2"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

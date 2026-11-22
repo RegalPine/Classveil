@@ -10,6 +10,7 @@ description = "Classveil infrastructure adapters: persistence, storage, logging"
 classveil-application.workspace = true
 classveil-domain.workspace = true
 classveil-platform.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

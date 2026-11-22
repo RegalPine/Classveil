@@ -6,3 +6,7 @@
 //! platform crates (JRX-TECH-003).
 
 #![forbid(unsafe_code)]
+
+pub mod error;
+
+pub use error::EngineError;

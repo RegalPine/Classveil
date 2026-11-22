@@ -9,6 +9,7 @@ description = "Classveil application services, use cases and task coordination"
 [dependencies]
 classveil-domain.workspace = true
 classveil-engine.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
