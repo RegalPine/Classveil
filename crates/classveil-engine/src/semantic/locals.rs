@@ -61,6 +61,15 @@ impl LocalVariableState {
         &self.slots
     }
 
+    /// Direct slot placement for frame construction (merge, StackMap
+    /// restoration). Bypasses overwrite invalidation, which applies to
+    /// instruction writes only; callers must keep pair invariants.
+    pub(crate) fn set_slot_raw(&mut self, index: u16, slot: LocalVariableSlot) {
+        if let Ok(position) = self.check_index(index) {
+            self.slots[position] = slot;
+        }
+    }
+
     fn check_index(&self, index: u16) -> Result<usize, SemanticError> {
         if index >= self.max_locals {
             return Err(SemanticError::LocalIndexOutOfRange {
