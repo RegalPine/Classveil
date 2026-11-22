@@ -123,6 +123,38 @@
 
 SemanticError 其余变体与诊断码同表映射（StackUnderflow→STACK-001、StackOverflow→STACK-002、StackCategoryMismatch→STACK-003、StackTypeMismatch→STACK-004、LocalIndexOutOfRange→LOCAL-001、LocalTypeMismatch→LOCAL-002、UnusableLocal→LOCAL-003、LocalInvariantViolation→LOCAL-004、TypeMismatch→TYPE-001、InvalidOperand→INST-001、VersionConstraint→INST-002、UndefinedOpcode→INST-003、InvalidFrame→FRAME-001、StackMapOffset→STACKMAP-001、StackMapStructure→STACKMAP-002、StackMapType→STACKMAP-003、StackMapMismatch→STACKMAP-004、StackMapMissing→STACKMAP-005、Unsupported→UNS-001、MetadataMissing→META-001）。
 
+### Engine / IR & Analysis 诊断（M3，CV-ANL-*，JRX-M3-001 §13 分类，M3 计划冻结决策 3）
+
+复用统一 ClassDiagnostic 双轨体系：结构/不变量违反 → Error；能力边界/元数据缺失 → Warning（不得伪装成非法或自动 Complete）；致命内部错误 → AnalysisError（CV-ANL-INT-*，From 到 EngineError）。诊断定位经 code_offset（字节码偏移）+ context（stage/method/block）。
+
+| 编码 | 含义 |
+|---|---|
+| CV-ANL-CFG-001 | 非法控制流目标（非指令边界/越界） |
+| CV-ANL-CFG-002 | 块划分不变量违反 |
+| CV-ANL-CFG-003 | handler 保护区间不变量违反 |
+| CV-ANL-CFG-004 | 异常边构建失败 |
+| CV-ANL-DOM-001 | 支配关系不变量违反 |
+| CV-ANL-DOM-002 | Post-Dominance 不可判定（无正常出口） |
+| CV-ANL-LOOP-001 | 检测到不可归约控制流 |
+| CV-ANL-LOOP-002 | 循环结构不变量违反 |
+| CV-ANL-IR-001 | IR 结构非法（悬空引用/坏形态） |
+| CV-ANL-LIFT-001 | 指令无法安全提升 |
+| CV-ANL-LIFT-002 | 不支持的提升语义（jsr/ret） |
+| CV-ANL-SSA-001 | SSA 构建失败 |
+| CV-ANL-SSA-002 | Phi 放置不变量违反 |
+| CV-ANL-DEFUSE-001 | Def-Use 链不变量违反 |
+| CV-ANL-DF-001 | 定点分析未在预算内收敛 |
+| CV-ANL-DF-002 | 格运算约束违反 |
+| CV-ANL-TYPE-001 | 类型信息无法可靠传播 |
+| CV-ANL-TYPE-002 | 类型结论置信度不足 |
+| CV-ANL-ORCH-001 | 阶段失败，下游隔离 |
+| CV-ANL-ORCH-002 | 阶段依赖顺序错误 |
+| CV-ANL-RES-001 | 分析资源预算耗尽（保留 Partial） |
+| CV-ANL-CANCEL-001 | 阶段边界取消 |
+| CV-ANL-INT-001 | 内部一致性错误（绝不应触发） |
+
+AnalysisError 变体与诊断码同表映射（InputNotReady→ORCH-002、ResourceLimitExceeded→RES-001、Cancelled→CANCEL-001、Unsupported→LIFT-002、MetadataMissing→TYPE-001、InvalidControlFlowTarget→CFG-001、InvariantViolation→CFG-002、NonConvergence→DF-001、Internal→INT-001）。
+
 ## Application（classveil-application）
 
 | 编码 | 变体 | 含义 |
