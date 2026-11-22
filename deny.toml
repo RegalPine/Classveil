@@ -23,6 +23,13 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.8
+# Reviewed per-crate exception: option-ext (via directories/dirs-sys) is
+# MPL-2.0, a file-level copyleft license. Used unmodified as a library;
+# source remains available via crates.io. Recorded in the dependency
+# registry. Do not generalize MPL-2.0 to the global allowlist.
+exceptions = [
+    { name = "option-ext", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

@@ -9,12 +9,14 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    let _logging_guard =
-        classveil_infrastructure::init_logging(&classveil_infrastructure::LoggingConfig::default())
-            .inspect_err(|error| {
-                eprintln!("classveil: logging initialization failed ({error})");
-            })
-            .ok();
+    // Composition root: the same bootstrap entry as the CLI.
+    let _context = classveil_infrastructure::ApplicationContext::init(
+        classveil_infrastructure::LoggingConfig::default(),
+    )
+    .inspect_err(|error| {
+        eprintln!("classveil: startup failed ({error})");
+    })
+    .ok();
 
     tracing::info!(
         event_category = "application",

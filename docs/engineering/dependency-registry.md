@@ -33,6 +33,7 @@
 | 许可证 | 涉及 Crate | 理由 | 审批 |
 |---|---|---|---|
 | Unicode-3.0 | unicode-ident（thiserror → proc-macro2/syn 传递依赖） | Unicode 数据文件的宽松许可，仅覆盖标识符数据表，不影响产品分发义务；Rust 生态标准组件 | M0 计划批准（WF-005 引入时审查） |
+| MPL-2.0 | option-ext（directories → dirs-sys 传递依赖） | 文件级弱 copyleft：以未修改库形式使用，不传染产品其余部分；MPL 覆盖源码经 crates.io 公开可得，满足提供义务；deny.toml 按 crate 限定例外，未全局放行 | M0 实施评审（WF-008） |
 
 ## 审计记录
 
