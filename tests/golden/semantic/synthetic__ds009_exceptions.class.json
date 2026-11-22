@@ -1,0 +1,56 @@
+{
+  "class_name": "Ds009Exceptions",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds009Exceptions",
+      "diagnostics": [],
+      "method_name": "Ds009Exceptions.throw:()V",
+      "statistics": {
+        "frames_propagated": 8,
+        "instructions_evaluated": 8,
+        "propagation_steps": 8,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    }
+  ],
+  "status": "Passed"
+}

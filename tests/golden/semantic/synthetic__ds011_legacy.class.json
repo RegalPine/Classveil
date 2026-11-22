@@ -1,0 +1,124 @@
+{
+  "class_name": "Ds011Legacy",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-UNS-001",
+              "code_offset": 0,
+              "context": "Ds011Legacy.legacy:()V",
+              "message": "unsupported semantics: legacy subroutine (jsr)",
+              "severity": "Warning"
+            },
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-UNS-001",
+              "code_offset": 5,
+              "context": "Ds011Legacy.legacy:()V",
+              "message": "unsupported semantics: legacy subroutine (ret)",
+              "severity": "Warning"
+            }
+          ],
+          "name": "instructions",
+          "status": "Unsupported"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-UNS-001",
+              "code_offset": 0,
+              "context": "Ds011Legacy.legacy:()V",
+              "message": "unsupported semantics: legacy subroutine semantics (jsr)",
+              "severity": "Warning"
+            }
+          ],
+          "name": "evaluation",
+          "status": "Unsupported"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-UNS-001",
+              "code_offset": null,
+              "context": "Ds011Legacy.legacy:()V",
+              "message": "major 50 without StackMapTable: legacy inference unsupported, derivation only",
+              "severity": "Info"
+            }
+          ],
+          "name": "stackmap",
+          "status": "Incomplete"
+        }
+      ],
+      "class_name": "Ds011Legacy",
+      "diagnostics": [
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-UNS-001",
+          "code_offset": 0,
+          "context": "Ds011Legacy.legacy:()V",
+          "message": "unsupported semantics: legacy subroutine (jsr)",
+          "severity": "Warning"
+        },
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-UNS-001",
+          "code_offset": 5,
+          "context": "Ds011Legacy.legacy:()V",
+          "message": "unsupported semantics: legacy subroutine (ret)",
+          "severity": "Warning"
+        },
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-UNS-001",
+          "code_offset": 0,
+          "context": "Ds011Legacy.legacy:()V",
+          "message": "unsupported semantics: legacy subroutine semantics (jsr)",
+          "severity": "Warning"
+        },
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-UNS-001",
+          "code_offset": null,
+          "context": "Ds011Legacy.legacy:()V",
+          "message": "major 50 without StackMapTable: legacy inference unsupported, derivation only",
+          "severity": "Info"
+        }
+      ],
+      "method_name": "Ds011Legacy.legacy:()V",
+      "statistics": {
+        "frames_propagated": 1,
+        "instructions_evaluated": 0,
+        "propagation_steps": 1,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Unsupported"
+    }
+  ],
+  "status": "Unsupported"
+}

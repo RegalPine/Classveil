@@ -1,0 +1,74 @@
+{
+  "class_name": "InvTypeMismatch",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-STACK-004",
+              "code_offset": 1,
+              "context": "InvTypeMismatch.bad:()I",
+              "message": "stack type mismatch: expected Exact(Integer), found float (ireturn)",
+              "severity": "Error"
+            }
+          ],
+          "name": "evaluation",
+          "status": "Failed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "InvTypeMismatch",
+      "diagnostics": [
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-STACK-004",
+          "code_offset": 1,
+          "context": "InvTypeMismatch.bad:()I",
+          "message": "stack type mismatch: expected Exact(Integer), found float (ireturn)",
+          "severity": "Error"
+        }
+      ],
+      "method_name": "InvTypeMismatch.bad:()I",
+      "statistics": {
+        "frames_propagated": 2,
+        "instructions_evaluated": 1,
+        "propagation_steps": 2,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Failed"
+    }
+  ],
+  "status": "Failed"
+}

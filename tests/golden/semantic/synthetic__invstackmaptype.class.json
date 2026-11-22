@@ -1,0 +1,74 @@
+{
+  "class_name": "InvStackmapType",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [
+            {
+              "byte_offset": null,
+              "code": "CV-SEM-STACKMAP-004",
+              "code_offset": 4,
+              "context": "InvStackmapType.bad:()V",
+              "message": "stack map frame incompatible with derived state: declared frame at 4 rejects derived state",
+              "severity": "Error"
+            }
+          ],
+          "name": "stackmap",
+          "status": "Failed"
+        }
+      ],
+      "class_name": "InvStackmapType",
+      "diagnostics": [
+        {
+          "byte_offset": null,
+          "code": "CV-SEM-STACKMAP-004",
+          "code_offset": 4,
+          "context": "InvStackmapType.bad:()V",
+          "message": "stack map frame incompatible with derived state: declared frame at 4 rejects derived state",
+          "severity": "Error"
+        }
+      ],
+      "method_name": "InvStackmapType.bad:()V",
+      "statistics": {
+        "frames_propagated": 3,
+        "instructions_evaluated": 3,
+        "propagation_steps": 3,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Failed"
+    }
+  ],
+  "status": "Failed"
+}

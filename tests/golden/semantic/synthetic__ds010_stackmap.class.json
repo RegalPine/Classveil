@@ -1,0 +1,350 @@
+{
+  "class_name": "Ds010StackMap",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_same:(I)V",
+      "statistics": {
+        "frames_propagated": 2,
+        "instructions_evaluated": 2,
+        "propagation_steps": 2,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_sl1:()V",
+      "statistics": {
+        "frames_propagated": 4,
+        "instructions_evaluated": 4,
+        "propagation_steps": 4,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_ext:()V",
+      "statistics": {
+        "frames_propagated": 4,
+        "instructions_evaluated": 4,
+        "propagation_steps": 4,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_chop:(IJ)V",
+      "statistics": {
+        "frames_propagated": 2,
+        "instructions_evaluated": 2,
+        "propagation_steps": 2,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_append:(I)V",
+      "statistics": {
+        "frames_propagated": 4,
+        "instructions_evaluated": 4,
+        "propagation_steps": 4,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_full:()V",
+      "statistics": {
+        "frames_propagated": 6,
+        "instructions_evaluated": 6,
+        "propagation_steps": 6,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds010StackMap",
+      "diagnostics": [],
+      "method_name": "Ds010StackMap.m_same_ext:()V",
+      "statistics": {
+        "frames_propagated": 2,
+        "instructions_evaluated": 2,
+        "propagation_steps": 2,
+        "stack_map_frames_compared": 1
+      },
+      "status": "Passed"
+    }
+  ],
+  "status": "Passed"
+}

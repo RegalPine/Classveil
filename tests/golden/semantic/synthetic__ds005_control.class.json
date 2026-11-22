@@ -1,0 +1,105 @@
+{
+  "class_name": "Ds005Control",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds005Control",
+      "diagnostics": [],
+      "method_name": "Ds005Control.branch:()I",
+      "statistics": {
+        "frames_propagated": 6,
+        "instructions_evaluated": 6,
+        "propagation_steps": 6,
+        "stack_map_frames_compared": 2
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "Ds005Control",
+      "diagnostics": [],
+      "method_name": "Ds005Control.switch:()I",
+      "statistics": {
+        "frames_propagated": 6,
+        "instructions_evaluated": 6,
+        "propagation_steps": 6,
+        "stack_map_frames_compared": 2
+      },
+      "status": "Passed"
+    }
+  ],
+  "status": "Passed"
+}

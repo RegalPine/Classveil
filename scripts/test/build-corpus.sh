@@ -21,3 +21,11 @@ mkdir -p tests/corpus/java8 tests/corpus/java8-nodebug
 
 python3 scripts/test/gen-synthetic-corpus.py finalize
 echo "corpus ready: tests/corpus/manifest.json"
+
+# M2 semantic corpus (JRX-M2-010 §4). Independent of the M1 manifest:
+# synthetic DS-001..012 samples plus dedicated javac semantic fixtures.
+python3 scripts/test/gen-m2-corpus.py generate
+mkdir -p tests/corpus/m2/java8
+"$JAVAC" -g -encoding UTF-8 -d tests/corpus/m2/java8 tests/fixtures/java-src/m2/*.java
+python3 scripts/test/gen-m2-corpus.py finalize
+echo "m2 corpus ready: tests/corpus/m2/manifest.json"

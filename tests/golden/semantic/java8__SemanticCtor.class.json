@@ -1,0 +1,203 @@
+{
+  "class_name": "SemanticCtor",
+  "diagnostics": [],
+  "methods": [
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "SemanticCtor",
+      "diagnostics": [],
+      "method_name": "SemanticCtor.<init>:()V",
+      "statistics": {
+        "frames_propagated": 5,
+        "instructions_evaluated": 5,
+        "propagation_steps": 5,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "SemanticCtor",
+      "diagnostics": [],
+      "method_name": "SemanticCtor.<init>:(ILjava/lang/String;)V",
+      "statistics": {
+        "frames_propagated": 9,
+        "instructions_evaluated": 9,
+        "propagation_steps": 9,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "SemanticCtor",
+      "diagnostics": [],
+      "method_name": "SemanticCtor.value:()I",
+      "statistics": {
+        "frames_propagated": 3,
+        "instructions_evaluated": 3,
+        "propagation_steps": 3,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Passed"
+    },
+    {
+      "checks": [
+        {
+          "diagnostics": [],
+          "name": "metadata",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "instructions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "initial_frame",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "evaluation",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "transitions",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "exception_state",
+          "status": "Passed"
+        },
+        {
+          "diagnostics": [],
+          "name": "stackmap",
+          "status": "Passed"
+        }
+      ],
+      "class_name": "SemanticCtor",
+      "diagnostics": [],
+      "method_name": "SemanticCtor.label:()Ljava/lang/String;",
+      "statistics": {
+        "frames_propagated": 3,
+        "instructions_evaluated": 3,
+        "propagation_steps": 3,
+        "stack_map_frames_compared": 0
+      },
+      "status": "Passed"
+    }
+  ],
+  "status": "Passed"
+}
