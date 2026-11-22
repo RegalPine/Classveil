@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/classveil-domain",
+    "crates/classveil-engine",
+    "crates/classveil-application",
+    "crates/classveil-infrastructure",
+    "crates/classveil-platform",
+    "apps/classveil-cli",
+    "apps/classveil-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates (JRX-TECH-002 frozen structure).
+classveil-domain = { path = "crates/classveil-domain" }
+classveil-engine = { path = "crates/classveil-engine" }
+classveil-application = { path = "crates/classveil-application" }
+classveil-infrastructure = { path = "crates/classveil-infrastructure" }
+classveil-platform = { path = "crates/classveil-platform" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,18 @@
+[package]
+name = "classveil-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Classveil desktop workbench"
+
+[[bin]]
+name = "classveil-desktop"
+path = "src/main.rs"
+
+[dependencies]
+classveil-application.workspace = true
+classveil-infrastructure.workspace = true
+
+[lints]
+workspace = true

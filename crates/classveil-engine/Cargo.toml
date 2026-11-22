@@ -1,0 +1,12 @@
+[package]
+name = "classveil-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Classveil core engine for Java class analysis and source recovery"
+
+[dependencies]
+
+[lints]
+workspace = true

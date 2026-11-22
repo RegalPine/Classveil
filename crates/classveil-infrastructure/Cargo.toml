@@ -1,0 +1,15 @@
+[package]
+name = "classveil-infrastructure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Classveil infrastructure adapters: persistence, storage, logging"
+
+[dependencies]
+classveil-application.workspace = true
+classveil-domain.workspace = true
+classveil-platform.workspace = true
+
+[lints]
+workspace = true

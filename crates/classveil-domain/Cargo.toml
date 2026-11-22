@@ -1,0 +1,12 @@
+[package]
+name = "classveil-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Classveil domain concepts, invariants and domain-level abstractions"
+
+[dependencies]
+
+[lints]
+workspace = true

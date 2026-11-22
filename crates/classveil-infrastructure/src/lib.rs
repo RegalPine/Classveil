@@ -1,0 +1,8 @@
+//! Classveil Infrastructure
+//!
+//! Contains infrastructure adapters and external resource integrations.
+//! Implements ports defined by Application and uses Platform for
+//! operating-system capabilities (JRX-TECH-003). The public `bootstrap`
+//! module is the single composition entry used by CLI and Desktop.
+
+#![forbid(unsafe_code)]
