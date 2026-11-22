@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -26,6 +26,14 @@ classveil-platform = { path = "crates/classveil-platform", version = "0.1.0" }
 
 # Error handling (WF-005).
 thiserror = "2"
+
+# Logging and diagnostics (WF-006).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+# Development / testing.
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

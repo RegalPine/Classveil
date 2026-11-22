@@ -39,3 +39,9 @@
 | 日期 | 命令 | 结果 |
 |---|---|---|
 | 2026-11-22 | cargo deny check / cargo audit | 见 m0-acceptance-report.md |
+
+## 安全修复记录
+
+| 日期 | 公告 | 受影响 Crate | 处理 |
+|---|---|---|---|
+| 2026-11-22 | RUSTSEC-2026-0009（中危 DoS） | time 0.3.45（tracing-appender 传递依赖） | 升级 time → 0.3.55；修复版要求 Rust 1.88，经评审 MSRV 1.85 → 1.88（见 toolchain.md 变更记录）；复扫零漏洞 |

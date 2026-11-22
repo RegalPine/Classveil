@@ -8,7 +8,7 @@
 |---|---|---|
 | Toolchain | 1.99.1（stable，2026-10-13 构建，本地验证通过） | `rust-toolchain.toml` |
 | Edition | 2024 | 根 `Cargo.toml` `[workspace.package]` |
-| MSRV | 1.85 | 根 `Cargo.toml` `rust-version` + `clippy.toml` |
+| MSRV | 1.88（初始 1.85，因 time 安全修复提升，见变更记录） | 根 `Cargo.toml` `rust-version` + `clippy.toml` |
 | 组件 | rustfmt、clippy（profile minimal） | `rust-toolchain.toml` |
 | Nightly/Beta | 禁止用于正式构建 | — |
 
@@ -41,13 +41,13 @@ IDE 必须使用工程 Toolchain（rust-analyzer 跟随 rust-toolchain.toml）�
 ## CI 一致性
 
 - CI 唯一版本来源为仓库 `rust-toolchain.toml`（`rustup show` 自动安装）。
-- MSRV 检查独立 Job：`cargo +1.85.0 check --workspace --locked`。
+- MSRV 检查独立 Job：`cargo +1.88.0 check --workspace --locked`。
 - 禁止 Workflow 中另行指定浮动 stable/nightly。
 
 ## MSRV 治理
 
 - 所有 Workspace Crate 统一继承 MSRV。
-- 引入新依赖必须核查其 MSRV；依赖不兼容 1.85 时锁定兼容版本，或经评审后提升 MSRV 并记录原因。
+- 引入新依赖必须核查其 MSRV；依赖不兼容当前 MSRV 时锁定兼容版本，或经评审后提升 MSRV 并记录原因。
 - MSRV 提升属于工程兼容性决策，不得静默发生。
 
 ## 升级流程
@@ -63,3 +63,9 @@ IDE 必须使用工程 Toolchain（rust-analyzer 跟随 rust-toolchain.toml）�
 | 日期 | 原版本 | 目标版本 | 原因 | 结果 |
 |---|---|---|---|---|
 | 2026-11-22 | （初始化） | 1.99.1 | M0 基线冻结，本地 stable 验证 | Workspace 构建/测试/fmt/clippy 通过 |
+
+## MSRV 变更记录
+
+| 日期 | 原 MSRV | 新 MSRV | 原因 | 审批 |
+|---|---|---|---|---|
+| 2026-11-22 | 1.85 | 1.88 | time 0.3.45 存在中危 DoS 漏洞（RUSTSEC-2026-0009），修复版 ≥0.3.47 要求 Rust 1.88；选择修复漏洞而非忽略风险 | M0 实施评审（WF-006） |

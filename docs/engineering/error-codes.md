@@ -42,6 +42,9 @@
 | CV-INF-STO-001 | InfrastructureError::StorageFailed | 存储操作失败 |
 | CV-INF-STO-002 | InfrastructureError::PersistenceFailed | 持久化操作失败 |
 | CV-INF-RES-001 | InfrastructureError::ResourceUnavailable | 外部资源不可用 |
+| CV-INF-LOG-001 | LoggingInitError::InvalidFilter | 日志过滤指令非法 |
+| CV-INF-LOG-002 | LoggingInitError::AlreadyInitialized | 日志重复初始化 |
+| CV-INF-LOG-003 | LoggingInitError::DirectoryMissing | 文件日志缺少目录配置 |
 | （委托） | InfrastructureError::Platform | 保留 Platform 原始编码 |
 
 ## Platform（classveil-platform）

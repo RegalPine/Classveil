@@ -8,5 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod logging;
 
 pub use error::InfrastructureError;
+pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
