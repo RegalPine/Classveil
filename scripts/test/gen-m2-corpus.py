@@ -268,41 +268,46 @@ def ds009():
 
 
 # ---- DS-010: all seven StackMapTable encodings ----
+# Layouts avoid unreachable gaps after goto: HotSpot requires a frame at
+# every basic-block boundary (including offsets following an unconditional
+# transfer), so each goto target immediately follows the goto.
 def ds010():
     pool, this, sup = base_class("Ds010StackMap")
     methods = []
-    # same_frame: (I)V goto->3 return
+    # same_frame: (I)V goto@0->3 return@3
     m = method(pool, 0x0009, "m_same", "(I)V", 0, 1,
                bytes([0xA7, 0x00, 0x03, 0xB1]), table=frames(same(3)))
     methods.append(m)
-    # same_locals_1_stack_item: iconst_1 goto->5 pop return
-    code = bytes([0x04, 0xA7, 0x00, 0x04, 0x00, 0x57, 0xB1])
+    # same_locals_1_stack_item: iconst_1@0 goto@1->4 pop@4 return@5
+    code = bytes([0x04, 0xA7, 0x00, 0x03, 0x57, 0xB1])
     m = method(pool, 0x0009, "m_sl1", "()V", 1, 0, code,
-               table=frames(same1(5, VT_INT)))
+               table=frames(same1(4, VT_INT)))
     methods.append(m)
-    # same_locals_1_stack_item_extended: delta 70 (goto at 1 -> 70)
-    code = bytes([0x04, 0xA7, 0x00, 0x45]) + b"\x00" * 66 + bytes([0x57, 0xB1])
+    # same_locals_1_stack_item_extended: first frame offset 70 (>63).
+    # 66 nops (0..65), iconst_1@66, goto@67->70, pop@70, return@71.
+    code = b"\x00" * 66 + bytes([0x04, 0xA7, 0x00, 0x03, 0x57, 0xB1])
     assert len(code) == 72
     m = method(pool, 0x0009, "m_ext", "()V", 1, 0, code,
                table=frames(u1(247) + u2(70) + VT_INT))
     methods.append(m)
-    # chop_frame k=2: (IJ)V goto->4 return
+    # chop_frame k=2: (IJ)V goto@0->3 return@3
     m = method(pool, 0x0009, "m_chop", "(IJ)V", 0, 3,
-               bytes([0xA7, 0x00, 0x04, 0x00, 0xB1]),
-               table=frames(u1(249) + u2(4)))
+               bytes([0xA7, 0x00, 0x03, 0xB1]),
+               table=frames(u1(249) + u2(3)))
     methods.append(m)
-    # append_frame: (I)V lconst_1 lstore_1 goto->6 return
-    code = bytes([0x0A, 0x40, 0xA7, 0x00, 0x04, 0x00, 0xB1])
+    # append_frame: (I)V lconst_1@0 lstore_1@1 goto@2->5 return@5
+    code = bytes([0x0A, 0x40, 0xA7, 0x00, 0x03, 0xB1])
     m = method(pool, 0x0009, "m_append", "(I)V", 2, 3, code,
-               table=frames(u1(252) + u2(6) + VT_LONG))
+               table=frames(u1(252) + u2(5) + VT_LONG))
     methods.append(m)
-    # full_frame: iconst_1 istore_0 iconst_2 goto->7 pop return
-    code = bytes([0x04, 0x3B, 0x05, 0xA7, 0x00, 0x04, 0x00, 0x57, 0xB1])
+    # full_frame: iconst_1@0 istore_0@1 iconst_2@2 goto@3->6 pop@6 return@7
+    code = bytes([0x04, 0x3B, 0x05, 0xA7, 0x00, 0x03, 0x57, 0xB1])
     m = method(pool, 0x0009, "m_full", "()V", 1, 1, code,
-               table=frames(full(7, [VT_INT], [VT_INT])))
+               table=frames(full(6, [VT_INT], [VT_INT])))
     methods.append(m)
-    # same_frame_extended: delta 70
-    code = bytes([0xA7, 0x00, 0x46]) + b"\x00" * 67 + bytes([0xB1])
+    # same_frame_extended: first frame offset 70. 67 nops (0..66),
+    # goto@67->70, return@70.
+    code = b"\x00" * 67 + bytes([0xA7, 0x00, 0x03, 0xB1])
     assert len(code) == 71
     m = method(pool, 0x0009, "m_same_ext", "()V", 0, 0, code,
                table=frames(u1(251) + u2(70)))

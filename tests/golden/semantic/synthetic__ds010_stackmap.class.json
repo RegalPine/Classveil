@@ -142,9 +142,9 @@
       "diagnostics": [],
       "method_name": "Ds010StackMap.m_ext:()V",
       "statistics": {
-        "frames_propagated": 4,
-        "instructions_evaluated": 4,
-        "propagation_steps": 4,
+        "frames_propagated": 70,
+        "instructions_evaluated": 70,
+        "propagation_steps": 70,
         "stack_map_frames_compared": 1
       },
       "status": "Passed"
@@ -338,9 +338,9 @@
       "diagnostics": [],
       "method_name": "Ds010StackMap.m_same_ext:()V",
       "statistics": {
-        "frames_propagated": 2,
-        "instructions_evaluated": 2,
-        "propagation_steps": 2,
+        "frames_propagated": 69,
+        "instructions_evaluated": 69,
+        "propagation_steps": 69,
         "stack_map_frames_compared": 1
       },
       "status": "Passed"
