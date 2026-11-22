@@ -18,11 +18,11 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates (JRX-TECH-002 frozen structure).
-classveil-domain = { path = "crates/classveil-domain" }
-classveil-engine = { path = "crates/classveil-engine" }
-classveil-application = { path = "crates/classveil-application" }
-classveil-infrastructure = { path = "crates/classveil-infrastructure" }
-classveil-platform = { path = "crates/classveil-platform" }
+classveil-domain = { path = "crates/classveil-domain", version = "0.1.0" }
+classveil-engine = { path = "crates/classveil-engine", version = "0.1.0" }
+classveil-application = { path = "crates/classveil-application", version = "0.1.0" }
+classveil-infrastructure = { path = "crates/classveil-infrastructure", version = "0.1.0" }
+classveil-platform = { path = "crates/classveil-platform", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

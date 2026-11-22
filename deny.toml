@@ -1,0 +1,30 @@
+# Classveil dependency governance (WF-004 / JRX-TECH-003).
+# Baseline per WF-004 section 13.2. Exceptions must be reviewed and
+# recorded in docs/engineering/dependency-registry.md; never whitelist
+# blindly to make CI pass.
+
+[advisories]
+version = 2
+# Vulnerabilities deny by default; unmaintained/unsound/yanked surface as
+# warnings and are triaged per docs/engineering/dependency-policy.md.
+yanked = "warn"
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

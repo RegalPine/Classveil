@@ -1,0 +1,41 @@
+# Classveil 依赖登记目录（Dependency Registry）
+
+依据：WF-004 §7.3。每个正式第三方依赖引入时登记；例外审批须记录理由。
+
+## 运行时依赖
+
+| Dependency | Version（锁定见 Cargo.lock） | Category | 使用 Crate | Purpose | License | MSRV | Security | Approval |
+|---|---|---|---|---|---|---|---|---|
+| thiserror | 2 | Core Runtime | domain/engine/application/infrastructure/platform | 分层结构化错误类型（WF-005） | MIT OR Apache-2.0 | 1.61 | cargo audit 通过 | M0 计划批准 |
+| tracing | 0.1 | Core Runtime | engine/application/infrastructure/platform | 结构化日志 API（WF-006） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
+| tracing-subscriber | 0.3（env-filter,fmt） | Infrastructure | infrastructure | Subscriber 与过滤（WF-006，仅启动边界使用） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
+| tracing-appender | 0.2 | Infrastructure | infrastructure | 按日轮转文件日志（WF-006） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
+| directories | 6 | Infrastructure | platform | 平台标准应用目录解析（WF-008） | MIT OR Apache-2.0 | 1.74 | cargo audit 通过 | M0 计划批准 |
+| serde | 1（derive） | Core Runtime | infrastructure | BuildInfo 序列化（WF-009） | MIT OR Apache-2.0 | 1.31 | cargo audit 通过 | M0 计划批准 |
+| serde_json | 1 | Core Runtime | infrastructure | BuildInfo JSON 输出（WF-009，M0-ACCEPT §7.6） | MIT OR Apache-2.0 | 1.56 | cargo audit 通过 | M0 计划批准 |
+
+## 开发依赖
+
+| Dependency | Version | Category | 使用 Crate | Purpose | License | Approval |
+|---|---|---|---|---|---|---|
+| tempfile | 3 | Development | infrastructure/platform | 文件系统/日志测试隔离 | MIT OR Apache-2.0 | M0 计划批准 |
+
+## 环境工具（不入产品依赖树）
+
+| 工具 | 版本 | 用途 |
+|---|---|---|
+| cargo-deny | 0.20.2 | 许可证/来源/公告/重复依赖检查 |
+| cargo-audit | 0.22.2 | RustSec 漏洞审计 |
+| python3 | 系统 | 架构边界检查脚本 |
+
+## 许可证例外记录
+
+| 许可证 | 涉及 Crate | 理由 | 审批 |
+|---|---|---|---|
+| （暂无） | — | — | — |
+
+## 审计记录
+
+| 日期 | 命令 | 结果 |
+|---|---|---|
+| 2026-11-22 | cargo deny check / cargo audit | 见 m0-acceptance-report.md |
