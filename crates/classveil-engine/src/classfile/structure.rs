@@ -11,6 +11,7 @@ use super::attribute::{AttributeInfo, AttributeOwner, parse_attributes};
 use super::binary::ClassReader;
 use super::constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 use super::descriptor::{parse_field_descriptor, parse_method_descriptor, validate_member_name};
+use super::diagnostics::DiagnosticCollector;
 use super::error::ClassParseError;
 use super::limits::{AllocationBudget, ParseLimits};
 use super::version::ClassFileVersion;
@@ -213,6 +214,7 @@ pub fn parse_class_structure(
     version: ClassFileVersion,
     limits: &ParseLimits,
     budget: &mut AllocationBudget,
+    collector: &mut DiagnosticCollector,
 ) -> Result<ClassFile, ClassParseError> {
     reader.set_context("ClassStructure");
     let access_flags = ClassAccessFlags(reader.read_u2()?);
@@ -240,22 +242,28 @@ pub fn parse_class_structure(
         reader,
         &constant_pool,
         AttributeOwner::Field,
+        version,
         limits,
         budget,
+        collector,
     )?;
     let methods = parse_members(
         reader,
         &constant_pool,
         AttributeOwner::Method,
+        version,
         limits,
         budget,
+        collector,
     )?;
     let attributes = parse_attributes(
         reader,
         AttributeOwner::Class,
         &constant_pool,
+        version,
         limits,
         budget,
+        collector,
     )?;
 
     Ok(ClassFile {
@@ -300,8 +308,10 @@ fn parse_members(
     reader: &mut ClassReader<'_>,
     pool: &ConstantPool,
     owner: AttributeOwner,
+    version: ClassFileVersion,
     limits: &ParseLimits,
     budget: &mut AllocationBudget,
+    collector: &mut DiagnosticCollector,
 ) -> Result<Vec<Member>, ClassParseError> {
     let is_method = owner == AttributeOwner::Method;
     reader.set_context(if is_method { "Methods" } else { "Fields" });
@@ -343,7 +353,7 @@ fn parse_members(
             parse_field_descriptor(descriptor)?;
         }
 
-        let attributes = parse_attributes(reader, owner, pool, limits, budget)?;
+        let attributes = parse_attributes(reader, owner, pool, version, limits, budget, collector)?;
         members.push(Member {
             access_flags,
             name_index,
@@ -389,6 +399,7 @@ mod tests {
             header.version,
             &ParseLimits::default(),
             &mut budget,
+            &mut DiagnosticCollector::new(),
         )
     }
 

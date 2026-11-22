@@ -9,6 +9,7 @@
 
 pub mod attribute;
 pub mod binary;
+pub mod code;
 pub mod constant_pool;
 pub mod descriptor;
 pub mod diagnostics;
@@ -21,8 +22,9 @@ pub mod version;
 #[cfg(test)]
 mod testutil;
 
-pub use attribute::{AttributeInfo, AttributeKind, AttributeOwner};
+pub use attribute::{AttributeInfo, AttributeKind, AttributeOwner, KnownAttribute};
 pub use binary::ClassReader;
+pub use code::{CodeAttribute, ExceptionHandler};
 pub use constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 pub use descriptor::{FieldType, MethodDescriptor, ReturnType};
 pub use diagnostics::{ClassDiagnostic, DiagnosticCollector, DiagnosticSeverity};
