@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Fuzz gate for M1 security acceptance (JRX-M1-009 §15, TECH-017 §11).
+# Fuzz gate for M1/M2 security acceptance (JRX-M1-009 §15, JRX-M2-010 §15,
+# TECH-017 §11).
 #
 # Runs each cargo-fuzz target on nightly for FUZZ_BUDGET seconds (default
-# 120s per target per the M1 plan). Seeds come from the tracked corpus.
+# 120s per target). Seeds come from the tracked corpus (M1 + M2).
 # Crashes land in fuzz/artifacts/<target>/ and must become regression samples.
 #
-# Usage: scripts/test/fuzz.sh [target ...]   (default: all four targets)
+# Usage: scripts/test/fuzz.sh [target ...]   (default: all ten targets)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 BUDGET="${FUZZ_BUDGET:-120}"
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
-    TARGETS=(class_parser constant_pool bytecode_decoder descriptor_parser)
+    TARGETS=(class_parser constant_pool bytecode_decoder descriptor_parser \
+             semantic_validation operand_stack local_ops type_compat \
+             frame_transition stackmap_rebuild)
 fi
 
 # Idempotent seeding from corpus + golden data.
@@ -58,6 +61,36 @@ for golden_file in sorted(golden.glob("*.json")):
                 dest = descriptor_dir / f"d{len(seen_desc):04d}.txt"
                 if not dest.exists():
                     dest.write_text(text)
+
+# M2 semantic targets: seed whole-class targets from the m2 corpus, and
+# the model-level targets from m2 code bodies / frame tables.
+m2 = Path("tests/corpus/m2")
+if (m2 / "manifest.json").exists():
+    m2_manifest = json.loads((m2 / "manifest.json").read_text())
+    m2_samples = [s["path"] for s in m2_manifest]
+    for target in ("semantic_validation", "frame_transition", "stackmap_rebuild"):
+        seed_dir = Path("fuzz/corpus") / target
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for rel in m2_samples:
+            dest = seed_dir / rel.replace("/", "__")
+            if not dest.exists():
+                shutil.copyfile(m2 / rel, dest)
+    # operand_stack / local_ops / type_compat consume raw byte streams;
+    # seed them with m2 code bodies so mutations stay near real bytecode.
+    code_dir = Path("fuzz/corpus/operand_stack")
+    code_dir.mkdir(parents=True, exist_ok=True)
+    for rel in m2_samples:
+        data = (m2 / rel).read_bytes()
+        dest = code_dir / rel.replace("/", "__")
+        if not dest.exists():
+            dest.write_bytes(data)
+    for target in ("local_ops", "type_compat"):
+        seed_dir = Path("fuzz/corpus") / target
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for rel in m2_samples:
+            dest = seed_dir / rel.replace("/", "__")
+            if not dest.exists():
+                shutil.copyfile(m2 / rel, dest)
 print("fuzz seeds ready")
 PY
 

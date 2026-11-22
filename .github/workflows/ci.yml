@@ -151,7 +151,10 @@ jobs:
     name: Fuzz Smoke (nightly)
     # Nightly/manual only: 30s per target keeps the smoke budget small while
     # the full 120s/target acceptance budget stays a local gate
-    # (scripts/test/fuzz.sh). Definition only until KI-001 is resolved.
+    # (scripts/test/fuzz.sh). Covers all ten M1+M2 targets (class_parser,
+    # constant_pool, bytecode_decoder, descriptor_parser, semantic_validation,
+    # operand_stack, local_ops, type_compat, frame_transition, stackmap_rebuild).
+    # Definition only until KI-001 is resolved.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:

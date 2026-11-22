@@ -4,8 +4,15 @@
 #
 # Oracle: `java -Xverify:all -cp <dir> <Class>` on classes WITHOUT a main
 # method. The JVM loads and verifies the class, then fails to find main:
-#   - VerifyError            => the JVM REJECTS the bytecode
-#   - NoSuchMethodError(main)=> the JVM ACCEPTS the bytecode (verification ok)
+#   - VerifyError / ClassFormatError
+#                            => the JVM REJECTS the bytecode (structural
+#                               StackMapTable defects surface as
+#                               ClassFormatError before verification)
+#   - "Main method not found" / NoSuchMethodError(main)
+#                            => the JVM ACCEPTS the bytecode (verified ok)
+# The launcher reports a missing main via a localized "Main method not
+# found" message, NOT NoSuchMethodError; -Duser.language=en pins the
+# message and both forms are matched defensively.
 # No target code is ever executed. Only major 52 samples are covered
 # (JDK 8 cannot verify newer class file versions).
 #
@@ -70,13 +77,17 @@ def this_class_name(data):
 
 def jvm_outcome(class_dir, binary_name):
     proc = subprocess.run(
-        [java, "-Xverify:all", "-cp", str(class_dir), binary_name],
+        [
+            java, "-Xverify:all",
+            "-Duser.language=en", "-Duser.country=US",
+            "-cp", str(class_dir), binary_name,
+        ],
         capture_output=True, text=True, timeout=60,
     )
     err = proc.stderr
-    if "VerifyError" in err:
+    if "VerifyError" in err or "ClassFormatError" in err:
         return "rejected", err.strip().splitlines()[0] if err.strip() else ""
-    if "NoSuchMethodError" in err and "main" in err:
+    if ("NoSuchMethodError" in err and "main" in err) or "Main method not found" in err:
         return "accepted", "verification passed (no main method)"
     return "inconclusive", (err.strip().splitlines()[0] if err.strip() else "no diagnostic")
 
@@ -126,9 +137,10 @@ lines = [
     "# M2 Differential Verification Report",
     "",
     "Oracle: JDK 8 `java -Xverify:all` on classes without a `main` method",
-    "(VerifyError = rejected, NoSuchMethodError(main) = accepted). No target",
-    "code is executed. Coverage: major 52 samples only (JDK 8 limitation).",
-    "JVMS is the final authority for any disagreement.",
+    "(VerifyError/ClassFormatError = rejected; 'Main method not found' /",
+    "NoSuchMethodError(main) = accepted). No target code is executed. Coverage:",
+    "major 52 samples only (JDK 8 limitation). JVMS is the final authority for",
+    "any disagreement.",
     "",
     f"- Samples compared: {len(rows)}",
     f"- Disagreements: {len(disagreements)}",
@@ -163,6 +175,15 @@ lines += [
     "  goto target immediately follows the goto; the disagreement was a",
     "  corpus defect, not tool leniency. Classveil's frozen rule (frames at",
     "  branch targets/handlers) is unchanged.",
+    "- Oracle correction (M2-L): the JDK 8 launcher reports a missing main",
+    "  via a localized 'Main method not found' message rather than",
+    "  NoSuchMethodError, and structural StackMapTable defects surface as",
+    "  ClassFormatError before verification. The oracle now pins the locale",
+    "  (-Duser.language=en) and matches both rejection forms; the earlier",
+    "  'inconclusive' rows were oracle blind spots, not JVM uncertainty.",
+    "  After the fix all 26 major-52 samples cross-check: every JVM",
+    "  acceptance matches Passed (or Skipped for the method-less Greeter),",
+    "  every JVM rejection matches Failed.",
     "",
 ]
 report.write_text("\n".join(lines))

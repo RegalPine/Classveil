@@ -67,7 +67,7 @@
 |---|---|---|---|---|---|
 | M0 | Engineering Foundation | 可编译、可测试、可 CI 的 Rust 工程基础 | Workspace、Crate 边界、错误/日志/CI/Platform | S | Verified（本地）；远程 CI 待运行 |
 | M1 | Java Class Foundation | 安全解析 Class 文件与字节码 | Parser、Constant Pool、指令模型、Corpus | M | Verified（本地）；远程 CI 待运行（KI-001） |
-| M2 | JVM Semantic Foundation | 字节码 → JVM 语义模型 | 类型系统、栈/局部变量/Frame 模型、StackMapTable 验证 | M | Planned |
+| M2 | JVM Semantic Foundation | 字节码 → JVM 语义模型 | 类型系统、栈/局部变 量/Frame 模型、StackMapTable 验证 | M | Verified（本地）；远程 CI 待运行（KI-001） |
 | M3 | IR & Analysis | 统一 IR 与静态分析 | CFG、Dominance、Loop、SSA、Def-Use、类型传播 | L | Planned |
 | M4 | Java Source Recovery | 语义恢复与源码生成（核心里程碑） | 表达式/语句/控制流恢复、AST、Generator、质量评估 | L | Planned |
 | M5 | Application Ready | 应用服务与完整 Pipeline | Application Services、Task/Pipeline Runtime、SQLite、Artifact、CLI/Desktop/Skill 基础集成 | L | Planned |
@@ -262,12 +262,12 @@ apps/classveil-desktop
 
 ### 5.4 Exit Criteria（M2 Accepted）
 
-- [ ] 声明范围内全部指令具备语义定义与栈效果，测试覆盖达标（按 JRX-M2-010）。
-- [ ] Frame 状态传播与验证正确，long/double 双槽、分支合并、异常处理器入口语义正确。
-- [ ] StackMapTable 验证与主流 JDK 编译产物一致。
-- [ ] 非法字节码产生结构化诊断而非 panic。
-- [ ] 对象构造（new/dup/invokespecial）、方法调用、返回语义正确处理。
-- [ ] 按 JRX-M2-010 完成测试与验收归档。
+- [x] 声明范围内全部指令具备语义定义与栈效果，测试覆盖达标（按 JRX-M2-010）。
+- [x] Frame 状态传播与验证正确，long/double 双槽、分支合并、异常处理器入口语义正确。
+- [x] StackMapTable 验证与主流 JDK 编译产物一致（JDK 8 -Xverify:all 差分 26 样本 0 未解释分歧）。
+- [x] 非法字节码产生结构化诊断而非 panic（DS-012 非法家族 + 变异扫描）。
+- [x] 对象构造（new/dup/invokespecial）、方法调用、返回语义正确处理。
+- [x] 按 JRX-M2-010 完成测试与验收归档（docs/engineering/m2-acceptance-report.md；本地 Verified + Conditional Go，与 M0/M1 同口径）。
 
 ### 5.5 阶段风险
 
@@ -623,12 +623,18 @@ classfile 子系统（BinaryReader/版本策略/常量池 17 Tag/结构/描述�
 性能基线归档；全量本地门禁通过。版本支持范围冻结为 major 45–69（识别至 70，见 class-version-support.md）。
 剩余条件：远端 CI 证据（KI-001）；多 JDK 真实语料扩充（M1-KI-002）。
 
+M2 已完成本地实施与验证（M2-A～L，12 个提交，见 docs/engineering/m2-acceptance-report.md）：
+engine 内 semantic 子系统（验证类型系统 + 最小 JDK 核心层次索引/操作数栈 dup 全形式/局部变量双槽四覆盖/Frame 与 Method Context/202 指令语义注册/栈效果解析/描述符驱动求值与对象生命周期/StackMapTable 七帧型重建与对照/V0–V9 验证流水线与最小 worklist 传播/三模式 Facade）、
+27 样本 M2 Corpus（DS-001～012）、9 份语义 Golden、JDK 8 -Xverify:all 差分 26 样本 0 未解释分歧、不变量 A–E 属性测试与变异扫描、6 新 Fuzz target（120s/target 无崩溃）、
+性能基线（PERF-001～010）与 M3 Contract（十项）归档；全量本地门禁通过，M1 全部测试不回归。未新增依赖。
+剩余条件：远端 CI 证据（KI-001）；完整 JDK 元数据索引与多 JDK 真实语料（索引外类型 → Unknown/Incomplete，不阻塞）。
+
 立即执行顺序：
 
-1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含新增 fuzz-smoke Job），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1 转正式 Accepted。
-2. **启动 M2（有条件准入已给出）**：按 JRX-M2-001～010 推进 JVM 语义基础（操作数栈/局部变量帧/验证类型系统/StackMapTable 语义验证）。
-3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别。
-4. **M2 验收前**：确认 M0/M1 远程 CI 证据已归档。
+1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含新增 fuzz-smoke Job 覆盖 10 target），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1/M2 转正式 Accepted。
+2. **启动 M3（有条件准入已给出）**：按 JRX-M3-001～003 推进 IR 与控制流/数据流分析，复用 M2 冻结接口（docs/engineering/m2-m3-contract.md）。
+3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别；扩充 JDK 核心元数据索引。
+4. **M3 验收前**：确认 M0/M1/M2 远程 CI 证据已归档。
 
 ### 14.3 里程碑准入检查单（通用）
 

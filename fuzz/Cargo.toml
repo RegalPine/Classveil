@@ -41,6 +41,48 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "semantic_validation"
+path = "targets/semantic_validation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "operand_stack"
+path = "targets/operand_stack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_ops"
+path = "targets/local_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "type_compat"
+path = "targets/type_compat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_transition"
+path = "targets/frame_transition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stackmap_rebuild"
+path = "targets/stackmap_rebuild.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
 
