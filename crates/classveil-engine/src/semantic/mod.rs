@@ -8,7 +8,9 @@
 //! structural errors (JRX-M2-001 §4.3, §16).
 
 pub mod diagnostics;
+pub mod effect;
 pub mod error;
+pub mod evaluator;
 pub mod frame;
 pub mod input;
 pub mod instruction;

@@ -121,7 +121,7 @@
 | CV-SEM-ENG-001 | SemanticError::InputNotReady（语义输入前置不满足） |
 | CV-SEM-ENG-002 | SemanticError::ResourceLimitExceeded（语义资源预算耗尽） |
 
-SemanticError 其余变体与诊断码同表映射（StackUnderflow→STACK-001、StackOverflow→STACK-002、StackCategoryMismatch→STACK-003、StackTypeMismatch→STACK-004、LocalIndexOutOfRange→LOCAL-001、LocalTypeMismatch→LOCAL-002、UnusableLocal→LOCAL-003、LocalInvariantViolation→LOCAL-004、TypeMismatch→TYPE-001、InvalidOperand→INST-001、InvalidFrame→FRAME-001、Unsupported→UNS-001、MetadataMissing→META-001）。
+SemanticError 其余变体与诊断码同表映射（StackUnderflow→STACK-001、StackOverflow→STACK-002、StackCategoryMismatch→STACK-003、StackTypeMismatch→STACK-004、LocalIndexOutOfRange→LOCAL-001、LocalTypeMismatch→LOCAL-002、UnusableLocal→LOCAL-003、LocalInvariantViolation→LOCAL-004、TypeMismatch→TYPE-001、InvalidOperand→INST-001、VersionConstraint→INST-002、UndefinedOpcode→INST-003、InvalidFrame→FRAME-001、Unsupported→UNS-001、MetadataMissing→META-001）。
 
 ## Application（classveil-application）
 

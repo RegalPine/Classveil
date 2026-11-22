@@ -129,6 +129,20 @@ pub enum SemanticError {
         detail: String,
     },
 
+    /// The instruction is not allowed at this class version.
+    #[error("instruction version constraint violated: {detail}")]
+    VersionConstraint {
+        /// Version rule violation description.
+        detail: String,
+    },
+
+    /// An undefined or reserved opcode reached semantic evaluation.
+    #[error("undefined opcode 0x{opcode:02X} in semantic evaluation")]
+    UndefinedOpcode {
+        /// Raw opcode byte.
+        opcode: u8,
+    },
+
     /// A frame state or transition is invalid.
     #[error("invalid frame state: {detail}")]
     InvalidFrame {
@@ -155,6 +169,8 @@ impl SemanticError {
             Self::LocalInvariantViolation { .. } => codes::SEM_LOCAL_004,
             Self::TypeMismatch { .. } => codes::SEM_TYPE_001,
             Self::InvalidOperand { .. } => codes::SEM_INST_001,
+            Self::VersionConstraint { .. } => codes::SEM_INST_002,
+            Self::UndefinedOpcode { .. } => codes::SEM_INST_003,
             Self::InvalidFrame { .. } => codes::SEM_FRAME_001,
         }
     }
