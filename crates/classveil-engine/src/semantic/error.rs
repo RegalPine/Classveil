@@ -149,6 +149,41 @@ pub enum SemanticError {
         /// Frame rule violation description.
         detail: String,
     },
+
+    /// A StackMapTable frame offset is illegal (boundary/order/range).
+    #[error("stack map frame offset invalid: {detail}")]
+    StackMapOffset {
+        /// Offset rule violation description.
+        detail: String,
+    },
+
+    /// A StackMapTable frame structure is illegal (chop/append/capacity).
+    #[error("stack map frame structure invalid: {detail}")]
+    StackMapStructure {
+        /// Structure rule violation description.
+        detail: String,
+    },
+
+    /// A verification_type_info entry is illegal (CP index / non-new offset).
+    #[error("stack map verification type invalid: {detail}")]
+    StackMapType {
+        /// Type rule violation description.
+        detail: String,
+    },
+
+    /// A declared frame is incompatible with the derived frame.
+    #[error("stack map frame incompatible with derived state: {detail}")]
+    StackMapMismatch {
+        /// Compatibility violation description.
+        detail: String,
+    },
+
+    /// A frame required by the version rules is missing.
+    #[error("required stack map frame missing: {detail}")]
+    StackMapMissing {
+        /// Missing frame description.
+        detail: String,
+    },
 }
 
 impl SemanticError {
@@ -172,6 +207,11 @@ impl SemanticError {
             Self::VersionConstraint { .. } => codes::SEM_INST_002,
             Self::UndefinedOpcode { .. } => codes::SEM_INST_003,
             Self::InvalidFrame { .. } => codes::SEM_FRAME_001,
+            Self::StackMapOffset { .. } => codes::SEM_STACKMAP_001,
+            Self::StackMapStructure { .. } => codes::SEM_STACKMAP_002,
+            Self::StackMapType { .. } => codes::SEM_STACKMAP_003,
+            Self::StackMapMismatch { .. } => codes::SEM_STACKMAP_004,
+            Self::StackMapMissing { .. } => codes::SEM_STACKMAP_005,
         }
     }
 

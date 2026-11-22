@@ -17,6 +17,7 @@ pub mod instruction;
 pub mod limits;
 pub mod locals;
 pub mod stack;
+pub mod stackmap;
 pub mod types;
 
 pub use diagnostics::{SemanticDiagnosticContext, codes};
