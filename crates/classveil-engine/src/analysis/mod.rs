@@ -15,6 +15,7 @@
 pub mod cfg;
 pub mod cfg_builder;
 pub mod diagnostics;
+pub mod dominance;
 pub mod error;
 pub mod limits;
 
@@ -23,6 +24,9 @@ use serde::Serialize;
 pub use cfg::ControlFlowGraph;
 pub use cfg_builder::build_cfg;
 pub use diagnostics::{AnalysisDiagnosticContext, AnalysisStage, codes};
+pub use dominance::{
+    DominanceInfo, DominatorTree, PostDominatorTree, compute_dominance, compute_post_dominance,
+};
 pub use error::AnalysisError;
 pub use limits::{AnalysisBudget, AnalysisLimits, CancellationToken};
 

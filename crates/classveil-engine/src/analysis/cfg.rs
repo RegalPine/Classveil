@@ -297,11 +297,9 @@ impl ControlFlowGraph {
                 "virtual exit must have no successors".to_string(),
             ));
         }
-        if !self.pred_of(self.entry).is_empty() {
-            return Err(violation(
-                "entry block must have no predecessors".to_string(),
-            ));
-        }
+        // Note: the entry may legitimately have predecessors — bytecode
+        // loops commonly jump back to offset 0 (JRX-M3-002 §10 requires
+        // edge self-consistency and coverage, not entry indegree zero).
         // Disjoint contiguous ranges covering [0, code_length).
         let mut cursor = 0u32;
         for block in &self.blocks[..last] {
@@ -720,9 +718,9 @@ mod tests {
     }
 
     #[test]
-    fn entry_predecessor_is_rejected() {
-        let entry = block(0, BlockKind::Entry, 0, 4, TerminatorKind::Goto);
-        let other = block(1, BlockKind::Normal, 4, 8, TerminatorKind::Return);
+    fn back_edge_to_entry_is_a_legal_loop() {
+        let entry = block(0, BlockKind::Entry, 0, 4, TerminatorKind::ConditionalBranch);
+        let other = block(1, BlockKind::Normal, 4, 8, TerminatorKind::Goto);
         let exit = block(2, BlockKind::Exit, 8, 8, TerminatorKind::Exit);
         let edges = vec![
             (
@@ -733,20 +731,18 @@ mod tests {
             (
                 BasicBlockId(0),
                 BasicBlockId(1),
-                EdgeKind::Normal(NormalEdgeKind::Goto),
+                EdgeKind::Normal(NormalEdgeKind::ConditionalBranch),
             ),
             (
-                BasicBlockId(1),
+                BasicBlockId(0),
                 BasicBlockId(2),
                 EdgeKind::Normal(NormalEdgeKind::FallThrough),
             ),
         ];
-        let error = ControlFlowGraph::assemble(vec![entry, other, exit], edges, 8).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("entry block must have no predecessors")
-        );
+        let graph = ControlFlowGraph::assemble(vec![entry, other, exit], edges, 8).unwrap();
+        assert_eq!(graph.pred_of(BasicBlockId(0)).len(), 1);
+        assert!(graph.is_reachable(BasicBlockId(1)));
+        assert!(graph.is_reachable(graph.exit()));
     }
 
     #[test]
