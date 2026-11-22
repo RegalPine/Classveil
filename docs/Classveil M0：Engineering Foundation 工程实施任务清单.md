@@ -8,7 +8,7 @@
 | 文档类型 | 工程实施计划 |
 | 依据 | JRX-TECH-001 ～ JRX-TECH-020 |
 | 阶段目标 | 建立可编译、可测试、可持续集成的 Rust 工程基础 |
-| 阶段状态 | Planned |
+| 阶段状态 | Implemented（本地 Verified；远程 CI 待运行，见 docs/engineering/m0-acceptance-report.md） |
 
 ---
 

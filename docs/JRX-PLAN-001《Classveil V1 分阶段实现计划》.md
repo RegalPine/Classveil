@@ -65,7 +65,7 @@
 
 | 里程碑 | 阶段名称 | 核心目标 | 关键交付物 | 规模 | 状态 |
 |---|---|---|---|---|---|
-| M0 | Engineering Foundation | 可编译、可测试、可 CI 的 Rust 工程基础 | Workspace、Crate 边界、错误/日志/CI/Platform | S | Planned |
+| M0 | Engineering Foundation | 可编译、可测试、可 CI 的 Rust 工程基础 | Workspace、Crate 边界、错误/日志/CI/Platform | S | Verified（本地）；远程 CI 待运行 |
 | M1 | Java Class Foundation | 安全解析 Class 文件与字节码 | Parser、Constant Pool、指令模型、Corpus | M | Planned |
 | M2 | JVM Semantic Foundation | 字节码 → JVM 语义模型 | 类型系统、栈/局部变量/Frame 模型、StackMapTable 验证 | M | Planned |
 | M3 | IR & Analysis | 统一 IR 与静态分析 | CFG、Dominance、Loop、SSA、Def-Use、类型传播 | L | Planned |
@@ -614,13 +614,16 @@ flowchart TD
 
 ### 14.2 当前状态与下一步
 
-当前仓库仅含 docs 规范基线，全部阶段处于 Planned。立即执行顺序：
+M0 已完成本地实施与验证（WF-001～009，见 docs/engineering/m0-acceptance-report.md）：
+冻结 Workspace、架构边界检查、Toolchain 1.99.1 / MSRV 1.88、依赖治理、错误/日志/Platform/BuildInfo、
+45 项测试与全量本地门禁通过。剩余条件：远端 CI（含 Windows/Linux 原生 Runner）运行成功。
 
-1. **M0 准入核查**：按 JRX-M0-ACCEPT-001 确认工程基线冻结（Crate 清单、Toolchain 版本、依赖治理规则）。
-2. **启动 WF-001**：初始化 Cargo Workspace（结构按 JRX-TECH-002 冻结清单）。
-3. **顺序推进 WF-002～009**：按第 3.2 节顺序执行，每项按对应 WF 实施方案验收。
-4. **并行启动 Corpus 建设**：收集分层 Java 语料（JDK 多版本编译产物、主流框架 JAR、非法/损坏样本），为 M1 做准备。
-5. **M0 验收**：按 JRX-M0-ACCEPT-001 完成总体验收，出具 M1 准入结论。
+立即执行顺序：
+
+1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI，设置 Branch Protection Required Checks；补齐三平台证据后 M0 转正式 Accepted。
+2. **启动 M1（有条件准入已给出）**：按 JRX-M1-001 §16 子阶段 M1-A～I 推进 Class 文件解析。
+3. **并行 Corpus 建设**：收集分层 Java 语料（JDK 多版本编译产物、主流框架 JAR、非法/损坏样本）。
+4. **M1 验收前**：确认 M0 远程 CI 证据已归档。
 
 ### 14.3 里程碑准入检查单（通用）
 
