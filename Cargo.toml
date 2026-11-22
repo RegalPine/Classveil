@@ -35,6 +35,10 @@ tracing-appender = "0.2"
 # Platform directories (WF-008).
 directories = "6"
 
+# Build metadata serialization (WF-009).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 # Development / testing.
 tempfile = "3"
 
