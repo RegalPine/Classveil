@@ -10,9 +10,13 @@
 pub mod binary;
 pub mod diagnostics;
 pub mod error;
+pub mod header;
 pub mod limits;
+pub mod version;
 
 pub use binary::ClassReader;
 pub use diagnostics::{ClassDiagnostic, DiagnosticCollector, DiagnosticSeverity};
 pub use error::ClassParseError;
+pub use header::{ClassHeader, parse_header};
 pub use limits::{AllocationBudget, ParseLimits};
+pub use version::{ClassFileVersion, VersionAssessment, VersionSupportStatus};

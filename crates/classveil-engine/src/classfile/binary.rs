@@ -120,12 +120,29 @@ impl<'a> ClassReader<'a> {
     /// Creates an isolated reader over the next `length` bytes and advances
     /// this reader past the region. The sub-reader cannot read beyond it.
     pub fn sub_reader(&mut self, length: usize) -> Result<ClassReader<'a>, ClassParseError> {
-        self.ensure(length)?;
+        self.sub_reader_with_context(length, self.context)
+    }
+
+    /// Like [`Self::sub_reader`] but labels the region for diagnostics,
+    /// including truncation of the region itself.
+    pub fn sub_reader_with_context(
+        &mut self,
+        length: usize,
+        context: &'static str,
+    ) -> Result<ClassReader<'a>, ClassParseError> {
+        if length > self.remaining() {
+            return Err(ClassParseError::TruncatedInput {
+                offset: self.offset(),
+                expected: length as u64,
+                remaining: self.remaining() as u64,
+                context: context.to_string(),
+            });
+        }
         let sub = ClassReader {
             data: &self.data[self.position..self.position + length],
             position: 0,
             base_offset: self.offset(),
-            context: self.context,
+            context,
         };
         self.position += length;
         Ok(sub)
@@ -217,6 +234,17 @@ mod tests {
         let mut reader = ClassReader::new(&data);
         assert!(reader.sub_reader(3).is_err());
         assert_eq!(reader.offset(), 0);
+    }
+
+    #[test]
+    fn sub_reader_context_labels_region_truncation() {
+        let data = [0x01];
+        let mut reader = ClassReader::new(&data);
+        let error = reader.sub_reader_with_context(4, "Code").unwrap_err();
+        match error {
+            ClassParseError::TruncatedInput { context, .. } => assert_eq!(context, "Code"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
