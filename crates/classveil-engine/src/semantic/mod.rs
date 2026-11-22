@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod frame;
 pub mod input;
+pub mod instruction;
 pub mod limits;
 pub mod locals;
 pub mod stack;
