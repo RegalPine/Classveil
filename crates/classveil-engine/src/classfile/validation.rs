@@ -218,27 +218,57 @@ impl Validator<'_> {
                     reference_kind,
                     reference_index,
                 } => {
-                    let expected = match reference_kind {
-                        1..=4 => Some(Expected::Fieldref),
-                        5..=8 => Some(Expected::Methodref),
-                        9 => Some(Expected::InterfaceMethodref),
-                        _ => None,
-                    };
-                    match expected {
-                        None => self.error(
+                    // JVMS 4.4.8: kinds 1-4 field access; 5-7 method access
+                    // (InterfaceMethodref allowed for interface targets since
+                    // Java 8); 8 constructor (Methodref only); 9 interface.
+                    match reference_kind {
+                        1..=4 => {
+                            self.require(
+                                reference_index,
+                                Expected::Fieldref,
+                                &format!("{role} MethodHandle reference"),
+                            );
+                        }
+                        5..=7 => {
+                            let acceptable = matches!(
+                                self.pool().get(reference_index),
+                                Some(
+                                    ConstantPoolEntry::Methodref { .. }
+                                        | ConstantPoolEntry::InterfaceMethodref { .. }
+                                )
+                            );
+                            if !acceptable {
+                                self.error(
+                                    codes::VAL_CP_002,
+                                    format!(
+                                        "{role} MethodHandle kind {reference_kind} requires Methodref or InterfaceMethodref at #{}",
+                                        reference_index.0
+                                    ),
+                                    "ConstantPool",
+                                );
+                            }
+                        }
+                        8 => {
+                            self.require(
+                                reference_index,
+                                Expected::Methodref,
+                                &format!("{role} MethodHandle reference"),
+                            );
+                        }
+                        9 => {
+                            self.require(
+                                reference_index,
+                                Expected::InterfaceMethodref,
+                                &format!("{role} MethodHandle reference"),
+                            );
+                        }
+                        _ => self.error(
                             codes::VAL_CP_002,
                             format!(
                                 "{role} MethodHandle reference_kind {reference_kind} outside 1..=9"
                             ),
                             "ConstantPool",
                         ),
-                        Some(expected) => {
-                            self.require(
-                                reference_index,
-                                expected,
-                                &format!("{role} MethodHandle reference"),
-                            );
-                        }
                     }
                 }
                 ConstantPoolEntry::MethodType { descriptor_index } => {
@@ -315,10 +345,14 @@ impl Validator<'_> {
         }
         match self.class.super_class {
             None => {
-                if self.class.class_name() != Some("java/lang/Object") {
+                // JVMS 4.1: super_class is 0 only for java/lang/Object and
+                // module-info declarations.
+                if self.class.class_name() != Some("java/lang/Object")
+                    && !self.class.access_flags.is_module()
+                {
                     self.error(
                         codes::VAL_CLS_002,
-                        "super_class is 0 but this class is not java/lang/Object",
+                        "super_class is 0 but this class is neither java/lang/Object nor module-info",
                         "Class",
                     );
                 }
