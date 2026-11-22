@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::attribute::{AttributeInfo, AttributeOwner, parse_attributes};
 use super::binary::ClassReader;
+use super::bytecode::DecodedCode;
 use super::constant_pool::{ConstantPool, ConstantPoolIndex};
 use super::diagnostics::DiagnosticCollector;
 use super::error::ClassParseError;
@@ -41,6 +42,9 @@ pub struct CodeAttribute {
     pub exception_table: Vec<ExceptionHandler>,
     /// Nested attributes (LineNumberTable, StackMapTable, ...).
     pub attributes: Vec<AttributeInfo>,
+    /// Decoded instructions; `None` when bytecode decoding is disabled or
+    /// not yet performed. Raw `code` bytes are always preserved.
+    pub bytecode: Option<DecodedCode>,
 }
 
 /// Parses a Code attribute payload within its isolated region.
@@ -117,6 +121,7 @@ pub fn parse_code_attribute(
         code,
         exception_table,
         attributes,
+        bytecode: None,
     })
 }
 

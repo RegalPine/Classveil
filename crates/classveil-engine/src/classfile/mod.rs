@@ -9,6 +9,7 @@
 
 pub mod attribute;
 pub mod binary;
+pub mod bytecode;
 pub mod code;
 pub mod constant_pool;
 pub mod descriptor;
@@ -24,6 +25,7 @@ mod testutil;
 
 pub use attribute::{AttributeInfo, AttributeKind, AttributeOwner, KnownAttribute};
 pub use binary::ClassReader;
+pub use bytecode::{DecodedCode, InstructionBoundaryMap, RawInstruction};
 pub use code::{CodeAttribute, ExceptionHandler};
 pub use constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 pub use descriptor::{FieldType, MethodDescriptor, ReturnType};
