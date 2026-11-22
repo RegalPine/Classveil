@@ -600,6 +600,27 @@ def generate_malformed():
          "malformed", expected="diagnostics")
 
 
+def generate_regression():
+    # M1-DEF-001: u16 addition overflow in the LocalVariableTable scope
+    # diagnostic message (validation.rs). Found 2026-11-22 by the
+    # length-field bombardment mutation test; fixed with u32 arithmetic.
+    pool = Pool()
+    this = pool.class_("Test")
+    sup = pool.class_("java/lang/Object")
+    lvt_name = pool.utf8("LocalVariableTable")
+    var_name = pool.utf8("x")
+    i_desc = pool.utf8("I")
+    lvt = (u2(1) + u2(0xFFFF) + u2(0xFFFF)
+           + u2(var_name) + u2(i_desc) + u2(0))
+    methods = [(0x0001, "run", "()V",
+                [("Code", code_payload(0, 1, bytes([0xB1]),
+                                       nested=[(lvt_name, lvt)]))])]
+    emit("regression/lvt_scope_overflow.class",
+         build_class(pool, this=this, super_=sup, methods=methods),
+         "regression", expected="diagnostics",
+         notes="M1-DEF-001 u16 overflow in LVT scope diagnostic; fixed")
+
+
 def write_wide_locals_fixture():
     lines = ["public class WideLocals {", "    public int many() {"]
     for i in range(300):
@@ -615,6 +636,7 @@ def generate():
     SAMPLES.clear()
     generate_valid()
     generate_malformed()
+    generate_regression()
     write_wide_locals_fixture()
     entries = []
     for path, data, category, expected, notes in SAMPLES:

@@ -1,0 +1,157 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              84,
+              101,
+              115,
+              116
+            ],
+            "value": "Test"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 3
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              114,
+              117,
+              110
+            ],
+            "value": "run"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              86
+            ],
+            "value": "()V"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              111,
+              100,
+              101
+            ],
+            "value": "Code"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 15,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 3,
+                        "mnemonic": "goto",
+                        "offset": 0,
+                        "opcode": 167,
+                        "operand_bytes": [
+                          0,
+                          100
+                        ],
+                        "operands": {
+                          "Branch": 100
+                        }
+                      }
+                    ]
+                  },
+                  "code": [
+                    167,
+                    0,
+                    100
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 1
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 7,
+            "offset": 81
+          }
+        ],
+        "descriptor_index": 6,
+        "name_index": 5
+      }
+    ],
+    "super_class": 4,
+    "this_class": 2,
+    "version": {
+      "major": 52,
+      "minor": 0
+    }
+  },
+  "diagnostics": [
+    {
+      "byte_offset": null,
+      "code": "CV-VAL-CODE-003",
+      "code_offset": null,
+      "context": "Method run",
+      "message": "goto at 0 targets out-of-range offset 100",
+      "severity": "Error"
+    }
+  ],
+  "status": "Parsed"
+}

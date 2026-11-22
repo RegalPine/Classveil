@@ -1,0 +1,186 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Methodref": {
+            "class_index": 3,
+            "name_and_type_index": 7
+          }
+        },
+        {
+          "Class": {
+            "name_index": 8
+          }
+        },
+        {
+          "Class": {
+            "name_index": 9
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              60,
+              105,
+              110,
+              105,
+              116,
+              62
+            ],
+            "value": "<init>"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              86
+            ],
+            "value": "()V"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              111,
+              100,
+              101
+            ],
+            "value": "Code"
+          }
+        },
+        {
+          "NameAndType": {
+            "descriptor_index": 5,
+            "name_index": 4
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              77,
+              105,
+              110,
+              105,
+              109,
+              97,
+              108
+            ],
+            "value": "Minimal"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 17,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0,
+                        1,
+                        4
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 1,
+                        "mnemonic": "aload_0",
+                        "offset": 0,
+                        "opcode": 42,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 3,
+                        "mnemonic": "invokespecial",
+                        "offset": 1,
+                        "opcode": 183,
+                        "operand_bytes": [
+                          0,
+                          1
+                        ],
+                        "operands": {
+                          "ConstantPool": 1
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "return",
+                        "offset": 4,
+                        "opcode": 177,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    42,
+                    183,
+                    0,
+                    1,
+                    177
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 1
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 6,
+            "offset": 97
+          }
+        ],
+        "descriptor_index": 5,
+        "name_index": 4
+      }
+    ],
+    "super_class": 3,
+    "this_class": 2,
+    "version": {
+      "major": 52,
+      "minor": 0
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

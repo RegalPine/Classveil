@@ -1,0 +1,66 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              84,
+              101,
+              115,
+              116
+            ],
+            "value": "Test"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 3
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [],
+    "super_class": 4,
+    "this_class": 2,
+    "version": {
+      "major": 45,
+      "minor": 3
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

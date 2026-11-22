@@ -1,0 +1,943 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [
+      {
+        "declared_length": 2,
+        "kind": {
+          "Known": {
+            "SourceFile": {
+              "sourcefile_index": 25
+            }
+          }
+        },
+        "name": "SourceFile",
+        "name_index": 24,
+        "offset": 594
+      },
+      {
+        "declared_length": 34,
+        "kind": {
+          "Known": {
+            "InnerClasses": {
+              "classes": [
+                {
+                  "inner_class_access_flags": 1,
+                  "inner_class_info_index": 8,
+                  "inner_name_index": 9,
+                  "outer_class_info_index": 6
+                },
+                {
+                  "inner_class_access_flags": 9,
+                  "inner_class_info_index": 11,
+                  "inner_name_index": 12,
+                  "outer_class_info_index": 6
+                },
+                {
+                  "inner_class_access_flags": 0,
+                  "inner_class_info_index": 4,
+                  "inner_name_index": 13,
+                  "outer_class_info_index": null
+                },
+                {
+                  "inner_class_access_flags": 0,
+                  "inner_class_info_index": 2,
+                  "inner_name_index": null,
+                  "outer_class_info_index": null
+                }
+              ]
+            }
+          }
+        },
+        "name": "InnerClasses",
+        "name_index": 10,
+        "offset": 602
+      }
+    ],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Methodref": {
+            "class_index": 7,
+            "name_and_type_index": 26
+          }
+        },
+        {
+          "Class": {
+            "name_index": 27
+          }
+        },
+        {
+          "Methodref": {
+            "class_index": 2,
+            "name_and_type_index": 28
+          }
+        },
+        {
+          "Class": {
+            "name_index": 29
+          }
+        },
+        {
+          "Methodref": {
+            "class_index": 4,
+            "name_and_type_index": 28
+          }
+        },
+        {
+          "Class": {
+            "name_index": 10
+          }
+        },
+        {
+          "Class": {
+            "name_index": 30
+          }
+        },
+        {
+          "Class": {
+            "name_index": 31
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114
+            ],
+            "value": "Inner"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115
+            ],
+            "value": "InnerClasses"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 32
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              83,
+              116,
+              97,
+              116,
+              105,
+              99,
+              78,
+              101,
+              115,
+              116,
+              101,
+              100
+            ],
+            "value": "StaticNested"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              76,
+              111,
+              99,
+              97,
+              108
+            ],
+            "value": "Local"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              60,
+              105,
+              110,
+              105,
+              116,
+              62
+            ],
+            "value": "<init>"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              86
+            ],
+            "value": "()V"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              111,
+              100,
+              101
+            ],
+            "value": "Code"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              76,
+              105,
+              110,
+              101,
+              78,
+              117,
+              109,
+              98,
+              101,
+              114,
+              84,
+              97,
+              98,
+              108,
+              101
+            ],
+            "value": "LineNumberTable"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              76,
+              111,
+              99,
+              97,
+              108,
+              86,
+              97,
+              114,
+              105,
+              97,
+              98,
+              108,
+              101,
+              84,
+              97,
+              98,
+              108,
+              101
+            ],
+            "value": "LocalVariableTable"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              116,
+              104,
+              105,
+              115
+            ],
+            "value": "this"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              76,
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              59
+            ],
+            "value": "LInnerClasses;"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              97,
+              110,
+              111,
+              110,
+              121,
+              109,
+              111,
+              117,
+              115
+            ],
+            "value": "anonymous"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              76,
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              82,
+              117,
+              110,
+              110,
+              97,
+              98,
+              108,
+              101,
+              59
+            ],
+            "value": "()Ljava/lang/Runnable;"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              108,
+              111,
+              99,
+              97,
+              108
+            ],
+            "value": "local"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              83,
+              111,
+              117,
+              114,
+              99,
+              101,
+              70,
+              105,
+              108,
+              101
+            ],
+            "value": "SourceFile"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              46,
+              106,
+              97,
+              118,
+              97
+            ],
+            "value": "InnerClasses.java"
+          }
+        },
+        {
+          "NameAndType": {
+            "descriptor_index": 15,
+            "name_index": 14
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              36,
+              49
+            ],
+            "value": "InnerClasses$1"
+          }
+        },
+        {
+          "NameAndType": {
+            "descriptor_index": 33,
+            "name_index": 14
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              36,
+              49,
+              76,
+              111,
+              99,
+              97,
+              108
+            ],
+            "value": "InnerClasses$1Local"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              36,
+              73,
+              110,
+              110,
+              101,
+              114
+            ],
+            "value": "InnerClasses$Inner"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              36,
+              83,
+              116,
+              97,
+              116,
+              105,
+              99,
+              78,
+              101,
+              115,
+              116,
+              101,
+              100
+            ],
+            "value": "InnerClasses$StaticNested"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              76,
+              73,
+              110,
+              110,
+              101,
+              114,
+              67,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115,
+              59,
+              41,
+              86
+            ],
+            "value": "(LInnerClasses;)V"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 47,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [
+                    {
+                      "declared_length": 6,
+                      "kind": {
+                        "Known": {
+                          "LineNumberTable": {
+                            "entries": [
+                              {
+                                "line_number": 1,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LineNumberTable",
+                      "name_index": 17,
+                      "offset": 432
+                    },
+                    {
+                      "declared_length": 12,
+                      "kind": {
+                        "Known": {
+                          "LocalVariableTable": {
+                            "entries": [
+                              {
+                                "descriptor_index": 20,
+                                "index": 0,
+                                "length": 5,
+                                "name_index": 19,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LocalVariableTable",
+                      "name_index": 18,
+                      "offset": 444
+                    }
+                  ],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0,
+                        1,
+                        4
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 1,
+                        "mnemonic": "aload_0",
+                        "offset": 0,
+                        "opcode": 42,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 3,
+                        "mnemonic": "invokespecial",
+                        "offset": 1,
+                        "opcode": 183,
+                        "operand_bytes": [
+                          0,
+                          1
+                        ],
+                        "operands": {
+                          "ConstantPool": 1
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "return",
+                        "offset": 4,
+                        "opcode": 177,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    42,
+                    183,
+                    0,
+                    1,
+                    177
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 1
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 16,
+            "offset": 409
+          }
+        ],
+        "descriptor_index": 15,
+        "name_index": 14
+      },
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 51,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [
+                    {
+                      "declared_length": 6,
+                      "kind": {
+                        "Known": {
+                          "LineNumberTable": {
+                            "entries": [
+                              {
+                                "line_number": 5,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LineNumberTable",
+                      "name_index": 17,
+                      "offset": 497
+                    },
+                    {
+                      "declared_length": 12,
+                      "kind": {
+                        "Known": {
+                          "LocalVariableTable": {
+                            "entries": [
+                              {
+                                "descriptor_index": 20,
+                                "index": 0,
+                                "length": 9,
+                                "name_index": 19,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LocalVariableTable",
+                      "name_index": 18,
+                      "offset": 509
+                    }
+                  ],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0,
+                        3,
+                        4,
+                        5,
+                        8
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 3,
+                        "mnemonic": "new",
+                        "offset": 0,
+                        "opcode": 187,
+                        "operand_bytes": [
+                          0,
+                          2
+                        ],
+                        "operands": {
+                          "Type": 2
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "dup",
+                        "offset": 3,
+                        "opcode": 89,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "aload_0",
+                        "offset": 4,
+                        "opcode": 42,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 3,
+                        "mnemonic": "invokespecial",
+                        "offset": 5,
+                        "opcode": 183,
+                        "operand_bytes": [
+                          0,
+                          3
+                        ],
+                        "operands": {
+                          "ConstantPool": 3
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "areturn",
+                        "offset": 8,
+                        "opcode": 176,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    187,
+                    0,
+                    2,
+                    89,
+                    42,
+                    183,
+                    0,
+                    3,
+                    176
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 3
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 16,
+            "offset": 470
+          }
+        ],
+        "descriptor_index": 22,
+        "name_index": 21
+      },
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 51,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [
+                    {
+                      "declared_length": 6,
+                      "kind": {
+                        "Known": {
+                          "LineNumberTable": {
+                            "entries": [
+                              {
+                                "line_number": 9,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LineNumberTable",
+                      "name_index": 17,
+                      "offset": 562
+                    },
+                    {
+                      "declared_length": 12,
+                      "kind": {
+                        "Known": {
+                          "LocalVariableTable": {
+                            "entries": [
+                              {
+                                "descriptor_index": 20,
+                                "index": 0,
+                                "length": 9,
+                                "name_index": 19,
+                                "start_pc": 0
+                              }
+                            ]
+                          }
+                        }
+                      },
+                      "name": "LocalVariableTable",
+                      "name_index": 18,
+                      "offset": 574
+                    }
+                  ],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0,
+                        3,
+                        4,
+                        5,
+                        8
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 3,
+                        "mnemonic": "new",
+                        "offset": 0,
+                        "opcode": 187,
+                        "operand_bytes": [
+                          0,
+                          4
+                        ],
+                        "operands": {
+                          "Type": 4
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "dup",
+                        "offset": 3,
+                        "opcode": 89,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "aload_0",
+                        "offset": 4,
+                        "opcode": 42,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      },
+                      {
+                        "length": 3,
+                        "mnemonic": "invokespecial",
+                        "offset": 5,
+                        "opcode": 183,
+                        "operand_bytes": [
+                          0,
+                          5
+                        ],
+                        "operands": {
+                          "ConstantPool": 5
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "areturn",
+                        "offset": 8,
+                        "opcode": 176,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    187,
+                    0,
+                    4,
+                    89,
+                    42,
+                    183,
+                    0,
+                    5,
+                    176
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 3
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 16,
+            "offset": 535
+          }
+        ],
+        "descriptor_index": 22,
+        "name_index": 23
+      }
+    ],
+    "super_class": 7,
+    "this_class": 6,
+    "version": {
+      "major": 52,
+      "minor": 0
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

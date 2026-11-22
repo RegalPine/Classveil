@@ -1,0 +1,195 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              87,
+              105,
+              100,
+              101,
+              73,
+              110,
+              115,
+              110,
+              115
+            ],
+            "value": "WideInsns"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 3
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              119,
+              105,
+              100,
+              101
+            ],
+            "value": "wide"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              86
+            ],
+            "value": "()V"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              111,
+              100,
+              101
+            ],
+            "value": "Code"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 23,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0,
+                        4,
+                        10
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 4,
+                        "mnemonic": "wide",
+                        "offset": 0,
+                        "opcode": 196,
+                        "operand_bytes": [
+                          21,
+                          1,
+                          44
+                        ],
+                        "operands": {
+                          "WideLocal": {
+                            "index": 300,
+                            "modified_opcode": 21
+                          }
+                        }
+                      },
+                      {
+                        "length": 6,
+                        "mnemonic": "wide",
+                        "offset": 4,
+                        "opcode": 196,
+                        "operand_bytes": [
+                          132,
+                          1,
+                          44,
+                          3,
+                          232
+                        ],
+                        "operands": {
+                          "WideIinc": {
+                            "constant": 1000,
+                            "index": 300
+                          }
+                        }
+                      },
+                      {
+                        "length": 1,
+                        "mnemonic": "return",
+                        "offset": 10,
+                        "opcode": 177,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    196,
+                    21,
+                    1,
+                    44,
+                    196,
+                    132,
+                    1,
+                    44,
+                    3,
+                    232,
+                    177
+                  ],
+                  "exception_table": [],
+                  "max_locals": 400,
+                  "max_stack": 1
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 7,
+            "offset": 87
+          }
+        ],
+        "descriptor_index": 6,
+        "name_index": 5
+      }
+    ],
+    "super_class": 4,
+    "this_class": 2,
+    "version": {
+      "major": 52,
+      "minor": 0
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

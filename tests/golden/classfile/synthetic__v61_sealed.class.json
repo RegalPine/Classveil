@@ -1,0 +1,152 @@
+{
+  "class_file": {
+    "access_flags": 1057,
+    "attributes": [
+      {
+        "declared_length": 6,
+        "kind": {
+          "Known": {
+            "PermittedSubclasses": {
+              "classes": [
+                6,
+                8
+              ]
+            }
+          }
+        },
+        "name": "PermittedSubclasses",
+        "name_index": 9,
+        "offset": 109
+      }
+    ],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              83,
+              101,
+              97,
+              108,
+              101,
+              100,
+              83,
+              104,
+              97,
+              112,
+              101
+            ],
+            "value": "SealedShape"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 3
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              105,
+              114,
+              99,
+              108,
+              101
+            ],
+            "value": "Circle"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 5
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              83,
+              113,
+              117,
+              97,
+              114,
+              101
+            ],
+            "value": "Square"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 7
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              80,
+              101,
+              114,
+              109,
+              105,
+              116,
+              116,
+              101,
+              100,
+              83,
+              117,
+              98,
+              99,
+              108,
+              97,
+              115,
+              115,
+              101,
+              115
+            ],
+            "value": "PermittedSubclasses"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [],
+    "super_class": 4,
+    "this_class": 2,
+    "version": {
+      "major": 61,
+      "minor": 0
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

@@ -777,7 +777,7 @@ impl Validator<'_> {
                                 format!(
                                     "local variable scope [{}, {}) outside code length {code_length}",
                                     entry.start_pc,
-                                    entry.start_pc + entry.length
+                                    u32::from(entry.start_pc) + u32::from(entry.length)
                                 ),
                                 context,
                             );

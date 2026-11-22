@@ -1,0 +1,188 @@
+{
+  "class_file": {
+    "access_flags": 32768,
+    "attributes": [
+      {
+        "declared_length": 22,
+        "kind": {
+          "Known": {
+            "Module": {
+              "exports": [],
+              "module_flags": 0,
+              "module_name_index": 4,
+              "module_version_index": null,
+              "opens": [],
+              "provides": [],
+              "requires": [
+                {
+                  "requires_flags": 32768,
+                  "requires_index": 6,
+                  "requires_version_index": null
+                }
+              ],
+              "uses": []
+            }
+          }
+        },
+        "name": "Module",
+        "name_index": 9,
+        "offset": 116
+      },
+      {
+        "declared_length": 4,
+        "kind": {
+          "Known": {
+            "ModulePackages": {
+              "packages": [
+                8
+              ]
+            }
+          }
+        },
+        "name": "ModulePackages",
+        "name_index": 10,
+        "offset": 144
+      }
+    ],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              109,
+              111,
+              100,
+              117,
+              108,
+              101,
+              45,
+              105,
+              110,
+              102,
+              111
+            ],
+            "value": "module-info"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              99,
+              111,
+              109,
+              46,
+              101,
+              120,
+              97,
+              109,
+              112,
+              108,
+              101
+            ],
+            "value": "com.example"
+          }
+        },
+        {
+          "Module": {
+            "name_index": 3
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              46,
+              98,
+              97,
+              115,
+              101
+            ],
+            "value": "java.base"
+          }
+        },
+        {
+          "Module": {
+            "name_index": 5
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              99,
+              111,
+              109,
+              47,
+              101,
+              120,
+              97,
+              109,
+              112,
+              108,
+              101
+            ],
+            "value": "com/example"
+          }
+        },
+        {
+          "Package": {
+            "name_index": 7
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              77,
+              111,
+              100,
+              117,
+              108,
+              101
+            ],
+            "value": "Module"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              77,
+              111,
+              100,
+              117,
+              108,
+              101,
+              80,
+              97,
+              99,
+              107,
+              97,
+              103,
+              101,
+              115
+            ],
+            "value": "ModulePackages"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [],
+    "super_class": null,
+    "this_class": 2,
+    "version": {
+      "major": 53,
+      "minor": 0
+    }
+  },
+  "diagnostics": [],
+  "status": "Validated"
+}

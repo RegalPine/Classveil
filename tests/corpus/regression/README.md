@@ -5,4 +5,8 @@
 每个样本必须在 `../manifest.json` 登记：来源、SHA-256、发现时间、缺陷编号、
 修复版本与预期行为。Fuzz 发现的崩溃样本经确认后进入本目录。
 
-当前状态：M1 实施期间未发现需要固化的解析缺陷（fuzz 与变异扫描见验收报告）。
+当前样本：
+
+| 样本 | 缺陷 | 发现方式 | 修复 |
+|---|---|---|---|
+| lvt_scope_overflow.class | M1-DEF-001：LVT 作用域诊断消息中 u16 加法溢出（debug panic） | length-field bombardment 变异测试（2026-11-22） | validation.rs 改用 u32 算术 |

@@ -1,0 +1,200 @@
+{
+  "class_file": {
+    "access_flags": 33,
+    "attributes": [],
+    "constant_pool": {
+      "slots": [
+        "Unusable",
+        {
+          "Utf8": {
+            "raw": [
+              84,
+              101,
+              115,
+              116
+            ],
+            "value": "Test"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 1
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              106,
+              97,
+              118,
+              97,
+              47,
+              108,
+              97,
+              110,
+              103,
+              47,
+              79,
+              98,
+              106,
+              101,
+              99,
+              116
+            ],
+            "value": "java/lang/Object"
+          }
+        },
+        {
+          "Class": {
+            "name_index": 3
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              84,
+              101,
+              115,
+              116,
+              46,
+              106,
+              97,
+              118,
+              97
+            ],
+            "value": "Test.java"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              114,
+              117,
+              110
+            ],
+            "value": "run"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              40,
+              41,
+              86
+            ],
+            "value": "()V"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              67,
+              111,
+              100,
+              101
+            ],
+            "value": "Code"
+          }
+        },
+        {
+          "Utf8": {
+            "raw": [
+              83,
+              111,
+              117,
+              114,
+              99,
+              101,
+              70,
+              105,
+              108,
+              101
+            ],
+            "value": "SourceFile"
+          }
+        }
+      ]
+    },
+    "fields": [],
+    "interfaces": [],
+    "methods": [
+      {
+        "access_flags": 1,
+        "attributes": [
+          {
+            "declared_length": 13,
+            "kind": {
+              "Known": {
+                "Code": {
+                  "attributes": [],
+                  "bytecode": {
+                    "boundaries": {
+                      "offsets": [
+                        0
+                      ]
+                    },
+                    "instructions": [
+                      {
+                        "length": 1,
+                        "mnemonic": "return",
+                        "offset": 0,
+                        "opcode": 177,
+                        "operand_bytes": [],
+                        "operands": "None"
+                      }
+                    ]
+                  },
+                  "code": [
+                    177
+                  ],
+                  "exception_table": [],
+                  "max_locals": 1,
+                  "max_stack": 0
+                }
+              }
+            },
+            "name": "Code",
+            "name_index": 8,
+            "offset": 106
+          },
+          {
+            "declared_length": 2,
+            "kind": {
+              "Unknown": {
+                "raw_info": {
+                  "bytes": [
+                    0,
+                    5
+                  ],
+                  "offset": 131
+                }
+              }
+            },
+            "name": "SourceFile",
+            "name_index": 9,
+            "offset": 125
+          }
+        ],
+        "descriptor_index": 7,
+        "name_index": 6
+      }
+    ],
+    "super_class": 4,
+    "this_class": 2,
+    "version": {
+      "major": 52,
+      "minor": 0
+    }
+  },
+  "diagnostics": [
+    {
+      "byte_offset": 125,
+      "code": "CV-VAL-ATT-001",
+      "code_offset": null,
+      "context": "Method",
+      "message": "attribute \"SourceFile\" is not allowed on Method owner",
+      "severity": "Error"
+    }
+  ],
+  "status": "Parsed"
+}

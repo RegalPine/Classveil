@@ -1134,6 +1134,17 @@
     "class_version": "52.0"
   },
   {
+    "path": "regression/lvt_scope_overflow.class",
+    "category": "regression",
+    "origin": "synthetic",
+    "compiler": "classveil-synthetic-gen-1",
+    "expected": "diagnostics",
+    "notes": "M1-DEF-001 u16 overflow in LVT scope diagnostic; fixed",
+    "sample_id": "JAVA-CORPUS-F62DE29B7597",
+    "sha256": "2f0ff3f1a0d675f7a0f06d7a3893b194c5f7fefa9fdf285eb64edf18b1cfcdaa",
+    "class_version": "52.0"
+  },
+  {
     "path": "synthetic/exception_table.class",
     "category": "bytecode",
     "origin": "synthetic",
