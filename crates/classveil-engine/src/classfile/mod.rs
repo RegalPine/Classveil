@@ -17,7 +17,9 @@ pub mod diagnostics;
 pub mod error;
 pub mod header;
 pub mod limits;
+pub mod parser;
 pub mod structure;
+pub mod validation;
 pub mod version;
 
 #[cfg(test)]
@@ -33,5 +35,7 @@ pub use diagnostics::{ClassDiagnostic, DiagnosticCollector, DiagnosticSeverity};
 pub use error::ClassParseError;
 pub use header::{ClassHeader, parse_header};
 pub use limits::{AllocationBudget, ParseLimits};
+pub use parser::{ClassParser, ParseOptions, ParseStatus, ParsedClass};
 pub use structure::{ClassAccessFlags, ClassFile, FieldInfo, MethodInfo};
+pub use validation::{ClassValidator, ValidationReport};
 pub use version::{ClassFileVersion, VersionAssessment, VersionSupportStatus};

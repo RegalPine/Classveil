@@ -155,6 +155,11 @@ impl DiagnosticCollector {
         self.diagnostics.push(diagnostic);
     }
 
+    /// Appends findings from another source, preserving order.
+    pub fn extend(&mut self, diagnostics: impl IntoIterator<Item = ClassDiagnostic>) {
+        self.diagnostics.extend(diagnostics);
+    }
+
     /// Records an Error-severity finding.
     pub fn error(&mut self, code: &str, message: impl Into<String>) {
         self.push(ClassDiagnostic::new(
