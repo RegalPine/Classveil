@@ -109,6 +109,13 @@ impl OperandStack {
         &self.values
     }
 
+    /// Mutable value access for in-place type replacement (constructor
+    /// initialization, JRX-M2-005 §6.4). Slot widths never change here:
+    /// uninitialized references are always category 1.
+    pub(crate) fn values_mut(&mut self) -> &mut [StackValue] {
+        &mut self.values
+    }
+
     /// Pushes one value, checking legality and slot capacity.
     pub fn push(&mut self, value: StackValue) -> Result<(), SemanticError> {
         if !value.value_type.is_stack_value() {

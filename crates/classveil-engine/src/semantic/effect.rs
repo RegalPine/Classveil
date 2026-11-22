@@ -9,6 +9,9 @@
 
 use serde::Serialize;
 
+use crate::classfile::constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
+use crate::classfile::descriptor::{ReturnType, parse_field_descriptor, parse_method_descriptor};
+
 use super::error::SemanticError;
 use super::types::VerificationType;
 
@@ -225,6 +228,218 @@ pub fn check_input(
             found: format!("{} ({mnemonic})", value.describe()),
         })
     }
+}
+
+/// Resolved field access facts (JRX-M2-006 §4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldAccess {
+    /// Declaring class internal name from the Fieldref.
+    pub owner: String,
+    /// Field name.
+    pub name: String,
+    /// Field verification type from the descriptor.
+    pub value_type: VerificationType,
+}
+
+/// Resolved invocation facts (JRX-M2-006 §4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodInvocation {
+    /// Declaring class/interface; `None` for invokedynamic call sites.
+    pub owner: Option<String>,
+    /// Method name (`<init>` included).
+    pub name: String,
+    /// Parameter verification types in declaration order.
+    pub parameters: Vec<VerificationType>,
+    /// Return verification type; `None` for void.
+    pub return_type: Option<VerificationType>,
+}
+
+fn unresolved(index: ConstantPoolIndex, what: &str) -> SemanticError {
+    SemanticError::InvalidOperand {
+        detail: format!("constant pool index {} does not resolve to {what}", index.0),
+    }
+}
+
+fn bad_descriptor(text: &str, error: impl std::fmt::Display) -> SemanticError {
+    SemanticError::InvalidOperand {
+        detail: format!("descriptor {text:?} invalid: {error}"),
+    }
+}
+
+fn name_and_type(
+    pool: &ConstantPool,
+    index: ConstantPoolIndex,
+) -> Result<(String, String), SemanticError> {
+    let Some(ConstantPoolEntry::NameAndType {
+        name_index,
+        descriptor_index,
+    }) = pool.get(index)
+    else {
+        return Err(unresolved(index, "NameAndType"));
+    };
+    let name = pool
+        .utf8(*name_index)
+        .ok_or_else(|| unresolved(*name_index, "Utf8 name"))?
+        .to_string();
+    let descriptor = pool
+        .utf8(*descriptor_index)
+        .ok_or_else(|| unresolved(*descriptor_index, "Utf8 descriptor"))?
+        .to_string();
+    Ok((name, descriptor))
+}
+
+/// Resolves a Fieldref into owner/name/type (get/put static/field).
+pub fn resolve_field(
+    pool: &ConstantPool,
+    index: ConstantPoolIndex,
+) -> Result<FieldAccess, SemanticError> {
+    let Some(ConstantPoolEntry::Fieldref {
+        class_index,
+        name_and_type_index,
+    }) = pool.get(index)
+    else {
+        return Err(unresolved(index, "Fieldref"));
+    };
+    let owner = pool
+        .class_name(*class_index)
+        .ok_or_else(|| unresolved(*class_index, "Class"))?
+        .to_string();
+    let (name, descriptor) = name_and_type(pool, *name_and_type_index)?;
+    let field = parse_field_descriptor(&descriptor).map_err(|e| bad_descriptor(&descriptor, e))?;
+    Ok(FieldAccess {
+        owner,
+        name,
+        value_type: VerificationType::from_field_type(&field),
+    })
+}
+
+fn invocation_from_descriptor(
+    owner: Option<String>,
+    name: String,
+    descriptor: &str,
+) -> Result<MethodInvocation, SemanticError> {
+    let parsed = parse_method_descriptor(descriptor).map_err(|e| bad_descriptor(descriptor, e))?;
+    let parameters = parsed
+        .parameters
+        .iter()
+        .map(VerificationType::from_field_type)
+        .collect();
+    let return_type = match &parsed.return_type {
+        ReturnType::Void => None,
+        ReturnType::Field(field) => Some(VerificationType::from_field_type(field)),
+    };
+    Ok(MethodInvocation {
+        owner,
+        name,
+        parameters,
+        return_type,
+    })
+}
+
+/// Resolves a Methodref or InterfaceMethodref (JVMS 5.4.3.3/5.4.3.4).
+pub fn resolve_method(
+    pool: &ConstantPool,
+    index: ConstantPoolIndex,
+) -> Result<MethodInvocation, SemanticError> {
+    let (class_index, name_and_type_index) = match pool.get(index) {
+        Some(ConstantPoolEntry::Methodref {
+            class_index,
+            name_and_type_index,
+        })
+        | Some(ConstantPoolEntry::InterfaceMethodref {
+            class_index,
+            name_and_type_index,
+        }) => (*class_index, *name_and_type_index),
+        _ => return Err(unresolved(index, "Methodref/InterfaceMethodref")),
+    };
+    let owner = pool
+        .class_name(class_index)
+        .ok_or_else(|| unresolved(class_index, "Class"))?
+        .to_string();
+    let (name, descriptor) = name_and_type(pool, name_and_type_index)?;
+    invocation_from_descriptor(Some(owner), name, &descriptor)
+}
+
+/// Resolves an InvokeDynamic call site descriptor; the bootstrap method
+/// is never executed (JRX-M2-006 §4.4).
+pub fn resolve_dynamic_call(
+    pool: &ConstantPool,
+    index: ConstantPoolIndex,
+) -> Result<MethodInvocation, SemanticError> {
+    let Some(ConstantPoolEntry::InvokeDynamic {
+        name_and_type_index,
+        ..
+    }) = pool.get(index)
+    else {
+        return Err(unresolved(index, "InvokeDynamic"));
+    };
+    let (name, descriptor) = name_and_type(pool, *name_and_type_index)?;
+    invocation_from_descriptor(None, name, &descriptor)
+}
+
+/// Resolves the verification type pushed by ldc/ldc_w/ldc2_w
+/// (JVMS 6.5.ldc*; `wide` selects ldc2_w). Version gates: MethodHandle
+/// and MethodType require major >= 51, Dynamic (condy) >= 55.
+pub fn resolve_loadable(
+    pool: &ConstantPool,
+    index: ConstantPoolIndex,
+    major: u16,
+    wide: bool,
+) -> Result<VerificationType, SemanticError> {
+    let entry = pool
+        .get(index)
+        .ok_or_else(|| unresolved(index, "loadable constant"))?;
+    let require = |minimum: u16, what: &str| -> Result<(), SemanticError> {
+        if major < minimum {
+            return Err(SemanticError::VersionConstraint {
+                detail: format!("{what} constant requires major >= {minimum}, class is {major}"),
+            });
+        }
+        Ok(())
+    };
+    let value = match entry {
+        ConstantPoolEntry::Integer { .. } => VerificationType::Integer,
+        ConstantPoolEntry::Float { .. } => VerificationType::Float,
+        ConstantPoolEntry::Long { .. } => VerificationType::Long,
+        ConstantPoolEntry::Double { .. } => VerificationType::Double,
+        ConstantPoolEntry::String { .. } => VerificationType::object("java/lang/String"),
+        ConstantPoolEntry::Class { .. } => VerificationType::object("java/lang/Class"),
+        ConstantPoolEntry::MethodHandle { .. } => {
+            require(51, "MethodHandle")?;
+            VerificationType::object("java/lang/invoke/MethodHandle")
+        }
+        ConstantPoolEntry::MethodType { .. } => {
+            require(51, "MethodType")?;
+            VerificationType::object("java/lang/invoke/MethodType")
+        }
+        ConstantPoolEntry::Dynamic {
+            name_and_type_index,
+            ..
+        } => {
+            require(55, "Dynamic")?;
+            let (_, descriptor) = name_and_type(pool, *name_and_type_index)?;
+            let field =
+                parse_field_descriptor(&descriptor).map_err(|e| bad_descriptor(&descriptor, e))?;
+            VerificationType::from_field_type(&field)
+        }
+        _ => return Err(unresolved(index, "loadable constant")),
+    };
+    if wide != value.is_category2() {
+        return Err(SemanticError::InvalidOperand {
+            detail: if wide {
+                format!(
+                    "ldc2_w requires a Long/Double constant, found {}",
+                    value.describe()
+                )
+            } else {
+                format!(
+                    "ldc/ldc_w cannot load category 2 constant {}",
+                    value.describe()
+                )
+            },
+        });
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
