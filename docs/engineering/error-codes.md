@@ -75,6 +75,54 @@
 | CV-VAL-VER-001 | 不支持的 Class 版本 |
 | CV-VAL-VER-002 | 版本/特性组合非法（含 Preview 警告） |
 
+### Engine / JVM 语义诊断（M2，CV-SEM-*，JRX-M2-009 §18.2 十二分类，M2 计划冻结决策 6）
+
+复用 M1 ClassDiagnostic 双轨体系：规范违反 → Error；Unsupported/Metadata 缺失 → Warning（不得伪装成非法，不得自动判 Passed/Failed）；致命内部错误 → SemanticError（CV-SEM-ENG-*，From 到 EngineError）。
+
+| 编码 | 含义 |
+|---|---|
+| CV-SEM-INST-001 | 指令操作数不符合语义约束 |
+| CV-SEM-INST-002 | 指令在当前 Class 版本不允许 |
+| CV-SEM-INST-003 | 未定义/保留 opcode 进入语义求值 |
+| CV-SEM-STACK-001 | 操作数栈下溢 |
+| CV-SEM-STACK-002 | 操作数栈溢出（max_stack，按 slot 计量） |
+| CV-SEM-STACK-003 | 栈操作 Category 不匹配（dup/swap/pop2） |
+| CV-SEM-STACK-004 | 栈值类型不满足指令输入约束 |
+| CV-SEM-LOCAL-001 | 局部变量索引越界（max_locals） |
+| CV-SEM-LOCAL-002 | 局部变量 load/store 类型不匹配 |
+| CV-SEM-LOCAL-003 | 访问不可用/第二槽位局部变量 |
+| CV-SEM-LOCAL-004 | 局部变量状态不变量违反（孤立 SecondSlot 等） |
+| CV-SEM-FRAME-001 | 初始帧非法（参数 vs max_locals） |
+| CV-SEM-FRAME-002 | 帧转换失败 |
+| CV-SEM-FRAME-003 | 汇合点帧合并不兼容 |
+| CV-SEM-FRAME-004 | 传播预算耗尽，推导不完整（Incomplete） |
+| CV-SEM-TYPE-001 | 验证类型不匹配 |
+| CV-SEM-TYPE-002 | 合并类型不兼容 |
+| CV-SEM-TYPE-003 | Uninitialized 对象分配点身份误用 |
+| CV-SEM-CTOR-001 | 未初始化 this 误用 |
+| CV-SEM-CTOR-002 | 构造方法调用非法（super/this 规则） |
+| CV-SEM-CTOR-003 | 未初始化对象被传递/返回/使用 |
+| CV-SEM-INVOKE-001 | 调用 receiver 类型非法 |
+| CV-SEM-INVOKE-002 | 调用参数类型/数量不匹配 |
+| CV-SEM-INVOKE-003 | invokeinterface 操作数非法（count/zero） |
+| CV-SEM-INVOKE-004 | invokedynamic 调用点非法 |
+| CV-SEM-FIELD-001 | 字段引用/描述符非法 |
+| CV-SEM-FIELD-002 | 字段访问 receiver/值类型不匹配 |
+| CV-SEM-HANDLER-001 | 异常处理器入口帧非法 |
+| CV-SEM-HANDLER-002 | catch_type 非法 |
+| CV-SEM-STACKMAP-001 | StackMap 帧偏移非法（边界/顺序/范围） |
+| CV-SEM-STACKMAP-002 | StackMap 帧结构非法（chop/append/容量） |
+| CV-SEM-STACKMAP-003 | verification_type_info 非法（CP 索引/Uninitialized 指向非 new） |
+| CV-SEM-STACKMAP-004 | 声明帧与推导帧不兼容 |
+| CV-SEM-STACKMAP-005 | 版本规则要求的 StackMap 帧缺失 |
+| CV-SEM-META-001 | 类层次元数据缺失，关系 Unknown |
+| CV-SEM-META-002 | 语义所需常量池引用无法解析 |
+| CV-SEM-UNS-001 | 不支持的语义（jsr/ret、旧式类型推断验证） |
+| CV-SEM-ENG-001 | SemanticError::InputNotReady（语义输入前置不满足） |
+| CV-SEM-ENG-002 | SemanticError::ResourceLimitExceeded（语义资源预算耗尽） |
+
+SemanticError 其余变体与诊断码同表映射（StackUnderflow→STACK-001、StackOverflow→STACK-002、StackCategoryMismatch→STACK-003、StackTypeMismatch→STACK-004、LocalIndexOutOfRange→LOCAL-001、LocalTypeMismatch→LOCAL-002、UnusableLocal→LOCAL-003、LocalInvariantViolation→LOCAL-004、TypeMismatch→TYPE-001、InvalidOperand→INST-001、InvalidFrame→FRAME-001、Unsupported→UNS-001、MetadataMissing→META-001）。
+
 ## Application（classveil-application）
 
 | 编码 | 变体 | 含义 |

@@ -9,5 +9,6 @@
 
 pub mod classfile;
 pub mod error;
+pub mod semantic;
 
 pub use error::EngineError;

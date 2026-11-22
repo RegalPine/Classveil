@@ -23,7 +23,7 @@ pub mod validation;
 pub mod version;
 
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
 
 pub use attribute::{AttributeInfo, AttributeKind, AttributeOwner, KnownAttribute};
 pub use binary::ClassReader;
