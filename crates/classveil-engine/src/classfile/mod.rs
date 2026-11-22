@@ -7,18 +7,27 @@
 //! analysis (M2+). The engine never executes target code and treats every
 //! input as untrusted.
 
+pub mod attribute;
 pub mod binary;
 pub mod constant_pool;
+pub mod descriptor;
 pub mod diagnostics;
 pub mod error;
 pub mod header;
 pub mod limits;
+pub mod structure;
 pub mod version;
 
+#[cfg(test)]
+mod testutil;
+
+pub use attribute::{AttributeInfo, AttributeKind, AttributeOwner};
 pub use binary::ClassReader;
 pub use constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
+pub use descriptor::{FieldType, MethodDescriptor, ReturnType};
 pub use diagnostics::{ClassDiagnostic, DiagnosticCollector, DiagnosticSeverity};
 pub use error::ClassParseError;
 pub use header::{ClassHeader, parse_header};
 pub use limits::{AllocationBudget, ParseLimits};
+pub use structure::{ClassAccessFlags, ClassFile, FieldInfo, MethodInfo};
 pub use version::{ClassFileVersion, VersionAssessment, VersionSupportStatus};
