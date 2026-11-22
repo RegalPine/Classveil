@@ -17,6 +17,8 @@ pub mod cfg_builder;
 pub mod diagnostics;
 pub mod dominance;
 pub mod error;
+pub mod ir;
+pub mod lifting;
 pub mod limits;
 pub mod loop_;
 
@@ -29,6 +31,10 @@ pub use dominance::{
     DominanceInfo, DominatorTree, PostDominatorTree, compute_dominance, compute_post_dominance,
 };
 pub use error::AnalysisError;
+pub use ir::{
+    IrBlock, IrOperation, IrTerminator, IrValue, Lifted, MethodIR, SourceMapping, ValueId,
+};
+pub use lifting::lift_method;
 pub use limits::{AnalysisBudget, AnalysisLimits, CancellationToken};
 
 /// Unified analysis result status (JRX-M3-001 §9.1).

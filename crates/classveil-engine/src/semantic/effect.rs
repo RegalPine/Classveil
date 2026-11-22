@@ -231,7 +231,7 @@ pub fn check_input(
 }
 
 /// Resolved field access facts (JRX-M2-006 §4.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FieldAccess {
     /// Declaring class internal name from the Fieldref.
     pub owner: String,
@@ -242,7 +242,7 @@ pub struct FieldAccess {
 }
 
 /// Resolved invocation facts (JRX-M2-006 §4.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MethodInvocation {
     /// Declaring class/interface; `None` for invokedynamic call sites.
     pub owner: Option<String>,
