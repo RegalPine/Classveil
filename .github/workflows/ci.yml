@@ -1,0 +1,144 @@
+name: Classveil CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: classveil-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Quality Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Single toolchain source: rust-toolchain.toml (WF-003 / WF-007).
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo --version
+          rustup show active-toolchain
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: quality
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check
+        run: cargo check --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Documentation tests
+        run: cargo test --workspace --doc --locked
+
+      - name: Documentation build
+        run: cargo doc --workspace --no-deps --locked
+
+  msrv:
+    name: MSRV Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # MSRV is governed separately from the build toolchain; keep in sync
+      # with workspace rust-version (docs/engineering/toolchain.md).
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Check with MSRV
+        run: cargo +1.88.0 check --workspace --locked
+
+  dependency:
+    name: Dependency Governance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Deny check
+        run: cargo deny check
+
+      - name: Security audit
+        run: cargo audit
+
+  architecture:
+    name: Architecture Boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Architecture check
+        run: python3 scripts/architecture-check.py
+
+  cross-platform:
+    name: Cross Platform (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check
+        run: cargo check --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
