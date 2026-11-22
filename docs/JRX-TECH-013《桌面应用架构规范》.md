@@ -1,0 +1,1202 @@
+# JRX-TECH-013《桌面应用架构规范》
+
+- **规范编号**：JRX-TECH-013
+- **规范名称**：Desktop Architecture Specification
+- **所属系列**：JRX-TECH
+- **版本**：1.0
+- **状态**：设计基线
+- **适用产品**：Classveil Desktop
+- **技术基线**：Rust + egui + eframe
+- **前置规范**：
+  - JRX-TECH-001《技术架构总体设计规范》
+  - JRX-TECH-002《Rust Workspace 总体结构规范》
+  - JRX-TECH-003《Crate 边界与依赖治理规范》
+  - JRX-TECH-004《Core Engine API 规范》
+  - JRX-TECH-006《Application Services 架构规范》
+  - JRX-TECH-007《Task Runtime 架构规范》
+  - JRX-TECH-008《Pipeline Execution Runtime 规范》
+  - JRX-TECH-009《Resource & Cancellation Runtime 规范》
+  - JRX-TECH-011《SQLite 数据架构规范》
+  - JRX-TECH-012《分析产物存储架构规范》
+
+---
+
+## 1. 建设目标
+
+### 1.1 建设背景
+
+Classveil Desktop 是 Classveil 的图形化桌面应用。
+
+桌面应用负责为用户提供：
+
+- 项目管理。
+- Java 文件与 JAR 导入。
+- Class 文件浏览。
+- Java 反编译。
+- 字节码浏览。
+- AST 与 IR 浏览。
+- 控制流和数据流分析结果展示。
+- 诊断信息展示。
+- 反编译质量评估。
+- 分析任务管理。
+- Artifact 管理。
+- 源码检索与导航。
+- 结果导出。
+
+桌面端必须复用 Classveil Application Services 和 Core Engine，不得重新实现业务逻辑。
+
+### 1.2 设计目标
+
+1. 建立独立 Desktop Presentation Layer。
+2. 统一 egui/eframe 应用结构。
+3. 建立视图、状态和事件管理机制。
+4. 建立 UI 与 Application Services 的调用边界。
+5. 支持长时间运行的分析任务。
+6. 支持异步操作与 UI 帧循环协调。
+7. 支持大型源码和分析结果的渐进式展示。
+8. 支持多工作区、多面板布局。
+9. 支持跨平台运行。
+10. 保持 Desktop 与 CLI 的业务能力一致。
+
+### 1.3 非目标
+
+本规范不负责：
+
+- Engine 算法实现。
+- Application Services 内部业务流程。
+- CLI 命令设计。
+- Agent Skill 指令设计。
+- 数据库 Schema。
+- Artifact 文件格式。
+- 自定义图形渲染引擎。
+- 云端协作。
+- 多用户远程会话。
+
+---
+
+## 2. 总体架构
+
+### 2.1 架构定位
+
+Desktop 属于 Presentation Layer。
+
+其职责是将用户交互转换为 Application Commands，并将 Application Query 和 Events 转换为可视化界面。
+
+```mermaid
+flowchart TB
+    USER["User"]
+
+    subgraph Desktop["Classveil Desktop"]
+        SHELL["Application Shell"]
+        ROUTER["View Router"]
+        VIEWS["Views"]
+        STATE["Presentation State"]
+        ADAPTER["Application Adapter"]
+        EVENTS["Event Dispatcher"]
+    end
+
+    subgraph Application["Application Layer"]
+        CMD["Command Services"]
+        QUERY["Query Services"]
+        TASK["Task Runtime"]
+        PIPE["Pipeline Runtime"]
+    end
+
+    subgraph Core["Core Platform"]
+        DOMAIN["Domain"]
+        ENGINE["Core Engine"]
+        INFRA["Infrastructure"]
+    end
+
+    USER --> SHELL
+    SHELL --> ROUTER
+    ROUTER --> VIEWS
+    VIEWS --> STATE
+    VIEWS --> ADAPTER
+    ADAPTER --> CMD
+    ADAPTER --> QUERY
+    CMD --> TASK
+    TASK --> PIPE
+    PIPE --> ENGINE
+    CMD --> DOMAIN
+    QUERY --> INFRA
+    EVENTS --> STATE
+    CMD --> EVENTS
+    TASK --> EVENTS
+```
+
+### 2.2 分层职责
+
+| 层次 | 主要职责 | 禁止事项 |
+|---|---|---|
+| Application Shell | 应用启动、窗口生命周期 | 实现业务逻辑 |
+| View Router | 页面和视图导航 | 操作 Engine |
+| Views | UI 组件和交互 | 直接访问 SQLite |
+| Presentation State | UI 状态 | 充当业务数据库 |
+| Application Adapter | 调用 Application API | 实现分析算法 |
+| Event Dispatcher | 应用事件转换 | 修改 Engine 内部状态 |
+| Application Services | 用例执行 | 依赖 egui |
+
+### 2.3 核心原则
+
+- UI 只负责呈现和交互。
+- Application Services 是业务操作唯一入口。
+- Presentation State 只保存界面状态。
+- Domain 不依赖 egui。
+- Engine 不依赖 egui。
+- Infrastructure 不依赖 UI 组件。
+- Desktop 不得绕过 Application Services 访问数据库。
+
+---
+
+## 3. 技术选型
+
+### 3.1 核心技术
+
+| 技术 | 职责 |
+|---|---|
+| Rust | 应用开发语言 |
+| egui | Immediate Mode GUI |
+| eframe | egui 应用框架 |
+| Tokio 或受控线程执行器 | 后台异步任务 |
+| clap | 不属于 Desktop，供 CLI 使用 |
+| SQLite | 通过 Application/Infrastructure 访问 |
+| Filesystem | 通过 Artifact API 访问 |
+
+### 3.2 egui/eframe 选型原则
+
+egui 适合构建：
+
+- 多面板桌面工具。
+- 代码分析工作台。
+- 结构化信息浏览器。
+- 调试与诊断工具。
+- 自定义可视化界面。
+
+Classveil 的界面主要由工具栏、树形导航、代码编辑/浏览区域、分析面板、诊断面板和任务面板构成。
+
+### 3.3 UI 框架约束
+
+- 不将 egui Context 传入 Domain。
+- 不将 egui Context 传入 Engine。
+- 不在 UI 渲染函数中执行阻塞式分析。
+- 不在 UI 帧循环中执行大型文件读取。
+- 不通过全局可变状态管理业务数据。
+- 不允许组件绕过统一 Application Adapter 调用底层设施。
+
+### 3.4 异步运行时
+
+桌面应用需要支持：
+
+- 长时间分析。
+- 多任务并发。
+- 文件导入。
+- 大型 Artifact 读取。
+- 后台索引。
+- 取消任务。
+- 任务状态更新。
+
+异步运行时必须统一管理，避免每个 UI 组件自行创建独立 Runtime。
+
+V1 可采用：
+
+- 一个受控 Tokio Runtime，或者
+- 专用后台线程池与消息通道。
+
+具体采用哪种实现，应结合 TECH-007、TECH-008 的运行时实现统一确定。
+
+不得在 UI 帧循环中创建和销毁 Runtime。
+
+---
+
+## 4. Workspace 工程结构
+
+### 4.1 目录设计
+
+建议 Desktop Crate 采用以下结构：
+
+```text
+crates/
+└── classveil-desktop/
+    └── src/
+        ├── main.rs
+        ├── lib.rs
+        │
+        ├── app/
+        │   ├── mod.rs
+        │   ├── application.rs
+        │   ├── shell.rs
+        │   └── lifecycle.rs
+        │
+        ├── bootstrap/
+        │   ├── mod.rs
+        │   ├── container.rs
+        │   └── configuration.rs
+        │
+        ├── presentation/
+        │   ├── mod.rs
+        │   ├── state/
+        │   ├── routing/
+        │   ├── commands/
+        │   └── events/
+        │
+        ├── views/
+        │   ├── dashboard/
+        │   ├── project/
+        │   ├── explorer/
+        │   ├── decompiler/
+        │   ├── bytecode/
+        │   ├── analysis/
+        │   ├── diagnostics/
+        │   ├── tasks/
+        │   └── settings/
+        │
+        ├── components/
+        │   ├── toolbar/
+        │   ├── navigation/
+        │   ├── tabs/
+        │   ├── tree/
+        │   ├── code_viewer/
+        │   ├── graph_viewer/
+        │   ├── data_table/
+        │   └── status_bar/
+        │
+        ├── adapters/
+        │   ├── application/
+        │   ├── events/
+        │   └── models/
+        │
+        ├── theme/
+        ├── localization/
+        └── resources/
+```
+
+### 4.2 模块职责
+
+| 模块 | 职责 |
+|---|---|
+| app | 应用生命周期 |
+| bootstrap | 依赖装配 |
+| presentation | UI 状态和交互协调 |
+| views | 页面 |
+| components | 可复用 UI 组件 |
+| adapters | Application API 适配 |
+| theme | 视觉主题 |
+| localization | 国际化 |
+| resources | 静态资源 |
+
+### 4.3 模块边界
+
+View 不得直接持有 SQLite Connection。
+
+View 不得直接持有 Core Engine 实例。
+
+View 通过 Application Adapter 使用 Application Services。
+
+---
+
+## 5. 应用启动与生命周期
+
+### 5.1 启动流程
+
+```mermaid
+flowchart TD
+    A["Process Start"] --> B["Load Configuration"]
+    B --> C["Initialize Logging"]
+    C --> D["Initialize Data Directory"]
+    D --> E["Initialize SQLite"]
+    E --> F["Run Migrations"]
+    F --> G["Initialize Artifact Storage"]
+    G --> H["Initialize Application Services"]
+    H --> I["Build Dependency Container"]
+    I --> J["Initialize eframe"]
+    J --> K["Render Main Window"]
+```
+
+### 5.2 Bootstrap 职责
+
+Bootstrap 负责：
+
+- 读取配置。
+- 初始化日志。
+- 初始化数据目录。
+- 初始化数据库。
+- 初始化 Artifact Storage。
+- 初始化 Application Services。
+- 创建依赖容器。
+- 创建 Desktop App。
+
+### 5.3 生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Running
+    Running --> ShuttingDown
+    ShuttingDown --> Stopped
+    Starting --> Failed
+    Running --> Failed
+    Failed --> ShuttingDown
+```
+
+### 5.4 关闭流程
+
+应用关闭时：
+
+1. 停止接受新的用户操作。
+2. 检查活动任务。
+3. 根据用户选择取消或等待任务。
+4. 发出协作式取消请求。
+5. 等待有限时间的资源释放。
+6. 保存允许持久化的 UI 状态。
+7. 关闭后台任务接收通道。
+8. 关闭数据库和存储服务。
+9. 释放 eframe 资源。
+
+不得在窗口关闭回调中无限等待任务完成。
+
+---
+
+## 6. 应用窗口与工作区
+
+### 6.1 主窗口
+
+Classveil Desktop 采用单主窗口工作台模式。
+
+主窗口由以下区域组成：
+
+| 区域 | 功能 |
+|---|---|
+| Main Toolbar | 全局操作 |
+| Navigation Sidebar | 项目与功能导航 |
+| Workspace | 当前工作内容 |
+| Inspector | 属性与结构信息 |
+| Bottom Panel | 任务、诊断和日志 |
+| Status Bar | 应用状态和资源信息 |
+
+### 6.2 布局结构
+
+```mermaid
+flowchart TB
+    TOOLBAR["Main Toolbar"]
+    BODY["Workspace Body"]
+    STATUS["Status Bar"]
+
+    subgraph BODY
+        NAV["Navigation Sidebar"]
+        CENTER["Main Workspace"]
+        INSPECTOR["Inspector Panel"]
+    end
+
+    subgraph CENTER
+        EDITOR["Content View"]
+        BOTTOM["Bottom Panel"]
+    end
+
+    TOOLBAR --> BODY
+    BODY --> STATUS
+```
+
+### 6.3 工作区模式
+
+V1 采用以下工作区：
+
+1. Dashboard。
+2. Project Workspace。
+3. Class Explorer。
+4. Decompiler Workspace。
+5. Analysis Workspace。
+6. Diagnostics Workspace。
+7. Task Center。
+8. Settings。
+
+### 6.4 工作区状态
+
+允许持久化：
+
+- 最近打开的 Project。
+- 当前工作区。
+- 面板展开状态。
+- 面板尺寸。
+- 最近打开的文件。
+- 标签页布局。
+- 用户主题设置。
+
+不允许将业务分析状态仅保存在 UI 状态中。
+
+---
+
+## 7. Presentation State
+
+### 7.1 定义
+
+Presentation State 是 UI 渲染所需的界面状态。
+
+例如：
+
+- 当前选择的项目。
+- 当前打开的 Class。
+- 当前选中的 Artifact。
+- 当前激活的 Tab。
+- 当前展开的树节点。
+- 当前搜索关键字。
+- 当前滚动位置。
+- 面板是否显示。
+
+### 7.2 状态分类
+
+| 状态类别 | 示例 | 持久化 |
+|---|---|---|
+| Navigation State | 当前页面 | 可选 |
+| Workspace State | 面板布局 | 是 |
+| Selection State | 当前选中对象 | 可选 |
+| View State | 搜索词、滚动位置 | 可选 |
+| Dialog State | 当前对话框 | 否 |
+| Loading State | 数据加载中 | 否 |
+| Error State | 当前界面错误 | 否 |
+| Task Projection | 任务状态展示 | 可重建 |
+
+### 7.3 状态所有权
+
+Presentation State 不得成为业务数据的唯一来源。
+
+例如：
+
+- Project 是否存在，以 Application Query 为准。
+- Task 是否成功，以 Task Runtime 为准。
+- Artifact 是否可用，以 Artifact Registry 为准。
+- 反编译是否完成，以 Pipeline Runtime 为准。
+
+### 7.4 状态结构示例
+
+```rust
+pub struct DesktopState {
+    pub navigation: NavigationState,
+    pub workspace: WorkspaceState,
+    pub selection: SelectionState,
+    pub dialogs: DialogState,
+    pub task_center: TaskCenterState,
+    pub notifications: NotificationState,
+}
+```
+
+### 7.5 更新原则
+
+- UI 状态只允许通过明确的 Action 更新。
+- 不允许跨 View 随意修改内部状态。
+- 共享状态应由统一 State Owner 管理。
+- 大型数据对象不得直接复制到多个 View State。
+- 使用 ID 和轻量级 View Model 传递引用。
+
+---
+
+## 8. View 与组件架构
+
+### 8.1 View 定义
+
+View 是面向具体用户任务的页面级 UI 单元。
+
+例如：
+
+- ProjectView。
+- DecompilerView。
+- BytecodeView。
+- AnalysisView。
+- TaskCenterView。
+
+### 8.2 View 职责
+
+View 负责：
+
+1. 接收 Presentation State。
+2. 渲染 UI。
+3. 捕获用户操作。
+4. 产生 UI Action。
+5. 展示 View Model。
+6. 展示加载、错误和空状态。
+
+View 不负责：
+
+- 业务事务。
+- 数据库访问。
+- 文件系统操作。
+- Engine 调用。
+- Pipeline 编排。
+- 复杂数据转换。
+
+### 8.3 组件层次
+
+```mermaid
+flowchart TD
+    APP["Desktop App"]
+    SHELL["Application Shell"]
+    PAGE["Page View"]
+    PANEL["Panel View"]
+    COMPONENT["Reusable Component"]
+    WIDGET["egui Widget"]
+
+    APP --> SHELL
+    SHELL --> PAGE
+    PAGE --> PANEL
+    PANEL --> COMPONENT
+    COMPONENT --> WIDGET
+```
+
+### 8.4 组件复用
+
+以下组件应优先建设为公共组件：
+
+- Project Tree。
+- Package Tree。
+- Class Tree。
+- Source Viewer。
+- Bytecode Viewer。
+- Artifact Browser。
+- Diagnostic List。
+- Task Progress。
+- Search Input。
+- Data Table。
+- Property Inspector。
+- Empty State。
+- Error State。
+
+### 8.5 组件约束
+
+公共组件不得隐式访问 Application Services。
+
+组件通过属性、轻量级状态和 Action 与上层交互。
+
+---
+
+## 9. Application Adapter
+
+### 9.1 设计目的
+
+Application Adapter 是 Desktop 与 Application Services 的适配层。
+
+它将用户操作转换为 Application Commands，并将查询结果转换为 View Models。
+
+### 9.2 职责
+
+- 参数校验。
+- Command 提交。
+- Query 调用。
+- 结果转换。
+- 错误转换。
+- 事件订阅。
+- 任务句柄管理。
+
+### 9.3 Command 示例
+
+```rust
+pub struct StartDecompilationCommand {
+    pub project_id: ProjectId,
+    pub class_id: ClassId,
+    pub options: DecompilationOptions,
+}
+```
+
+### 9.4 Query 示例
+
+```rust
+pub struct GetDecompilationResultQuery {
+    pub analysis_result_id: AnalysisResultId,
+}
+```
+
+### 9.5 接口原则
+
+```rust
+pub trait DesktopApplicationFacade: Send + Sync {
+    fn start_decompilation(
+        &self,
+        command: StartDecompilationCommand,
+    ) -> Result<TaskHandle, ApplicationError>;
+
+    fn get_project_overview(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<ProjectOverviewView, ApplicationError>;
+
+    fn get_task_snapshot(
+        &self,
+        task_id: TaskId,
+    ) -> Result<TaskSnapshotView, ApplicationError>;
+}
+```
+
+具体接口可根据 Application Services 实际异步模型调整。
+
+### 9.6 错误转换
+
+Application Error 必须转换为用户可理解的展示模型。
+
+不能直接将 Rust Debug 输出作为 UI 错误提示。
+
+---
+
+## 10. 事件通信
+
+### 10.1 事件来源
+
+Desktop 需要处理：
+
+- 用户交互事件。
+- Application Events。
+- Task Events。
+- Pipeline Events。
+- Artifact Events。
+- 系统生命周期事件。
+
+### 10.2 事件流
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant V as View
+    participant A as Application Adapter
+    participant S as Application Services
+    participant E as Event Channel
+    participant P as Presentation State
+
+    U->>V: Click Decompile
+    V->>A: StartDecompilation
+    A->>S: Submit Command
+    S-->>A: TaskHandle
+    S->>E: TaskStarted
+    E->>P: Update Task Projection
+    S->>E: ProgressUpdated
+    E->>P: Update Progress
+    S->>E: TaskCompleted
+    E->>P: Update Result State
+    P-->>V: Re-render
+```
+
+### 10.3 事件类型
+
+建议包括：
+
+| 事件 | 说明 |
+|---|---|
+| ProjectOpened | 项目打开 |
+| ProjectClosed | 项目关闭 |
+| TaskStarted | 任务启动 |
+| TaskProgressUpdated | 任务进度变化 |
+| TaskCompleted | 任务完成 |
+| TaskFailed | 任务失败 |
+| TaskCancelled | 任务取消 |
+| ArtifactCreated | 产物创建 |
+| ArtifactAvailable | 产物可用 |
+| DiagnosticRaised | 诊断产生 |
+
+### 10.4 事件处理约束
+
+- 事件必须具有明确来源。
+- 事件处理不得阻塞 UI 帧循环。
+- 高频进度事件允许合并。
+- 重要生命周期事件不得无条件丢弃。
+- 事件消费失败必须有诊断记录。
+- UI 状态应能够通过 Query 重新构建。
+
+### 10.5 高频事件合并
+
+例如任务进度更新：
+
+```text
+10%
+11%
+12%
+13%
+14%
+```
+
+在 UI 尚未完成一次渲染时，可以只保留最新的 14%。
+
+但 TaskCompleted、TaskFailed 等终态事件不得被普通进度事件合并机制覆盖。
+
+---
+
+## 11. 后台任务与 UI 协调
+
+### 11.1 基本原则
+
+耗时操作必须在后台执行。
+
+例如：
+
+- JAR 导入。
+- Class 解析。
+- 全项目反编译。
+- AST 构建。
+- 控制流分析。
+- 数据流分析。
+- 质量评估。
+- Artifact 导出。
+
+### 11.2 任务提交
+
+UI 只提交 Command，不直接启动 Engine Pipeline。
+
+```mermaid
+flowchart TD
+    UI["User Action"]
+    CMD["Application Command"]
+    RT["Task Runtime"]
+    PIPE["Pipeline"]
+    ENGINE["Core Engine"]
+    EVENT["Task Events"]
+    VIEW["UI Projection"]
+
+    UI --> CMD
+    CMD --> RT
+    RT --> PIPE
+    PIPE --> ENGINE
+    RT --> EVENT
+    EVENT --> VIEW
+```
+
+### 11.3 任务状态展示
+
+任务展示状态应与 Task Runtime 的真实状态一致。
+
+| Runtime 状态 | UI 展示 |
+|---|---|
+| Pending | 等待中 |
+| Running | 执行中 |
+| Pausing | 暂停处理中（仅当 Runtime 支持） |
+| Paused | 已暂停（仅当 Runtime 支持） |
+| Cancelling | 正在取消 |
+| Cancelled | 已取消 |
+| Succeeded | 已完成 |
+| Failed | 失败 |
+
+UI 不得自行推断任务成功或失败。
+
+### 11.4 进度展示
+
+进度分为：
+
+- 确定性进度。
+- 阶段进度。
+- 不确定进度。
+
+对于无法准确估算的阶段，应展示活动状态，不得伪造百分比。
+
+### 11.5 取消操作
+
+取消按钮通过 Application Services 提交取消请求。
+
+取消是协作式的。
+
+UI 应展示：
+
+- 正在取消。
+- 等待资源释放。
+- 已取消。
+
+不能在点击取消后立即将任务状态标记为 Cancelled。
+
+---
+
+## 12. 大型数据展示
+
+### 12.1 设计背景
+
+Java 项目可能包含大量 Class、方法、字节码指令、AST 节点和诊断记录。
+
+不能将所有数据一次性加载到 UI 内存中。
+
+### 12.2 渐进式加载
+
+采用：
+
+- 分页加载。
+- 懒加载。
+- 按需读取。
+- 可见区域优先加载。
+- 增量刷新。
+- 轻量级 View Model。
+
+### 12.3 源码展示
+
+源码展示组件必须支持：
+
+- UTF-8 文本读取。
+- 行号。
+- 滚动。
+- 搜索。
+- 选中。
+- 长文件分块读取。
+- 诊断位置跳转。
+- Artifact 关联。
+
+### 12.4 AST 与树结构
+
+AST、Package Tree 和 Class Tree 应采用按需展开方式。
+
+不得在 UI 初始化时递归加载全部节点。
+
+### 12.5 图形展示
+
+控制流图和其他分析图采用独立 Graph View Component。
+
+图形布局计算不得阻塞 UI 渲染。
+
+大图必须考虑：
+
+- 节点数量。
+- 边数量。
+- 缩放。
+- 平移。
+- 局部渲染。
+- 视口裁剪。
+- 布局计算资源。
+
+### 12.6 渲染预算
+
+UI 每帧应保持轻量。
+
+复杂数据准备、排序、布局计算和文件解析应在后台完成，再将结果交给 UI 展示。
+
+---
+
+## 13. 导航与标签页
+
+### 13.1 导航结构
+
+主导航采用固定功能入口与项目上下文结合的方式。
+
+建议：
+
+```text
+Classveil
+├── Dashboard
+├── Projects
+│   └── Project Workspace
+│       ├── Explorer
+│       ├── Decompiler
+│       ├── Bytecode
+│       ├── Analysis
+│       └── Diagnostics
+├── Tasks
+└── Settings
+```
+
+### 13.2 标签页
+
+支持：
+
+- 多 Class 标签页。
+- 多 Artifact 标签页。
+- 源码与字节码切换。
+- 标签页关闭。
+- 最近访问。
+- 当前标签高亮。
+
+### 13.3 标签身份
+
+Tab 必须使用稳定业务 ID，而不是展示标题作为唯一身份。
+
+例如：
+
+- Project ID。
+- Class ID。
+- Artifact ID。
+
+### 13.4 导航状态
+
+标签页与布局可以持久化。
+
+重新打开应用时，应校验相关业务对象仍然存在。
+
+不存在的对象应展示明确提示，而不是恢复出错误页面。
+
+---
+
+## 14. 主题与国际化
+
+### 14.1 主题
+
+支持：
+
+- Light。
+- Dark。
+- System。
+
+主题应通过统一 Theme Manager 管理。
+
+禁止各组件自行定义不一致的颜色体系。
+
+### 14.2 视觉设计
+
+应建立统一的：
+
+- 色彩语义。
+- 字体层级。
+- 间距体系。
+- 圆角规范。
+- 边框规范。
+- 图标规范。
+- 状态样式。
+- 错误与警告样式。
+
+### 14.3 国际化
+
+V1 至少为以下语言预留完整国际化能力：
+
+- 简体中文。
+- English。
+
+用户可在 Settings 中切换语言。
+
+### 14.4 文本约束
+
+UI 不得将业务错误代码直接作为主要提示文本。
+
+错误代码用于诊断，面向用户的提示应使用本地化消息。
+
+---
+
+## 15. 配置与用户偏好
+
+### 15.1 配置分类
+
+| 配置 | 存储位置 |
+|---|---|
+| 应用级配置 | 用户配置目录 |
+| 界面主题 | 用户配置 |
+| 语言 | 用户配置 |
+| 面板布局 | 用户配置 |
+| 最近项目 | SQLite 或应用配置 |
+| 分析选项 | Project/Task 配置 |
+| Engine 参数 | Application 配置 |
+
+### 15.2 配置所有权
+
+业务配置由 Application 管理。
+
+纯 UI 偏好由 Desktop 管理。
+
+不得将分析参数仅保存于 UI 内存中。
+
+### 15.3 配置版本
+
+用户配置必须具有版本号。
+
+配置升级应支持默认值补齐和旧版本迁移。
+
+---
+
+## 16. 错误处理与通知
+
+### 16.1 错误分类
+
+| 错误类别 | 展示方式 |
+|---|---|
+| 用户输入错误 | 输入区域提示 |
+| 业务规则错误 | 操作反馈 |
+| 文件系统错误 | 错误通知 |
+| Artifact 错误 | 产物状态提示 |
+| Engine 错误 | 分析诊断 |
+| Runtime 错误 | 任务状态与诊断 |
+| 系统错误 | 全局通知 |
+
+### 16.2 通知等级
+
+- Information。
+- Success。
+- Warning。
+- Error。
+
+### 16.3 错误展示原则
+
+- 不隐藏错误。
+- 不将失败显示为成功。
+- 不使用无意义的通用错误提示。
+- 提供可追踪的诊断 ID。
+- 对可恢复错误提供明确恢复建议。
+
+### 16.4 错误边界
+
+UI 不得直接处理 Engine 内部异常细节。
+
+应由 Application 层转换成稳定错误模型。
+
+---
+
+## 17. 可访问性与交互质量
+
+### 17.1 基础要求
+
+- 常用操作支持键盘。
+- 关键功能具有明确快捷键。
+- 当前焦点可见。
+- 重要状态具有文字表达。
+- 不单纯依赖颜色表达错误状态。
+- 对话框支持合理的关闭行为。
+- 长时间任务提供明确反馈。
+
+### 17.2 快捷键规划
+
+| 快捷键 | 操作 |
+|---|---|
+| Ctrl/Cmd + O | 打开项目或输入 |
+| Ctrl/Cmd + S | 保存当前允许保存的工作内容 |
+| Ctrl/Cmd + F | 当前视图搜索 |
+| Ctrl/Cmd + W | 关闭当前标签 |
+| Ctrl/Cmd + Shift + P | 命令面板 |
+| F5 | 重新执行当前分析操作（在上下文允许时） |
+| Esc | 关闭当前弹窗或退出局部交互 |
+
+具体快捷键必须根据操作系统习惯进行平台适配。
+
+### 17.3 命令面板
+
+V1 可建设轻量级 Command Palette，用于快速访问：
+
+- 打开项目。
+- 导入 JAR。
+- 搜索 Class。
+- 开始反编译。
+- 打开任务中心。
+- 打开设置。
+
+命令面板只负责分发 Action，不承担业务执行。
+
+---
+
+## 18. 性能要求
+
+### 18.1 UI 性能
+
+- 普通界面交互不得等待 Engine 执行。
+- 大型列表采用虚拟化或分页。
+- 大型源码采用渐进式读取。
+- 图形布局计算在后台执行。
+- 高频事件允许合并。
+- 不在 UI 渲染路径执行完整内容哈希。
+
+### 18.2 内存管理
+
+- View Model 尽量轻量。
+- 大型数据通过 ID 引用。
+- 读取大型 Artifact 时采用流式接口。
+- 不在多个 View 中复制完整分析结果。
+- 对长期打开的 Tab 设置资源释放机制。
+
+### 18.3 后台并发
+
+Desktop 的并发上限必须服从 Task Runtime 和 Resource Governance。
+
+UI 不得自行决定绕过 Runtime 的并发限制。
+
+---
+
+## 19. 测试架构
+
+### 19.1 测试分层
+
+| 测试类型 | 测试对象 |
+|---|---|
+| Unit Test | State、Reducer、View Model 转换 |
+| Adapter Test | Application Adapter |
+| Component Test | 公共 UI 组件 |
+| Integration Test | Desktop 与 Application Services |
+| Lifecycle Test | 启动和关闭 |
+| Event Test | 事件消费与状态更新 |
+| Performance Test | 大型列表和源码展示 |
+| Cross-platform Test | Windows/macOS/Linux |
+
+### 19.2 关键场景
+
+- 启动时数据库初始化失败。
+- 项目打开失败。
+- 反编译任务启动。
+- 任务进度更新。
+- 任务取消。
+- 任务失败。
+- Artifact 损坏。
+- 应用关闭时仍有任务运行。
+- 超大 JAR 导入。
+- 大型 AST 展开。
+- 多标签页切换。
+- 后台事件高频更新。
+
+### 19.3 UI 测试原则
+
+核心业务逻辑必须通过 Application 和 Engine 测试保证。
+
+不能将业务正确性依赖于 UI 自动化测试。
+
+UI 测试主要验证：
+
+- 布局与交互。
+- 状态展示。
+- 事件响应。
+- 导航行为。
+- 错误反馈。
+
+---
+
+## 20. 技术决策记录
+
+| 决策编号 | 决策事项 | 结论 |
+|---|---|---|
+| JRX-TECH-013-ADR-001 | GUI 框架 | egui |
+| JRX-TECH-013-ADR-002 | 桌面运行框架 | eframe |
+| JRX-TECH-013-ADR-003 | UI 架构 | Presentation Layer |
+| JRX-TECH-013-ADR-004 | 业务入口 | Application Services |
+| JRX-TECH-013-ADR-005 | 状态管理 | Presentation State |
+| JRX-TECH-013-ADR-006 | 事件通信 | Application Events + Channel |
+| JRX-TECH-013-ADR-007 | 长任务执行 | 统一 Task Runtime |
+| JRX-TECH-013-ADR-008 | 数据展示 | 渐进式加载 |
+| JRX-TECH-013-ADR-009 | 主窗口模式 | 单主窗口工作台 |
+| JRX-TECH-013-ADR-010 | 业务状态持久化 | Application/Infrastructure |
+| JRX-TECH-013-ADR-011 | UI 偏好持久化 | Desktop |
+| JRX-TECH-013-ADR-012 | 主题与国际化 | 统一管理 |
+
+---
+
+## 21. 验收标准
+
+- [ ] egui/eframe 应用能够独立启动。
+- [ ] Bootstrap 能够正确初始化基础设施。
+- [ ] Desktop 不直接依赖 Engine 内部实现。
+- [ ] Desktop 不直接访问 SQLite。
+- [ ] Desktop 不直接管理 Artifact 文件路径。
+- [ ] 所有业务操作通过 Application Services。
+- [ ] 具备统一 Presentation State。
+- [ ] 具备统一 View Router。
+- [ ] 具备统一 Application Adapter。
+- [ ] 具备事件通信机制。
+- [ ] 长时间任务不会阻塞 UI。
+- [ ] 支持任务进度展示。
+- [ ] 支持协作式任务取消。
+- [ ] 支持大型源码渐进式展示。
+- [ ] 支持 Class、AST、IR 等结构浏览。
+- [ ] 支持诊断和质量报告展示。
+- [ ] 支持项目工作区与多标签页。
+- [ ] 支持主题与国际化。
+- [ ] 支持跨平台构建。
+- [ ] 应用异常退出后可恢复基础业务状态。
+
+---
+
+## 22. 本规范结论
+
+Classveil Desktop 采用 Rust + egui + eframe 构建，作为 Classveil 的独立 Presentation 应用。
+
+桌面端采用以下架构原则：
+
+1. UI 与业务逻辑严格分离。
+2. Application Services 是唯一业务入口。
+3. Presentation State 与业务状态分离。
+4. 统一后台任务执行体系。
+5. 统一事件通信机制。
+6. 大型分析数据渐进式加载。
+7. Artifact 通过统一 API 访问。
+8. 主题、国际化和用户偏好统一管理。
+9. Desktop 与 CLI 共享业务能力。
+10. UI 不直接依赖 Engine 和 Infrastructure 内部实现。
+
+**本规范完成后，Classveil Desktop 的技术边界、运行结构和交互架构正式确定。**
