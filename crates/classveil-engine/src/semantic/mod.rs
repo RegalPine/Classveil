@@ -11,6 +11,8 @@ pub mod diagnostics;
 pub mod error;
 pub mod input;
 pub mod limits;
+pub mod locals;
+pub mod stack;
 pub mod types;
 
 pub use diagnostics::{SemanticDiagnosticContext, codes};
