@@ -8,6 +8,10 @@ description = "Classveil core engine for Java class analysis and source recovery
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true
