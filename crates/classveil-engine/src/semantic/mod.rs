@@ -19,6 +19,7 @@ pub mod locals;
 pub mod stack;
 pub mod stackmap;
 pub mod types;
+pub mod validation;
 
 pub use diagnostics::{SemanticDiagnosticContext, codes};
 pub use error::SemanticError;
