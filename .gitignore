@@ -1,6 +1,15 @@
 /target/
 **/*.rs.bk
 
+# cargo-fuzz build outputs, crash artifacts and evolved corpus.
+# Seeds are regenerated idempotently by scripts/test/fuzz.sh from the
+# tracked tests/corpus + tests/golden data, so fuzz/corpus stays untracked.
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/corpus/
+/fuzz/Cargo.lock
+
 # IDE
 .idea/
 .vscode/

@@ -11,7 +11,7 @@
 | tracing-subscriber | 0.3（env-filter,fmt） | Infrastructure | infrastructure | Subscriber 与过滤（WF-006，仅启动边界使用） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
 | tracing-appender | 0.2 | Infrastructure | infrastructure | 按日轮转文件日志（WF-006） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
 | directories | 6 | Infrastructure | platform | 平台标准应用目录解析（WF-008） | MIT OR Apache-2.0 | 1.74 | cargo audit 通过 | M0 计划批准 |
-| serde | 1（derive） | Core Runtime | infrastructure | BuildInfo 序列化（WF-009） | MIT OR Apache-2.0 | 1.31 | cargo audit 通过 | M0 计划批准 |
+| serde | 1（derive） | Core Runtime | infrastructure/engine | BuildInfo 序列化（WF-009）；engine Class Model/Diagnostic Golden JSON 导出（M1 计划决策 5，仅 derive(Serialize)） | MIT OR Apache-2.0 | 1.31 | cargo audit 通过 | M0 计划批准；M1 新增 engine 消费方 |
 | serde_json | 1 | Core Runtime | infrastructure | BuildInfo JSON 输出（WF-009，M0-ACCEPT §7.6） | MIT OR Apache-2.0 | 1.56 | cargo audit 通过 | M0 计划批准 |
 
 ## 开发依赖
@@ -19,6 +19,8 @@
 | Dependency | Version | Category | 使用 Crate | Purpose | License | Approval |
 |---|---|---|---|---|---|---|
 | tempfile | 3 | Development | infrastructure/platform | 文件系统/日志测试隔离 | MIT OR Apache-2.0 | M0 计划批准 |
+| serde_json | 1 | Development | engine | Golden/Corpus/性能基线测试 JSON 读写（M1-I） | MIT OR Apache-2.0 | M1 计划批准 |
+| libfuzzer-sys | 0.4 | Development（fuzz 专用） | fuzz/（workspace exclude，不入产品依赖树） | cargo-fuzz target 运行时（M1-I，nightly 独立构建） | MIT OR Apache-2.0 | M1 计划批准 |
 
 ## 环境工具（不入产品依赖树）
 
@@ -26,7 +28,10 @@
 |---|---|---|
 | cargo-deny | 0.20.2 | 许可证/来源/公告/重复依赖检查 |
 | cargo-audit | 0.22.2 | RustSec 漏洞审计 |
-| python3 | 系统 | 架构边界检查脚本 |
+| cargo-fuzz | 0.13.1 | Fuzz 门禁（scripts/test/fuzz.sh，nightly 工具链，M1-I） |
+| rust nightly | 1.97.0-nightly | 仅 fuzz 构建/运行；产品与 stable 门禁仍用 rust-toolchain.toml 固定工具链 |
+| python3 | 系统 | 架构边界检查脚本；合成语料生成（gen-synthetic-corpus.py）；javap 差分（differential-javap.sh） |
+| javac/javap | 1.8.0_202（本地 JDK 8） | 真实语料编译与差分对照（build-corpus.sh / differential-javap.sh） |
 
 ## 许可证例外记录
 
@@ -40,6 +45,7 @@
 | 日期 | 命令 | 结果 |
 |---|---|---|
 | 2026-11-22 | cargo deny check / cargo audit | 见 m0-acceptance-report.md |
+| 2026-11-22 | cargo deny --offline check / cargo audit --no-fetch（M1 提交 10） | 见 m1-acceptance-report.md；serde 新消费方未引入新 crate，白名单无变更 |
 
 ## 安全修复记录
 

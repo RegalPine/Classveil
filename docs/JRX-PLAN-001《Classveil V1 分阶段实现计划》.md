@@ -66,7 +66,7 @@
 | 里程碑 | 阶段名称 | 核心目标 | 关键交付物 | 规模 | 状态 |
 |---|---|---|---|---|---|
 | M0 | Engineering Foundation | 可编译、可测试、可 CI 的 Rust 工程基础 | Workspace、Crate 边界、错误/日志/CI/Platform | S | Verified（本地）；远程 CI 待运行 |
-| M1 | Java Class Foundation | 安全解析 Class 文件与字节码 | Parser、Constant Pool、指令模型、Corpus | M | Planned |
+| M1 | Java Class Foundation | 安全解析 Class 文件与字节码 | Parser、Constant Pool、指令模型、Corpus | M | Verified（本地）；远程 CI 待运行（KI-001） |
 | M2 | JVM Semantic Foundation | 字节码 → JVM 语义模型 | 类型系统、栈/局部变量/Frame 模型、StackMapTable 验证 | M | Planned |
 | M3 | IR & Analysis | 统一 IR 与静态分析 | CFG、Dominance、Loop、SSA、Def-Use、类型传播 | L | Planned |
 | M4 | Java Source Recovery | 语义恢复与源码生成（核心里程碑） | 表达式/语句/控制流恢复、AST、Generator、质量评估 | L | Planned |
@@ -208,13 +208,13 @@ apps/classveil-desktop
 
 ### 4.4 Exit Criteria（M1 Accepted）
 
-- [ ] 声明范围内 Class 版本解析正确，Golden Tests 通过。
-- [ ] 常量池、结构、属性、Code、异常表解析与交叉引用校验通过。
-- [ ] 指令解码覆盖声明范围全部 opcode，wide/tableswitch/lookupswitch 等变长指令正确。
-- [ ] 非法 Class 安全拒绝：无 panic、无无限内存分配、不执行目标代码。
-- [ ] Fuzz 基础门禁通过（按 JRX-M1-009 定义的时长与规模）。
-- [ ] 诊断可定位到文件偏移/Code Offset。
-- [ ] 按 JRX-M1-009 完成测试与验收归档。
+- [x] 声明范围内 Class 版本解析正确，Golden Tests 通过。
+- [x] 常量池、结构、属性、Code、异常表解析与交叉引用校验通过。
+- [x] 指令解码覆盖声明范围全部 opcode，wide/tableswitch/lookupswitch 等变长指令正确。
+- [x] 非法 Class 安全拒绝：无 panic、无无限内存分配、不执行目标代码。
+- [x] Fuzz 基础门禁通过（按 JRX-M1-009 定义的时长与规模）。
+- [x] 诊断可定位到文件偏移/Code Offset。
+- [x] 按 JRX-M1-009 完成测试与验收归档（docs/engineering/m1-acceptance-report.md；本地 Verified + Conditional Go，与 M0 同口径）。
 
 ### 4.5 阶段风险
 
@@ -614,16 +614,21 @@ flowchart TD
 
 ### 14.2 当前状态与下一步
 
-M0 已完成本地实施与验证（WF-001～009，见 docs/engineering/m0-acceptance-report.md）：
-冻结 Workspace、架构边界检查、Toolchain 1.99.1 / MSRV 1.88、依赖治理、错误/日志/Platform/BuildInfo、
-45 项测试与全量本地门禁通过。剩余条件：远端 CI（含 Windows/Linux 原生 Runner）运行成功。
+M0 已完成本地实施与验证（WF-001～009，见 docs/engineering/m0-acceptance-report.md）；
+剩余条件：远端 CI（含 Windows/Linux 原生 Runner）运行成功。
+
+M1 已完成本地实施与验证（M1-A～I，10 个提交，见 docs/engineering/m1-acceptance-report.md）：
+classfile 子系统（BinaryReader/版本策略/常量池 17 Tag/结构/描述符/26 类已知属性/全 opcode 解码/四层校验）、
+119 样本 Corpus、46 份 Golden、javap 差分 22/22 一致、确定性变异测试、4 target Fuzz（120s/target 无崩溃）、
+性能基线归档；全量本地门禁通过。版本支持范围冻结为 major 45–69（识别至 70，见 class-version-support.md）。
+剩余条件：远端 CI 证据（KI-001）；多 JDK 真实语料扩充（M1-KI-002）。
 
 立即执行顺序：
 
-1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI，设置 Branch Protection Required Checks；补齐三平台证据后 M0 转正式 Accepted。
-2. **启动 M1（有条件准入已给出）**：按 JRX-M1-001 §16 子阶段 M1-A～I 推进 Class 文件解析。
-3. **并行 Corpus 建设**：收集分层 Java 语料（JDK 多版本编译产物、主流框架 JAR、非法/损坏样本）。
-4. **M1 验收前**：确认 M0 远程 CI 证据已归档。
+1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含新增 fuzz-smoke Job），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1 转正式 Accepted。
+2. **启动 M2（有条件准入已给出）**：按 JRX-M2-001～010 推进 JVM 语义基础（操作数栈/局部变量帧/验证类型系统/StackMapTable 语义验证）。
+3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别。
+4. **M2 验收前**：确认 M0/M1 远程 CI 证据已归档。
 
 ### 14.3 里程碑准入检查单（通用）
 

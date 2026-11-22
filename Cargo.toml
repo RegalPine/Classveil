@@ -9,6 +9,8 @@ members = [
     "apps/classveil-cli",
     "apps/classveil-desktop",
 ]
+# cargo-fuzz targets run on nightly outside the pinned stable workspace.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

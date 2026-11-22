@@ -1,0 +1,48 @@
+[package]
+name = "classveil-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Fuzz targets run on nightly via cargo-fuzz, outside the pinned stable
+# workspace (JRX-M1-009 §15, JRX-TECH-017 §11). Never a product dependency.
+[dependencies]
+libfuzzer-sys = "0.4"
+classveil-engine = { path = "../crates/classveil-engine" }
+
+[[bin]]
+name = "class_parser"
+path = "targets/class_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "constant_pool"
+path = "targets/constant_pool.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bytecode_decoder"
+path = "targets/bytecode_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "descriptor_parser"
+path = "targets/descriptor_parser.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1

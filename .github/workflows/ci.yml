@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    # Nightly fuzz smoke (JRX-M1-009 §15); definition only until the remote
+    # repository is configured (KI-001).
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
@@ -142,3 +146,39 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  fuzz-smoke:
+    name: Fuzz Smoke (nightly)
+    # Nightly/manual only: 30s per target keeps the smoke budget small while
+    # the full 120s/target acceptance budget stays a local gate
+    # (scripts/test/fuzz.sh). Definition only until KI-001 is resolved.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fuzz-smoke
+          workspaces: fuzz
+
+      - name: Fuzz smoke (30s per target)
+        run: FUZZ_BUDGET=30 bash scripts/test/fuzz.sh
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
