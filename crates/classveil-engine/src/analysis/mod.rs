@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod dominance;
 pub mod error;
 pub mod limits;
+pub mod loop_;
 
 use serde::Serialize;
 
