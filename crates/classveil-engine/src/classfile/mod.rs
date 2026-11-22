@@ -8,6 +8,7 @@
 //! input as untrusted.
 
 pub mod binary;
+pub mod constant_pool;
 pub mod diagnostics;
 pub mod error;
 pub mod header;
@@ -15,6 +16,7 @@ pub mod limits;
 pub mod version;
 
 pub use binary::ClassReader;
+pub use constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 pub use diagnostics::{ClassDiagnostic, DiagnosticCollector, DiagnosticSeverity};
 pub use error::ClassParseError;
 pub use header::{ClassHeader, parse_header};

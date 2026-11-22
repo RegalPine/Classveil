@@ -37,6 +37,11 @@ impl<'a> ClassReader<'a> {
         self
     }
 
+    /// Updates the structure label in place.
+    pub fn set_context(&mut self, context: &'static str) {
+        self.context = context;
+    }
+
     /// Number of bytes not yet consumed.
     pub fn remaining(&self) -> usize {
         self.data.len() - self.position
