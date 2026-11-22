@@ -422,7 +422,8 @@ impl Lifter<'_> {
         is_static: bool,
         is_init: bool,
     ) -> IrBlock {
-        let (mut stack, mut locals) = self.entry_state(input, cfg, block, is_static, is_init);
+        let entry_snapshot = self.entry_state(input, cfg, block, is_static, is_init);
+        let (mut stack, mut locals) = (entry_snapshot.0.clone(), entry_snapshot.1.clone());
         let instructions = match &input.code.bytecode {
             Some(decoded) => &decoded.instructions,
             None => {
@@ -435,6 +436,10 @@ impl Lifter<'_> {
                     operations: Vec::new(),
                     terminator: IrTerminator::Unlifted,
                     terminator_source: None,
+                    stack_in: Vec::new(),
+                    stack_out: Vec::new(),
+                    locals_in: BTreeMap::new(),
+                    locals_out: BTreeMap::new(),
                 };
             }
         };
@@ -472,6 +477,8 @@ impl Lifter<'_> {
                         block.start_offset, instruction.mnemonic
                     ));
                     terminator_source = Some(source);
+                    let stack_out = stack.iter().map(|v| v.id).collect();
+                    let locals_out = locals.iter().map(|(k, v)| (*k, v.id)).collect();
                     self.exits.insert(block.id, (stack, locals));
                     return IrBlock {
                         id: block.id,
@@ -479,17 +486,37 @@ impl Lifter<'_> {
                         operations,
                         terminator,
                         terminator_source,
+                        stack_in: entry_snapshot.0.iter().map(|v| v.id).collect(),
+                        stack_out,
+                        locals_in: entry_snapshot.1.iter().map(|(k, v)| (*k, v.id)).collect(),
+                        locals_out,
                     };
                 }
             }
         }
         self.exits.insert(block.id, (stack, locals));
+        let stack_in = entry_snapshot.0.iter().map(|v| v.id).collect();
+        let locals_in = entry_snapshot.1.iter().map(|(k, v)| (*k, v.id)).collect();
+        let stack_out = self
+            .exits
+            .get(&block.id)
+            .map(|(s, _)| s.iter().map(|v| v.id).collect())
+            .unwrap_or_default();
+        let locals_out = self
+            .exits
+            .get(&block.id)
+            .map(|(_, l)| l.iter().map(|(k, v)| (*k, v.id)).collect())
+            .unwrap_or_default();
         IrBlock {
             id: block.id,
             lifted: Lifted::Lifted,
             operations,
             terminator,
             terminator_source,
+            stack_in,
+            stack_out,
+            locals_in,
+            locals_out,
         }
     }
 

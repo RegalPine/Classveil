@@ -21,6 +21,7 @@ pub mod ir;
 pub mod lifting;
 pub mod limits;
 pub mod loop_;
+pub mod ssa;
 
 use serde::Serialize;
 

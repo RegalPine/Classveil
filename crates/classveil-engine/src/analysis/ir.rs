@@ -6,6 +6,8 @@
 //! (JRX-M3-007). IR nodes live in flat arenas addressed by dense
 //! [`ValueId`]s — no Rc/RefCell graph (frozen plan decision 5).
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use super::cfg::{BasicBlockId, ControlFlowGraph};
@@ -175,6 +177,11 @@ pub enum IrOperation {
         /// Uninitialized object type carried by the value.
         carried: VerificationType,
     },
+    /// Phi node introduced by the SSA construction (JRX-M3-007).
+    Phi {
+        /// Incoming (predecessor block, value) pairs in CFG edge order.
+        incoming: Vec<(BasicBlockId, ValueId)>,
+    },
     /// Exception flow node: handler entry parameter or `athrow` payload.
     ExceptionFlow {
         /// Whether this is a handler-parameter value.
@@ -282,6 +289,14 @@ pub struct IrBlock {
     pub terminator: IrTerminator,
     /// Source of the terminating instruction, when lifted.
     pub terminator_source: Option<SourceMapping>,
+    /// Producer ids of the incoming operand stack (bottom to top).
+    pub stack_in: Vec<ValueId>,
+    /// Producer ids of the outgoing operand stack (bottom to top).
+    pub stack_out: Vec<ValueId>,
+    /// Live-in local slots mapped to producer ids.
+    pub locals_in: BTreeMap<u16, ValueId>,
+    /// Live-out local slots mapped to producer ids.
+    pub locals_out: BTreeMap<u16, ValueId>,
 }
 
 /// Complete stackless method IR (JRX-M3-006 §4).
