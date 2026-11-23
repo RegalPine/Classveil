@@ -36,6 +36,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod exception;
 pub mod expression;
+pub mod generator;
 pub mod limits;
 pub mod model;
 pub mod statement;

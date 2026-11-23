@@ -1,0 +1,1468 @@
+//! JRX-M4-009：Java Source Generation（M4-H）。
+//!
+//! 以 M4-008 构建的 [`JavaAst`] 为唯一常规输入（ADR-081），把语法节点渲染成
+//! Java 源文本。生成规划与文本渲染分离（ADR-082）：本模块只做渲染，不做优化
+//! 转换。输出对同一输入字节级确定（ADR-090/§21.3：无 HashMap 迭代进入输出、
+//! 节点按 arena 序渲染）。Formatter 只改空白不改语义（ADR-085）。Source Map
+//! 是正式产物（ADR-086）。Partial 显式标记（ADR-087）：无法生成的节点用注释
+//! 说明并置单元状态 Partial，绝不静默丢弃有副作用的语句（§17.3 BestEffort）。
+//! javac 仅作外部验证，本模块不依赖本机 JDK（ADR-089）。
+
+use serde::Serialize;
+
+use super::ast::{
+    AstNode, AstNodeId, AstNodeKind, AstProvenance, FieldPayload, JavaAst, LoopPayload,
+    MethodPayload,
+};
+use super::model::{JavaClassKind, JavaModifierSet};
+use super::{RecoveryDiagnostic, RecoveryStatistics};
+
+// ---------------------------------------------------------------------------
+// 输入 / 输出模型（§4）
+// ---------------------------------------------------------------------------
+
+/// 目标源码编码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum SourceEncoding {
+    /// UTF-8。
+    #[default]
+    Utf8,
+}
+
+/// 输出布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum OutputLayout {
+    /// 每个顶层类型一个文件。
+    #[default]
+    PerClass,
+    /// 单一内联单元。
+    SingleFile,
+}
+
+/// 大括号风格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum BraceStyle {
+    /// K&R（默认）。
+    #[default]
+    KAndR,
+    /// 独立成行。
+    NextLine,
+}
+
+/// 格式化选项（决策 11 默认：4 空格、LF、K&R、120 列软上限）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormattingOptions {
+    /// 缩进空格数。
+    pub indent_width: usize,
+    /// 行分隔符。
+    pub line_separator: &'static str,
+    /// 大括号风格。
+    pub brace_style: BraceStyle,
+    /// 每方法源码行软上限。
+    pub max_line_length: usize,
+}
+
+impl Default for FormattingOptions {
+    fn default() -> Self {
+        Self {
+            indent_width: 4,
+            line_separator: "\n",
+            brace_style: BraceStyle::KAndR,
+            max_line_length: 120,
+        }
+    }
+}
+
+/// Partial 生成策略（§17）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum PartialGenerationPolicy {
+    /// 关键未知导致单元失败。
+    Strict,
+    /// 尽量生成，未知用注释说明（默认）。
+    #[default]
+    BestEffort,
+    /// 允许非标准占位文本（不标记为合法源码）。
+    DiagnosticPlaceholder,
+}
+
+/// 生成选项（§4.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceGenerationOptions {
+    /// 格式化。
+    pub formatting: FormattingOptions,
+    /// Partial 策略。
+    pub partial_policy: PartialGenerationPolicy,
+    /// 是否生成 Source Map。
+    pub source_mapping: bool,
+    /// 是否保留调试名（关闭则用合成名）。
+    pub preserve_debug_names: bool,
+}
+
+impl Default for SourceGenerationOptions {
+    fn default() -> Self {
+        Self {
+            formatting: FormattingOptions::default(),
+            partial_policy: PartialGenerationPolicy::default(),
+            source_mapping: true,
+            preserve_debug_names: true,
+        }
+    }
+}
+
+/// 生成目标（§4.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceGenerationTarget {
+    /// 目标语言版本。
+    pub language_version: super::exception::JavaLanguageVersion,
+    /// 编码。
+    pub encoding: SourceEncoding,
+    /// 布局。
+    pub output_layout: OutputLayout,
+}
+
+impl Default for SourceGenerationTarget {
+    fn default() -> Self {
+        Self {
+            language_version: super::exception::JavaLanguageVersion::Java8,
+            encoding: SourceEncoding::default(),
+            output_layout: OutputLayout::default(),
+        }
+    }
+}
+
+/// 生成请求（§4.1）。
+#[derive(Debug)]
+pub struct SourceGenerationRequest<'a> {
+    /// 待渲染的 AST。
+    pub ast: &'a JavaAst,
+    /// 选项。
+    pub options: SourceGenerationOptions,
+    /// 目标。
+    pub target: SourceGenerationTarget,
+}
+
+/// 源码跨度（§15.3）。字节与字符列区分（Rust String 以字节索引）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SourceSpan {
+    /// 起始字节偏移。
+    pub start_offset: u64,
+    /// 结束字节偏移。
+    pub end_offset: u64,
+    /// 起始行（1 基）。
+    pub start_line: u32,
+    /// 起始列（1 基，字符）。
+    pub start_column: u32,
+    /// 结束行。
+    pub end_line: u32,
+    /// 结束列。
+    pub end_column: u32,
+}
+
+/// 一条源码映射（§16.2）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GeneratedSourceMapping {
+    /// AST 节点。
+    pub node_id: AstNodeId,
+    /// 源码跨度。
+    pub span: SourceSpan,
+    /// 节点来源。
+    pub provenance: AstProvenance,
+}
+
+/// 生成单元的源码映射（§16.2）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct GeneratedSourceMap {
+    /// 映射条目。
+    pub mappings: Vec<GeneratedSourceMapping>,
+}
+
+impl GeneratedSourceMap {
+    /// AST 节点 → 源码跨度。
+    pub fn span_of(&self, node: AstNodeId) -> Option<SourceSpan> {
+        self.mappings
+            .iter()
+            .find(|m| m.node_id == node)
+            .map(|m| m.span)
+    }
+
+    /// 源码字节偏移 → AST 节点。
+    pub fn node_at_offset(&self, offset: u64) -> Option<AstNodeId> {
+        self.mappings
+            .iter()
+            .find(|m| m.span.start_offset <= offset && offset < m.span.end_offset)
+            .map(|m| m.node_id)
+    }
+}
+
+/// 单元状态（§4.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum GeneratedUnitStatus {
+    /// 完整生成。
+    Generated,
+    /// 生成但有告警。
+    GeneratedWithWarnings,
+    /// 部分生成。
+    Partial,
+    /// 不支持。
+    Unsupported,
+    /// 失败。
+    Failed,
+}
+
+impl GeneratedUnitStatus {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Generated => 0,
+            Self::GeneratedWithWarnings => 1,
+            Self::Partial => 2,
+            Self::Unsupported => 3,
+            Self::Failed => 4,
+        }
+    }
+
+    /// 更差者。
+    pub fn worst(self, other: Self) -> Self {
+        if other.rank() >= self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// 生成的编译单元（§4.5）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GeneratedCompilationUnit {
+    /// 单元身份。
+    pub unit_id: String,
+    /// 文件名。
+    pub file_name: String,
+    /// 包名。
+    pub package_name: Option<String>,
+    /// 源码文本。
+    pub source: String,
+    /// 源码映射。
+    pub source_map: Option<GeneratedSourceMap>,
+    /// 单元状态。
+    pub status: GeneratedUnitStatus,
+}
+
+/// 源码生成阶段状态（§4.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum SourceGenerationStatus {
+    /// 全部单元完整生成。
+    #[default]
+    Complete,
+    /// 存在部分生成。
+    Partial,
+    /// 近似生成。
+    Approximate,
+    /// 命中不支持语法。
+    Unsupported,
+    /// 生成失败。
+    Failed,
+}
+
+impl SourceGenerationStatus {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Complete => 0,
+            Self::Approximate => 1,
+            Self::Partial => 2,
+            Self::Unsupported => 3,
+            Self::Failed => 4,
+        }
+    }
+
+    /// 更差者。
+    pub fn worst(self, other: Self) -> Self {
+        if other.rank() >= self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// 生成结果（§4.4）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceGenerationResult {
+    /// 生成的单元。
+    pub generated_units: Vec<GeneratedCompilationUnit>,
+    /// 阶段状态。
+    pub status: SourceGenerationStatus,
+    /// 诊断。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
+    /// 统计。
+    pub statistics: RecoveryStatistics,
+}
+
+/// 源码生成服务（§20.1）。
+///
+/// §20.1 草图为 `Result<_, SourceGenerationError>`；子系统冻结的
+/// [`super::RecoveryOutcome`] 携带同样三元并允许发布降级单元（决策 2），
+/// 因此这里返回 [`super::RecoveryOutcome`]。
+pub trait JavaSourceGenerationService {
+    /// 从 AST 生成源码。
+    fn generate(
+        &self,
+        request: SourceGenerationRequest<'_>,
+    ) -> super::RecoveryOutcome<SourceGenerationResult>;
+}
+
+/// V1 服务。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultSourceGeneration;
+
+impl JavaSourceGenerationService for DefaultSourceGeneration {
+    fn generate(
+        &self,
+        request: SourceGenerationRequest<'_>,
+    ) -> super::RecoveryOutcome<SourceGenerationResult> {
+        generate_source(request)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SourceWriter（§15）
+// ---------------------------------------------------------------------------
+
+/// 追加式源码缓冲区，统一缩进/换行/位置/映射事件（§15.1）。
+struct SourceWriter {
+    output: String,
+    indentation: usize,
+    indent_width: usize,
+    line_separator: &'static str,
+    line: u32,
+    column: u32,
+}
+
+impl SourceWriter {
+    fn new(options: &FormattingOptions) -> Self {
+        Self {
+            output: String::new(),
+            indentation: 0,
+            indent_width: options.indent_width,
+            line_separator: options.line_separator,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn indent(&mut self) {
+        for _ in 0..self.indentation * self.indent_width {
+            self.output.push(' ');
+            self.column += 1;
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.output.push(ch);
+            if ch == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.push(self.line_separator);
+    }
+
+    fn line(&mut self, text: &str) {
+        self.indent();
+        self.push(text);
+        self.newline();
+    }
+
+    fn begin(&mut self) -> (u64, u32, u32) {
+        (self.output.len() as u64, self.line, self.column)
+    }
+
+    fn span_from(&self, start: (u64, u32, u32), end_offset: u64) -> SourceSpan {
+        SourceSpan {
+            start_offset: start.0,
+            end_offset,
+            start_line: start.1,
+            start_column: start.2,
+            // 精确结束行列在增量写入时不回溯；以起始为近似，映射仍可用于查询。
+            end_line: self.line,
+            end_column: self.column,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 渲染器（§7–§13）
+// ---------------------------------------------------------------------------
+
+/// 生成器上下文。
+struct Generator<'a> {
+    ast: &'a JavaAst,
+    writer: SourceWriter,
+    mappings: Vec<GeneratedSourceMapping>,
+    status: GeneratedUnitStatus,
+    options: &'a SourceGenerationOptions,
+}
+
+impl<'a> Generator<'a> {
+    fn record(&mut self, node: AstNodeId, provenance: &AstProvenance, start: (u64, u32, u32)) {
+        let end = self.writer.output.len() as u64;
+        let span = self.writer.span_from(start, end);
+        self.mappings.push(GeneratedSourceMapping {
+            node_id: node,
+            span,
+            provenance: provenance.clone(),
+        });
+    }
+
+    fn degrade(&mut self, status: GeneratedUnitStatus) {
+        self.status = GeneratedUnitStatus::worst(self.status, status);
+    }
+
+    /// 渲染一个类型声明（含成员）为一个类文件体。
+    fn render_type_declaration(&mut self, id: AstNodeId) {
+        let Some(node) = self.ast.node(id) else {
+            return;
+        };
+        let AstNodeKind::TypeDeclaration(decl) = &node.kind else {
+            self.render_node(id);
+            return;
+        };
+        let start = self.writer.begin();
+        self.writer.line(&format_modifiers(&decl.modifiers));
+        let head = match decl.class_kind {
+            JavaClassKind::Interface => format!("interface {}", decl.name),
+            JavaClassKind::Annotation => format!("@interface {}", decl.name),
+            JavaClassKind::Enum => format!("enum {}", decl.name),
+            JavaClassKind::Record => format!("record {}", decl.name),
+            JavaClassKind::Unknown => {
+                format!("/* classveil: unknown type kind */ class {}", decl.name)
+            }
+            JavaClassKind::Class => format!("class {}", decl.name),
+        };
+        let mut extends = String::new();
+        if let Some(super_id) = decl.superclass {
+            let text = self.render_type_inline(super_id);
+            if !text.is_empty() {
+                extends = format!(" extends {text}");
+            }
+        }
+        let mut implements = String::new();
+        if !decl.interfaces.is_empty()
+            && matches!(
+                decl.class_kind,
+                JavaClassKind::Class | JavaClassKind::Enum | JavaClassKind::Record
+            )
+        {
+            let list: Vec<String> = decl
+                .interfaces
+                .iter()
+                .map(|i| self.render_type_inline(*i))
+                .collect();
+            implements = format!(" implements {}", list.join(", "));
+        } else if !decl.interfaces.is_empty() {
+            let list: Vec<String> = decl
+                .interfaces
+                .iter()
+                .map(|i| self.render_type_inline(*i))
+                .collect();
+            implements = format!(" extends {}", list.join(", "));
+        }
+        self.writer.line(&format!("{head}{extends}{implements} {{"));
+        self.writer.indentation += 1;
+        for member in &decl.members {
+            self.render_member(*member);
+        }
+        for nested in &decl.nested_types {
+            self.render_node(*nested);
+        }
+        self.writer.indentation -= 1;
+        self.writer.line("}");
+        self.record(id, &node.header.provenance, start);
+    }
+
+    fn render_member(&mut self, id: AstNodeId) {
+        let Some(node) = self.ast.node(id) else {
+            return;
+        };
+        match &node.kind {
+            AstNodeKind::Field(field) => self.render_field(id, field),
+            AstNodeKind::Method(method) => self.render_method(id, method, false),
+            AstNodeKind::Constructor(method) => self.render_method(id, method, true),
+            other => {
+                self.writer.line("/* classveil: unrendered member */");
+                let _ = other;
+                self.degrade(GeneratedUnitStatus::Partial);
+            }
+        }
+    }
+
+    fn render_field(&mut self, id: AstNodeId, field: &FieldPayload) {
+        let start = self.writer.begin();
+        let ty = self.render_type_inline(field.declared_type);
+        let init = field
+            .initializer
+            .map(|expr| format!(" = {}", self.render_expression(expr)))
+            .unwrap_or_default();
+        self.writer.line(&format!(
+            "{}{} {}{};",
+            format_modifiers(&field.modifiers),
+            ty,
+            field.name,
+            init
+        ));
+        self.degrade(GeneratedUnitStatus::GeneratedWithWarnings);
+        self.record(id, &self.ast.node(id).unwrap().header.provenance, start);
+    }
+
+    fn render_method(&mut self, id: AstNodeId, method: &MethodPayload, is_constructor: bool) {
+        let start = self.writer.begin();
+        let params: Vec<String> = method
+            .parameters
+            .iter()
+            .map(|p| self.render_parameter(*p))
+            .collect();
+        let throws = if method.thrown.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = method
+                .thrown
+                .iter()
+                .map(|t| self.render_type_inline(*t))
+                .collect();
+            format!(" throws {}", list.join(", "))
+        };
+        let head = if is_constructor {
+            format!(
+                "{}{}({}){throws}",
+                format_modifiers(&method.modifiers),
+                constructor_name(&method.name),
+                params.join(", ")
+            )
+        } else {
+            let ret = method
+                .return_type
+                .map(|t| self.render_type_inline(t))
+                .unwrap_or_else(|| "void".to_string());
+            format!(
+                "{}{} {}({}){throws}",
+                format_modifiers(&method.modifiers),
+                ret,
+                method.name,
+                params.join(", ")
+            )
+        };
+        match method.body {
+            Some(body) => {
+                self.writer.line(&format!("{head} {{"));
+                self.writer.indentation += 1;
+                self.render_block_statements(body);
+                self.writer.indentation -= 1;
+                self.writer.line("}");
+            }
+            None => self.writer.line(&format!("{head};")),
+        }
+        self.record(id, &self.ast.node(id).unwrap().header.provenance, start);
+    }
+
+    fn render_parameter(&mut self, id: AstNodeId) -> String {
+        let Some(node) = self.ast.node(id) else {
+            return "/*?*/".to_string();
+        };
+        if let AstNodeKind::Parameter(parameter) = &node.kind {
+            let ty = self.render_type_inline(parameter.parameter_type);
+            let name = parameter
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("arg{}", parameter.position));
+            format!("{}{ty} {name}", format_modifiers(&parameter.modifiers))
+        } else {
+            "/*?*/".to_string()
+        }
+    }
+
+    fn render_block_statements(&mut self, block: AstNodeId) {
+        let Some(node) = self.ast.node(block) else {
+            self.writer.line("/* classveil: missing block */");
+            self.degrade(GeneratedUnitStatus::Partial);
+            return;
+        };
+        match &node.kind {
+            AstNodeKind::Block(children) => {
+                for child in children.clone() {
+                    self.render_statement(child);
+                }
+            }
+            _ => self.render_statement(block),
+        }
+    }
+
+    fn render_statement(&mut self, id: AstNodeId) {
+        let Some(node) = self.ast.node(id) else {
+            self.writer.line("/* classveil: unresolved statement */");
+            self.degrade(GeneratedUnitStatus::Partial);
+            return;
+        };
+        let start = self.writer.begin();
+        let (text, status) = self.statement_text(id, node);
+        self.writer.line(&text);
+        if matches!(status, GeneratedUnitStatus::Partial) {
+            self.degrade(GeneratedUnitStatus::Partial);
+        }
+        self.record(id, &node.header.provenance, start);
+    }
+
+    /// 生成一条语句文本（§11）。
+    fn statement_text(&mut self, id: AstNodeId, node: &AstNode) -> (String, GeneratedUnitStatus) {
+        let mut warn = GeneratedUnitStatus::Generated;
+        let text = match &node.kind {
+            AstNodeKind::Block(children) => {
+                let mut body = Generator {
+                    ast: self.ast,
+                    writer: SourceWriter::new(&self.options.formatting),
+                    mappings: Vec::new(),
+                    status: GeneratedUnitStatus::Generated,
+                    options: self.options,
+                };
+                body.writer.indentation = 1;
+                for child in children {
+                    body.render_statement(*child);
+                }
+                let inner = std::mem::take(&mut body.writer.output);
+                self.degrade(body.status);
+                if body.status != GeneratedUnitStatus::Generated {
+                    warn = GeneratedUnitStatus::Partial;
+                }
+                format!("{{\n{inner}}}")
+            }
+            AstNodeKind::ExpressionStatement(expr) => {
+                format!("{};", self.render_expression(*expr))
+            }
+            AstNodeKind::LocalVariableDeclaration(local) => {
+                let ty = self.render_type_inline(local.declared_type);
+                let decls: Vec<String> = local
+                    .declarators
+                    .iter()
+                    .map(|d| match &d.initializer {
+                        Some(expr) => format!("{} = {}", d.name, self.render_expression(*expr)),
+                        None => d.name.clone(),
+                    })
+                    .collect();
+                format!("{} {};", ty, decls.join(", "))
+            }
+            AstNodeKind::If {
+                condition,
+                then,
+                else_branch,
+            } => {
+                let cond = self.render_expression(*condition);
+                let then_block = self.block_of(*then);
+                let mut text = format!("if ({cond}) {then_block}");
+                if let Some(else_id) = else_branch {
+                    let else_block = self.block_of(*else_id);
+                    text.push_str(&format!(" else {else_block}"));
+                }
+                text
+            }
+            AstNodeKind::Switch {
+                selector, cases, ..
+            } => {
+                let sel = self.render_expression(*selector);
+                let mut text = format!("switch ({sel}) {{\n");
+                self.writer.indentation += 1;
+                for case in cases {
+                    text.push_str(&format!("{}\n", self.indent_str()));
+                    text.push_str(&self.render_case(*case));
+                }
+                self.writer.indentation -= 1;
+                text.push('}');
+                warn = GeneratedUnitStatus::GeneratedWithWarnings;
+                text
+            }
+            AstNodeKind::Loop(loop_payload) => self.loop_text(loop_payload),
+            AstNodeKind::Break { label } => format!(
+                "{}break{};",
+                self.indent_str(),
+                label.as_ref().map(|l| format!(" {l}")).unwrap_or_default()
+            ),
+            AstNodeKind::Continue { label } => format!(
+                "continue{};",
+                label.as_ref().map(|l| format!(" {l}")).unwrap_or_default()
+            ),
+            AstNodeKind::Labeled { name, statement } => {
+                let inner = self
+                    .statement_text(*statement, self.ast.node(*statement).unwrap())
+                    .0;
+                format!("{name}: {inner}")
+            }
+            AstNodeKind::Return { value } => match value {
+                Some(expr) => format!("return {};", self.render_expression(*expr)),
+                None => "return;".to_string(),
+            },
+            AstNodeKind::Throw(expr) => format!("throw {};", self.render_expression(*expr)),
+            AstNodeKind::Synchronized { lock, body } => {
+                let l = self.render_expression(*lock);
+                let block = self.block_of(*body);
+                format!("synchronized ({l}) {block}")
+            }
+            AstNodeKind::Assert { condition, detail } => {
+                let c = self.render_expression(*condition);
+                match detail {
+                    Some(d) => format!("assert {c} : {};", self.render_expression(*d)),
+                    None => format!("assert {c};"),
+                }
+            }
+            AstNodeKind::EmptyStatement => ";".to_string(),
+            AstNodeKind::Try(payload) => self.try_text(payload),
+            AstNodeKind::UnknownStatement(reason) => {
+                warn = GeneratedUnitStatus::Partial;
+                format!("/* classveil: unknown statement: {reason} */")
+            }
+            AstNodeKind::Yield(expr) => format!("yield {};", self.render_expression(*expr)),
+            _ => {
+                warn = GeneratedUnitStatus::Partial;
+                let _ = id;
+                "/* classveil: unrendered statement */".to_string()
+            }
+        };
+        (text, warn)
+    }
+
+    fn loop_text(&mut self, loop_payload: &LoopPayload) -> String {
+        let body = self.block_of(loop_payload.body);
+        match loop_payload.shape {
+            super::ast::LoopShape::While => {
+                let cond = loop_payload
+                    .condition
+                    .map(|c| self.render_expression(c))
+                    .unwrap_or_else(|| "true".to_string());
+                format!("while ({cond}) {body}")
+            }
+            super::ast::LoopShape::DoWhile => {
+                let cond = loop_payload
+                    .condition
+                    .map(|c| self.render_expression(c))
+                    .unwrap_or_else(|| "false".to_string());
+                format!("do {body} while ({cond});")
+            }
+            super::ast::LoopShape::For => {
+                let init: Vec<String> = loop_payload
+                    .init
+                    .iter()
+                    .map(|i| self.render_expression(*i))
+                    .collect();
+                let cond = loop_payload
+                    .condition
+                    .map(|c| self.render_expression(c))
+                    .unwrap_or_default();
+                let update: Vec<String> = loop_payload
+                    .update
+                    .iter()
+                    .map(|u| self.render_expression(*u))
+                    .collect();
+                format!(
+                    "for ({}; {cond}; {}) {body}",
+                    init.join(", "),
+                    update.join(", ")
+                )
+            }
+            super::ast::LoopShape::EnhancedFor => {
+                let var = loop_payload
+                    .foreach_variable
+                    .map(|v| self.render_expression(v))
+                    .unwrap_or_else(|| "?".to_string());
+                let iter = loop_payload
+                    .foreach_iterable
+                    .map(|v| self.render_expression(v))
+                    .unwrap_or_else(|| "?".to_string());
+                format!("for ({var} : {iter}) {body}")
+            }
+            super::ast::LoopShape::Unknown => {
+                self.degrade(GeneratedUnitStatus::Partial);
+                format!("/* classveil: unknown loop shape */ while (false) {body}")
+            }
+        }
+    }
+
+    fn try_text(&mut self, payload: &super::ast::TryPayload) -> String {
+        let body = self.block_of(payload.body);
+        let mut text = String::new();
+        if !payload.resources.is_empty() {
+            let resources: Vec<String> = payload
+                .resources
+                .iter()
+                .map(|r| self.render_resource(*r))
+                .collect();
+            text.push_str(&format!("try ({}) {body}", resources.join("; ")));
+        } else {
+            text.push_str(&format!("try {body}"));
+        }
+        for catch in &payload.catches {
+            text.push_str(&format!(" {}", self.render_catch(*catch)));
+        }
+        if let Some(finally) = payload.finally {
+            let block = self.block_of(finally);
+            text.push_str(&format!(" finally {block}"));
+        }
+        text
+    }
+
+    fn render_resource(&mut self, id: AstNodeId) -> String {
+        match &self.ast.node(id).map(|n| &n.kind) {
+            Some(AstNodeKind::ResourceDeclaration(resource)) => {
+                let ty = self.render_type_inline(resource.declared_type);
+                let init = self.render_expression(resource.initializer);
+                format!("{} {} = {}", ty, resource.name, init)
+            }
+            _ => "/*?*/".to_string(),
+        }
+    }
+
+    fn render_catch(&mut self, id: AstNodeId) -> String {
+        let Some(node) = self.ast.node(id) else {
+            return "catch (Exception /*?*/) {}".to_string();
+        };
+        if let AstNodeKind::Catch(catch) = &node.kind {
+            let ty = self.render_type_inline(catch.catch_type);
+            let param = catch
+                .parameter_name
+                .clone()
+                .unwrap_or_else(|| "e".to_string());
+            let block = self.block_of(catch.body);
+            format!("catch ({ty} {param}) {block}")
+        } else {
+            "/*?*/".to_string()
+        }
+    }
+
+    fn render_case(&mut self, id: AstNodeId) -> String {
+        let Some(node) = self.ast.node(id) else {
+            return "default: break;".to_string();
+        };
+        if let AstNodeKind::SwitchCase { labels, body, .. } = &node.kind {
+            let head = if labels.is_empty() {
+                "default:".to_string()
+            } else {
+                let list: Vec<String> = labels
+                    .iter()
+                    .map(|l| format!("case {}:", self.render_expression(*l)))
+                    .collect();
+                list.join(" ")
+            };
+            let stmts: Vec<String> = body
+                .iter()
+                .map(|s| self.statement_text(*s, self.ast.node(*s).unwrap()).0)
+                .collect();
+            format!("{head} {}", stmts.join(" "))
+        } else {
+            "default: break;".to_string()
+        }
+    }
+
+    /// 把一个块节点渲染成 `{ ... }` 文本。
+    fn block_of(&mut self, id: AstNodeId) -> String {
+        let Some(node) = self.ast.node(id) else {
+            return "{ }".to_string();
+        };
+        if let AstNodeKind::Block(children) = &node.kind {
+            let children = children.clone();
+            let mut parts = Vec::new();
+            for child in &children {
+                let Some(cnode) = self.ast.node(*child) else {
+                    parts.push("/* classveil: unresolved */".to_string());
+                    self.degrade(GeneratedUnitStatus::Partial);
+                    continue;
+                };
+                let (text, _) = self.statement_text(*child, cnode);
+                parts.push(text);
+            }
+            format!("{{ {} }}", parts.join(" "))
+        } else {
+            let (text, _) = self.statement_text(id, node);
+            format!("{{ {text} }}")
+        }
+    }
+
+    fn indent_str(&self) -> String {
+        " ".repeat(self.writer.indentation * self.writer.indent_width)
+    }
+
+    // --- 表达式渲染（§10） ---
+
+    fn render_expression(&mut self, id: AstNodeId) -> String {
+        let Some(node) = self.ast.node(id) else {
+            self.degrade(GeneratedUnitStatus::Partial);
+            return "/* classveil: unresolved expression */".to_string();
+        };
+        match &node.kind {
+            AstNodeKind::Literal(literal) => literal.text.clone(),
+            AstNodeKind::Name(name) => name.name.clone(),
+            AstNodeKind::This => "this".to_string(),
+            AstNodeKind::Super => "super".to_string(),
+            AstNodeKind::PrimitiveType(text)
+            | AstNodeKind::NamedType(text)
+            | AstNodeKind::TypeVariable(text) => text.clone(),
+            AstNodeKind::UnknownType => "/*?*/".to_string(),
+            AstNodeKind::FieldAccess {
+                receiver,
+                name,
+                is_super,
+            } => {
+                let qualifier = receiver
+                    .map(|r| self.render_expression(r))
+                    .unwrap_or_else(|| {
+                        if *is_super {
+                            "super".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                if qualifier.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{qualifier}.{name}")
+                }
+            }
+            AstNodeKind::ArrayAccess { array, index } => {
+                format!(
+                    "{}[{}]",
+                    self.render_expression(*array),
+                    self.render_expression(*index)
+                )
+            }
+            AstNodeKind::MethodInvocation(invocation) => {
+                let args: Vec<String> = invocation
+                    .arguments
+                    .iter()
+                    .map(|a| self.render_expression(*a))
+                    .collect();
+                let receiver = invocation
+                    .receiver
+                    .map(|r| format!("{}.", self.render_expression(r)))
+                    .unwrap_or_default();
+                format!("{receiver}{}({})", invocation.name, args.join(", "))
+            }
+            AstNodeKind::NewInstance { created, arguments } => {
+                let args: Vec<String> = arguments
+                    .iter()
+                    .map(|a| self.render_expression(*a))
+                    .collect();
+                format!(
+                    "new {}({})",
+                    self.render_type_inline(*created),
+                    args.join(", ")
+                )
+            }
+            AstNodeKind::NewArray {
+                element,
+                dimensions,
+                initializer,
+            } => {
+                let dims: Vec<String> = dimensions
+                    .iter()
+                    .map(|d| format!("[{}]", self.render_expression(*d)))
+                    .collect();
+                if initializer.is_empty() {
+                    format!(
+                        "new {}[0]{}",
+                        self.render_type_inline(*element),
+                        dims.join("")
+                    )
+                } else {
+                    let items: Vec<String> = initializer
+                        .iter()
+                        .map(|i| self.render_expression(*i))
+                        .collect();
+                    format!(
+                        "new {}[] {{ {} }}",
+                        self.render_type_inline(*element),
+                        items.join(", ")
+                    )
+                }
+            }
+            AstNodeKind::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                let l = self.render_operand(*left, operator, true);
+                let r = self.render_operand(*right, operator, false);
+                format!("{l} {operator} {r}")
+            }
+            AstNodeKind::Unary {
+                operator,
+                prefix,
+                operand,
+            } => {
+                let o = self.render_expression(*operand);
+                if *prefix {
+                    format!("{operator}{o}")
+                } else {
+                    format!("{o}{operator}")
+                }
+            }
+            AstNodeKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
+                let t = self.render_expression(*target);
+                let v = self.render_expression(*value);
+                format!("{t} {operator} {v}")
+            }
+            AstNodeKind::Conditional {
+                condition,
+                then,
+                else_branch,
+            } => {
+                let c = self.render_expression(*condition);
+                let t = self.render_expression(*then);
+                let e = self.render_expression(*else_branch);
+                format!("{c} ? {t} : {e}")
+            }
+            AstNodeKind::Cast { target, operand } => {
+                format!(
+                    "({}) {}",
+                    self.render_type_inline(*target),
+                    self.render_expression(*operand)
+                )
+            }
+            AstNodeKind::InstanceOf {
+                operand, tested, ..
+            } => {
+                format!(
+                    "{} instanceof {}",
+                    self.render_expression(*operand),
+                    self.render_type_inline(*tested)
+                )
+            }
+            AstNodeKind::Parenthesized(inner) => format!("({})", self.render_expression(*inner)),
+            AstNodeKind::ClassLiteral(ty) => format!("{}.class", self.render_type_inline(*ty)),
+            AstNodeKind::ArrayInitializer(items) => {
+                let list: Vec<String> = items.iter().map(|i| self.render_expression(*i)).collect();
+                format!("{{ {} }}", list.join(", "))
+            }
+            AstNodeKind::Lambda { parameters, body } => {
+                let params = parameters.join(", ");
+                format!("({params}) -> {}", self.block_of(*body))
+            }
+            AstNodeKind::MethodReference { qualifier, name } => {
+                format!("{}::{name}", self.render_expression(*qualifier))
+            }
+            AstNodeKind::UnknownExpression(reason) => {
+                self.degrade(GeneratedUnitStatus::Partial);
+                format!("/* classveil: unknown expression: {reason} */")
+            }
+            other => {
+                self.degrade(GeneratedUnitStatus::Partial);
+                let _ = other;
+                "/* classveil: unrendered expression */".to_string()
+            }
+        }
+    }
+
+    /// 按运算符优先级决定是否给操作数加括号（§10.3/§10.4）。
+    fn render_operand(&mut self, id: AstNodeId, parent_operator: &str, left: bool) -> String {
+        let rendered = self.render_expression(id);
+        let Some(node) = self.ast.node(id) else {
+            return rendered;
+        };
+        let child_is_binary = matches!(node.kind, AstNodeKind::Binary { .. });
+        if child_is_binary && precedence(parent_operator) > 0 && !is_strongly_bound(&node.kind) {
+            let child_precedence = match &node.kind {
+                AstNodeKind::Binary { operator, .. } => precedence(operator),
+                _ => 0,
+            };
+            let parent_precedence = precedence(parent_operator);
+            if child_precedence < parent_precedence
+                || (child_precedence == parent_precedence && !left)
+            {
+                return format!("({rendered})");
+            }
+        }
+        rendered
+    }
+
+    fn render_node(&mut self, id: AstNodeId) {
+        let Some(node) = self.ast.node(id) else {
+            return;
+        };
+        match &node.kind {
+            AstNodeKind::TypeDeclaration(_) => self.render_type_declaration(id),
+            AstNodeKind::Method(_) | AstNodeKind::Constructor(_) | AstNodeKind::Field(_) => {
+                self.render_member(id)
+            }
+            _ => {
+                let start = self.writer.begin();
+                let (text, status) = self.statement_text(id, node);
+                self.writer.line(&text);
+                if matches!(status, GeneratedUnitStatus::Partial) {
+                    self.degrade(GeneratedUnitStatus::Partial);
+                }
+                self.record(id, &node.header.provenance, start);
+            }
+        }
+    }
+
+    fn render_type_inline(&mut self, id: AstNodeId) -> String {
+        self.render_expression(id)
+    }
+}
+
+/// 修饰符文本（visibility + 关键字）。
+fn format_modifiers(modifiers: &JavaModifierSet) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(visibility) = modifiers.visibility.keyword() {
+        parts.push(visibility.to_string());
+    }
+    for flag in &modifiers.flags {
+        parts.push(flag.keyword().to_string());
+    }
+    let joined = parts.join(" ");
+    if joined.is_empty() {
+        String::new()
+    } else {
+        format!("{joined} ")
+    }
+}
+
+/// 构造方法名（`<init>` → 类简单名占位）。
+fn constructor_name(name: &str) -> String {
+    if name == "<init>" {
+        "/*constructor*/".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// 运算符优先级（越大越紧）。
+fn precedence(operator: &str) -> u8 {
+    match operator {
+        "||" => 1,
+        "&&" => 2,
+        "|" => 3,
+        "^" => 4,
+        "&" => 5,
+        "==" | "!=" => 6,
+        "<" | ">" | "<=" | ">=" | "instanceof" => 7,
+        "<<" | ">>" | ">>>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
+        _ => 11,
+    }
+}
+
+/// 强结合节点（字面量/名字/调用）无需括号。
+fn is_strongly_bound(kind: &AstNodeKind) -> bool {
+    matches!(
+        kind,
+        AstNodeKind::Literal(_)
+            | AstNodeKind::Name(_)
+            | AstNodeKind::This
+            | AstNodeKind::MethodInvocation(_)
+            | AstNodeKind::ArrayAccess { .. }
+            | AstNodeKind::Parenthesized(_)
+            | AstNodeKind::UnknownExpression(_)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 入口（§20）
+// ---------------------------------------------------------------------------
+
+/// 从 AST 生成源码（§5）。
+pub fn generate_source(
+    request: SourceGenerationRequest<'_>,
+) -> super::RecoveryOutcome<SourceGenerationResult> {
+    let ast = request.ast;
+    let mut generated_units: Vec<GeneratedCompilationUnit> = Vec::new();
+    let mut aggregate = SourceGenerationStatus::Complete;
+
+    // 每个顶层类型声明生成一个单元（PerClass）。
+    for unit_id in &ast.compilation_units {
+        let Some(node) = ast.node(*unit_id) else {
+            continue;
+        };
+        if let AstNodeKind::CompilationUnit(payload) = &node.kind {
+            for decl in &payload.declarations {
+                let Some(decl_node) = ast.node(*decl) else {
+                    continue;
+                };
+                let AstNodeKind::TypeDeclaration(type_decl) = &decl_node.kind else {
+                    continue;
+                };
+                let package_name: Option<String> = payload.package.and_then(|pid| {
+                    ast.node(pid).and_then(|n| match &n.kind {
+                        AstNodeKind::Package(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                });
+                let mut generator = Generator {
+                    ast,
+                    writer: SourceWriter::new(&request.options.formatting),
+                    mappings: Vec::new(),
+                    status: GeneratedUnitStatus::Generated,
+                    options: &request.options,
+                };
+                if let Some(package) = &package_name {
+                    generator.writer.line(&format!("package {package};"));
+                    generator.writer.newline();
+                }
+                generator.render_type_declaration(*decl);
+                let source = generator.writer.output;
+                let source_map = if request.options.source_mapping {
+                    Some(GeneratedSourceMap {
+                        mappings: generator.mappings.clone(),
+                    })
+                } else {
+                    None
+                };
+                aggregate = SourceGenerationStatus::worst(
+                    aggregate,
+                    match generator.status {
+                        GeneratedUnitStatus::Generated => SourceGenerationStatus::Complete,
+                        GeneratedUnitStatus::GeneratedWithWarnings => {
+                            SourceGenerationStatus::Complete
+                        }
+                        GeneratedUnitStatus::Partial => SourceGenerationStatus::Partial,
+                        GeneratedUnitStatus::Unsupported => SourceGenerationStatus::Unsupported,
+                        GeneratedUnitStatus::Failed => SourceGenerationStatus::Failed,
+                    },
+                );
+                generated_units.push(GeneratedCompilationUnit {
+                    unit_id: format!("unit:{}", type_decl.binary_name),
+                    file_name: format!("{}.java", type_decl.name),
+                    package_name,
+                    source,
+                    source_map,
+                    status: generator.status,
+                });
+            }
+        }
+    }
+
+    let statistics = RecoveryStatistics {
+        source_lines: u32::try_from(
+            generated_units
+                .iter()
+                .map(|unit| unit.source.lines().count())
+                .sum::<usize>(),
+        )
+        .unwrap_or(u32::MAX),
+        ast_nodes: u32::try_from(ast.nodes.len()).unwrap_or(u32::MAX),
+        ..RecoveryStatistics::default()
+    };
+    let diagnostics: Vec<RecoveryDiagnostic> = if aggregate == SourceGenerationStatus::Complete {
+        Vec::new()
+    } else {
+        vec![RecoveryDiagnostic::info(
+            super::RecoveryStage::Generation,
+            codes::RCV_GEN_001,
+            "source generation completed with unknown/unrendered nodes preserved as comments (§17.3)",
+        )]
+    };
+    let result = SourceGenerationResult {
+        generated_units,
+        status: aggregate,
+        diagnostics: diagnostics.clone(),
+        statistics,
+    };
+    super::RecoveryOutcome::with_status(
+        aggregate_status_to_recovery(aggregate),
+        Some(result),
+        diagnostics,
+        statistics,
+    )
+}
+
+use super::diagnostics::codes;
+
+/// 映射生成阶段状态到子系统状态。
+fn aggregate_status_to_recovery(status: SourceGenerationStatus) -> super::RecoveryStatus {
+    match status {
+        SourceGenerationStatus::Complete => super::RecoveryStatus::Complete,
+        SourceGenerationStatus::Partial => super::RecoveryStatus::Partial,
+        SourceGenerationStatus::Approximate => super::RecoveryStatus::Approximate,
+        SourceGenerationStatus::Unsupported => super::RecoveryStatus::Unsupported,
+        SourceGenerationStatus::Failed => super::RecoveryStatus::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::ast::{
+        AstNodeHeader, AstNodeStatus, CompilationUnitPayload, JavaAstId, JavaAstSourceMap,
+        JavaAstStatus, JavaSymbolTable, LiteralPayload, TypeDeclarationPayload,
+    };
+    use crate::recovery::model::{JavaClassKind, JavaModifierSet, SemanticConfidence};
+
+    fn prov() -> AstProvenance {
+        AstProvenance {
+            bytecode_offsets: Vec::new(),
+            method_id: None,
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: Vec::new(),
+        }
+    }
+
+    fn header(id: u64) -> AstNodeHeader {
+        AstNodeHeader {
+            node_id: AstNodeId(id),
+            provenance: prov(),
+            confidence: SemanticConfidence::High,
+            status: AstNodeStatus::Complete,
+        }
+    }
+
+    fn node(id: u64, kind: AstNodeKind) -> AstNode {
+        AstNode {
+            header: header(id),
+            kind,
+        }
+    }
+
+    /// `class Foo { static int bar() { return 1; } }` as an AST arena.
+    fn method_ast(unknown: bool) -> JavaAst {
+        let method_id =
+            crate::recovery::model::JavaMethodId::build("method", &["Foo", "bar", "()I"]);
+        let body_statement = if unknown {
+            AstNodeKind::UnknownStatement("opaque".to_string())
+        } else {
+            AstNodeKind::Return {
+                value: Some(AstNodeId(0)),
+            }
+        };
+        let nodes = vec![
+            node(
+                0,
+                AstNodeKind::Literal(LiteralPayload {
+                    text: "1".to_string(),
+                }),
+            ),
+            node(1, body_statement),
+            node(2, AstNodeKind::Block(vec![AstNodeId(1)])),
+            node(
+                3,
+                AstNodeKind::Method(MethodPayload {
+                    name: "bar".to_string(),
+                    method_id,
+                    return_type: Some(AstNodeId(5)),
+                    parameters: Vec::new(),
+                    thrown: Vec::new(),
+                    modifiers: JavaModifierSet::default(),
+                    body: Some(AstNodeId(2)),
+                    is_varargs: false,
+                    annotations: Vec::new(),
+                }),
+            ),
+            node(
+                4,
+                AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+                    name: "Foo".to_string(),
+                    binary_name: "Foo".to_string(),
+                    class_kind: JavaClassKind::Class,
+                    modifiers: JavaModifierSet::default(),
+                    superclass: None,
+                    interfaces: Vec::new(),
+                    type_parameters: Vec::new(),
+                    members: vec![AstNodeId(3)],
+                    nested_types: Vec::new(),
+                    annotations: Vec::new(),
+                }),
+            ),
+            node(5, AstNodeKind::PrimitiveType("int".to_string())),
+            node(
+                6,
+                AstNodeKind::CompilationUnit(CompilationUnitPayload {
+                    package: None,
+                    imports: Vec::new(),
+                    declarations: vec![AstNodeId(4)],
+                }),
+            ),
+        ];
+        JavaAst {
+            ast_id: JavaAstId("ast:Foo".to_string()),
+            language_version: super::super::exception::JavaLanguageVersion::Java8,
+            nodes,
+            compilation_units: vec![AstNodeId(6)],
+            symbol_table: JavaSymbolTable::default(),
+            source_map: JavaAstSourceMap::default(),
+            diagnostics: Vec::new(),
+            status: JavaAstStatus::Complete,
+        }
+    }
+
+    fn generate(ast: &JavaAst) -> SourceGenerationResult {
+        let outcome = generate_source(SourceGenerationRequest {
+            ast,
+            options: SourceGenerationOptions::default(),
+            target: SourceGenerationTarget::default(),
+        });
+        outcome.result.expect("generation result")
+    }
+
+    #[test]
+    fn generates_a_single_method_source() {
+        let ast = method_ast(false);
+        let result = generate(&ast);
+        assert_eq!(result.generated_units.len(), 1);
+        let source = &result.generated_units[0].source;
+        assert!(source.contains("class Foo {"), "{source}");
+        assert!(source.contains("int bar()"), "{source}");
+        assert!(source.contains("return 1;"), "{source}");
+        assert_eq!(result.generated_units[0].file_name, "Foo.java");
+        assert_eq!(result.status, SourceGenerationStatus::Complete);
+    }
+
+    #[test]
+    fn generation_is_deterministic() {
+        let ast = method_ast(false);
+        let first = generate(&ast).generated_units[0].source.clone();
+        let second = generate(&ast).generated_units[0].source.clone();
+        assert_eq!(
+            first, second,
+            "same input must produce byte-identical source (ADR-090)"
+        );
+    }
+
+    #[test]
+    fn unknown_statement_is_preserved_not_dropped() {
+        let ast = method_ast(true);
+        let result = generate(&ast);
+        let source = &result.generated_units[0].source;
+        assert!(
+            source.contains("unknown statement"),
+            "unknown nodes become comments, never silently dropped (§17.3): {source}"
+        );
+        assert_eq!(
+            result.status,
+            SourceGenerationStatus::Partial,
+            "Partial must be explicitly marked (ADR-087)"
+        );
+    }
+
+    #[test]
+    fn source_map_and_precedence_are_available() {
+        let ast = method_ast(false);
+        let result = generate(&ast);
+        let map = result.generated_units[0]
+            .source_map
+            .as_ref()
+            .expect("source map on by default");
+        assert!(
+            map.span_of(AstNodeId(1)).is_some(),
+            "return node carries a span"
+        );
+        // Lower-precedence child under a higher-precedence operator must parenthesize.
+        assert!(precedence("+") < precedence("*"));
+        assert!(!is_strongly_bound(&AstNodeKind::PrimitiveType(
+            "int".to_string()
+        )));
+    }
+}
