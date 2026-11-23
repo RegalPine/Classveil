@@ -19,7 +19,7 @@
 //! |---|---|---|
 //! | [`model`] | JRX-M4-002 Java Semantic Model | M4-A |
 //! | [`adapter`] | JRX-M4-002 §13 M3 → semantic model mapping | M4-A |
-//! | `expression` | JRX-M4-003 | M4-B |
+//! | [`expression`] | JRX-M4-003 | M4-B |
 //! | `statement` | JRX-M4-004 | M4-C |
 //! | `control_flow` | JRX-M4-005 | M4-D |
 //! | `exception` | JRX-M4-006 | M4-E |
@@ -32,6 +32,7 @@
 pub mod adapter;
 pub mod diagnostics;
 pub mod error;
+pub mod expression;
 pub mod limits;
 pub mod model;
 

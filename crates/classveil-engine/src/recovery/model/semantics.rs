@@ -67,6 +67,12 @@ pub enum JavaExpressionKind {
     FieldAccess {
         /// Owner expression, `None` when implicit.
         target: Option<JavaExpressionId>,
+        /// Declaring type as the constant pool names it, `None` when the
+        /// access is implicit (`this.field`) or unresolved. A static
+        /// access needs it to spell `ClassName.field` (JRX-M4-003 §8.5),
+        /// and an instance access needs it to tell an own-field read from
+        /// a cross-class read.
+        owner: Option<JavaTypeRef>,
         /// Field declaration, when resolved.
         field: Option<JavaDeclarationId>,
         /// Field name.
@@ -470,6 +476,19 @@ pub enum InvocationKind {
     Dynamic,
 }
 
+impl InvocationKind {
+    /// Stable tag for reports.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Static => "invokestatic",
+            Self::Virtual => "invokevirtual",
+            Self::Interface => "invokeinterface",
+            Self::Special => "invokespecial",
+            Self::Dynamic => "invokedynamic",
+        }
+    }
+}
+
 /// Invocation semantics of an expression (JRX-M4-002 §7.4).
 ///
 /// The JVM flavour and the Java syntax are *both* kept: `invokespecial`
@@ -504,6 +523,20 @@ pub enum InvocationSurface {
     Dynamic,
     /// Not decided yet.
     Unknown,
+}
+
+impl InvocationSurface {
+    /// Stable tag for reports.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::SuperCall => "super-call",
+            Self::ChainedInitializer => "chained-initializer",
+            Self::NewInstance => "new-instance",
+            Self::Dynamic => "dynamic",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// One recovered expression node (JRX-M4-002 §7.1).
@@ -1065,6 +1098,7 @@ mod tests {
         assert!(
             !JavaExpressionKind::FieldAccess {
                 target: None,
+                owner: None,
                 field: None,
                 name: "f".into(),
                 is_super: false,

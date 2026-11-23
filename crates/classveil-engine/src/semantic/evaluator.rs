@@ -5,7 +5,7 @@
 //! exception edges. Never executes target code; every transition works
 //! on a copy so failures leave the input frame untouched (invariant A).
 //! Descriptor-driven instructions resolve through the constant pool;
-//! object lifecycle follows JVMS 4.10.1.9 (new / invokespecial <init>).
+//! object lifecycle follows JVMS 4.10.1.9 (new / invokespecial `<init>`).
 
 use crate::classfile::bytecode::instruction::{InstructionOperands, RawInstruction};
 use crate::classfile::code::ExceptionHandler;

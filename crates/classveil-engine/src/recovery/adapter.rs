@@ -24,20 +24,17 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::analysis::AnalysisStatus;
-use crate::analysis::defuse::DefUseInfo;
 use crate::analysis::dominance::DominanceInfo;
-use crate::analysis::ir::MethodIR;
 use crate::analysis::loop_::LoopForest;
 use crate::analysis::orchestration::MethodAnalysisResult;
-use crate::analysis::ssa::SsaFunction;
-use crate::analysis::type_analysis::{
-    TypeConfidence, TypePropagationResult, TypeProvenance, TypeState,
-};
+use crate::analysis::type_analysis::{TypeConfidence, TypePropagationResult, TypeProvenance};
 use crate::classfile::AttributeInfo;
 use crate::classfile::attribute::annotation::{Annotation, ElementValue, ElementValuePair};
 use crate::classfile::attribute::simple::{
-    ExceptionsAttribute, LocalVariableEntry, MethodParameter, SourceFileAttribute,
+    BootstrapMethodsAttribute, ExceptionsAttribute, LocalVariableEntry, MethodParameter,
+    SourceFileAttribute,
 };
+use crate::classfile::bytecode::InstructionOperands;
 use crate::classfile::code::CodeAttribute;
 use crate::classfile::constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 use crate::classfile::descriptor::{
@@ -47,7 +44,6 @@ use crate::classfile::structure::{
     ClassAccessFlags, ClassFile, FieldInfo, MethodInfo, field_flags, method_flags,
 };
 use crate::classfile::{AttributeKind, KnownAttribute};
-use crate::semantic::types::verification_type::{ReferenceClassType, VerificationType};
 
 use super::codes;
 use super::model::declarations::{
@@ -68,6 +64,25 @@ use super::model::types::{
 };
 use super::model::{JavaSemanticModel, SemanticModelStatus};
 use super::{RecoveryDiagnostic, RecoveryStage, RecoveryStatus, translate_diagnostic};
+
+/// M3 and M2 artifact types the later recovery stages consume *through*
+/// this module.
+///
+/// Re-exporting them here keeps the module-doc rule (frozen plan decision
+/// 1: the adapter is the only place recovery touches M1/M2/M3 types)
+/// literally true: `expression`, `statement` and the rest name these
+/// types through [`super::adapter`], never by reaching into
+/// `crate::analysis` or `crate::semantic` on their own.
+pub use crate::analysis::cfg::BasicBlockId;
+pub use crate::analysis::defuse::{DefSite, DefUseInfo, UseSite};
+pub use crate::analysis::ir::{
+    ArrayOpKind, BlockParamSource, FieldAccessKind, InvokeKind, IrConstant, IrOperation,
+    IrTerminator, IrValue, Lifted, MethodIR, SourceMapping, ValueId,
+};
+pub use crate::analysis::ssa::{SsaBlock, SsaFunction};
+pub use crate::analysis::type_analysis::TypeState;
+pub use crate::semantic::effect::{FieldAccess, MethodInvocation};
+pub use crate::semantic::types::verification_type::{ReferenceClassType, VerificationType};
 
 /// Parameter access flags (JVMS 4.7.18).
 mod param_flags {
@@ -195,6 +210,40 @@ pub struct MethodSemanticInput {
     pub thrown_types: Vec<String>,
     /// `max_locals` slot count of the code attribute.
     pub max_locals: u16,
+    /// Internal name of the class declaring the method (JRX-M4-003 §8.5,
+    /// §8.7: telling an own-class call from a cross-class one, and
+    /// `this(...)` from `super(...)`, needs the declaring type).
+    pub owner_class: String,
+    /// Internal name of the super class, `None` for `java/lang/Object`.
+    pub super_class: Option<String>,
+    /// Method name (`<init>` included).
+    pub method_name: String,
+    /// Method descriptor text.
+    pub method_descriptor: String,
+    /// Whether the method is `static` (no `this` slot to reference).
+    pub method_is_static: bool,
+    /// Loadable constants the method's IR references, keyed by constant
+    /// pool index (JRX-M4-003 §8.1). Only the entries the IR actually
+    /// materializes are resolved, so the map stays proportional to the
+    /// method rather than to the pool.
+    pub constants: BTreeMap<u32, JavaConstantSemantic>,
+    /// `invokedynamic` call sites of the method, keyed by
+    /// `name:descriptor` (JRX-M4-003 §13.2, §14.4).
+    ///
+    /// Bootstrap methods are *read*, never executed; several constant
+    /// pool entries can share one descriptor while pointing at different
+    /// bootstraps, hence the value is a list and
+    /// [`MethodSemanticInput::dynamic_site`] only answers when that list
+    /// agrees on a single fact.
+    pub dynamic_sites: BTreeMap<String, Vec<DynamicSiteFact>>,
+    /// Decoded instructions of the method in offset order
+    /// (JRX-M4-003 §8.9). The IR deliberately does not carry every
+    /// operand the JVM bytecode has (`instanceof` loses its tested type,
+    /// a conditional branch loses its comparison operator), so recovery
+    /// reads those two facts from M1's own decode instead of guessing
+    /// them. Empty when the class file was parsed without bytecode
+    /// decoding, which only degrades those constructs.
+    pub instructions: Vec<InstructionFact>,
     /// Findings translated into the recovery track.
     pub diagnostics: Vec<RecoveryDiagnostic>,
     /// Local uncertainties attached to the method as a whole.
@@ -233,6 +282,219 @@ impl MethodSemanticInput {
     pub fn type_state(&self, value: u32) -> Option<&TypeState> {
         self.types.as_ref()?.per_value.get(&value)
     }
+
+    /// Constant-pool fact materialized by one `ldc` family instruction.
+    pub fn constant_at(&self, index: u32) -> Option<&JavaConstantSemantic> {
+        self.constants.get(&index)
+    }
+
+    /// The decoded instruction starting at one bytecode offset.
+    ///
+    /// Uses a binary search over the (sorted) instruction starts, so no
+    /// second index has to be materialized per method.
+    pub fn instruction_at(&self, offset: u32) -> Option<&InstructionFact> {
+        self.instructions
+            .binary_search_by_key(&offset, |fact| fact.offset)
+            .ok()
+            .map(|index| &self.instructions[index])
+    }
+
+    /// The tested type of an `instanceof` at one offset, when the decode
+    /// carries it (JRX-M4-003 §8.9).
+    pub fn instanceof_type(&self, offset: u32) -> Option<&str> {
+        let fact = self.instruction_at(offset)?;
+        if fact.opcode != 0xc1 {
+            return None;
+        }
+        fact.class_name.as_deref()
+    }
+
+    /// The single bootstrap fact of one dynamic call site, when the call
+    /// site resolves to exactly one interpretation.
+    pub fn dynamic_site(&self, name: &str, descriptor: &str) -> Option<&DynamicSiteFact> {
+        let facts = self
+            .dynamic_sites
+            .get(&dynamic_site_key(name, descriptor))?
+            .as_slice();
+        if facts.len() == 1 {
+            Some(&facts[0])
+        } else {
+            None
+        }
+    }
+
+    /// Whether one dynamic call site has competing bootstrap facts.
+    pub fn dynamic_site_is_ambiguous(&self, name: &str, descriptor: &str) -> bool {
+        self.dynamic_sites
+            .get(&dynamic_site_key(name, descriptor))
+            .is_some_and(|facts| facts.len() > 1)
+    }
+}
+
+/// Key of the dynamic call-site fact table.
+fn dynamic_site_key(name: &str, descriptor: &str) -> String {
+    format!("{name}:{descriptor}")
+}
+
+/// One decoded instruction, reduced to the facts recovery may consume
+/// (JRX-M4-003 §8.9).
+///
+/// This is *not* a re-decode and not a re-validation: it republishes
+/// what M1's decoder already produced for the `Code` attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstructionFact {
+    /// Offset of the instruction inside Code.
+    pub offset: u32,
+    /// Raw opcode.
+    pub opcode: u8,
+    /// Constant pool index the operand names, when it names one.
+    pub cp_index: Option<u32>,
+    /// Binary name of the class the operand denotes, when it is a
+    /// `CONSTANT_Class` reference (`instanceof`, `checkcast`, `new`).
+    pub class_name: Option<String>,
+}
+
+/// Republishes M1's decoded instruction stream for one method.
+///
+/// Returns an empty vector when the class file was parsed without
+/// bytecode decoding; callers then degrade the constructs whose operand
+/// only the bytecode carries.
+pub fn instruction_facts(
+    class_file: &ClassFile,
+    code: Option<&CodeAttribute>,
+) -> Vec<InstructionFact> {
+    let Some(decoded) = code.and_then(|code| code.bytecode.as_ref()) else {
+        return Vec::new();
+    };
+    decoded
+        .instructions
+        .iter()
+        .map(|instruction| {
+            let index = match instruction.operands {
+                InstructionOperands::ConstantPool(index)
+                | InstructionOperands::InvokeInterface { index, .. }
+                | InstructionOperands::InvokeDynamic { index, .. }
+                | InstructionOperands::Type(index)
+                | InstructionOperands::MultiANewArray { index, .. } => Some(index),
+                _ => None,
+            };
+            InstructionFact {
+                offset: instruction.offset,
+                opcode: instruction.opcode,
+                cp_index: index.map(|index| u32::from(index.0)),
+                class_name: index
+                    .and_then(|index| class_file.constant_pool.class_name(index))
+                    .map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+/// One statically read `invokedynamic` call-site fact (JRX-M4-003 §14.4).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DynamicSiteFact {
+    /// InvokeDynamic method name.
+    pub name: String,
+    /// Call-site descriptor.
+    pub descriptor: String,
+    /// Bootstrap method owner internal name, `None` when unreadable.
+    pub bootstrap_owner: Option<String>,
+    /// Bootstrap method name.
+    pub bootstrap_name: String,
+    /// Bootstrap method descriptor.
+    pub bootstrap_descriptor: String,
+    /// `reference_kind` of the bootstrap method handle (JVMS 4.4.8).
+    pub bootstrap_kind: u8,
+    /// Static bootstrap arguments in file order.
+    pub arguments: Vec<DynamicArgumentFact>,
+}
+
+impl DynamicSiteFact {
+    /// `java.lang.invoke.StringConcatFactory` bootstrap?
+    pub fn is_string_concat(&self) -> bool {
+        self.bootstrap_owner.as_deref() == Some("java/lang/invoke/StringConcatFactory")
+    }
+
+    /// `java.lang.invoke.LambdaMetafactory` bootstrap?
+    pub fn is_lambda_metafactory(&self) -> bool {
+        self.bootstrap_owner.as_deref() == Some("java/lang/invoke/LambdaMetafactory")
+    }
+
+    /// The `String` recipe argument of a concatenation bootstrap, when
+    /// exactly one is present and no argument failed to resolve.
+    pub fn concat_recipe(&self) -> Option<&str> {
+        if !self.is_string_concat() {
+            return None;
+        }
+        let mut recipe = None;
+        for argument in &self.arguments {
+            match argument {
+                DynamicArgumentFact::String(text) => {
+                    if recipe.is_some() {
+                        return None;
+                    }
+                    recipe = Some(text.as_str());
+                }
+                DynamicArgumentFact::Unresolved => return None,
+                _ => {}
+            }
+        }
+        recipe
+    }
+
+    /// The implementation method handle among the static arguments
+    /// (JRX-M4-003 §14.4). `metafactory` passes the SAM method type
+    /// first, so the handle is found by what it is, never by position:
+    /// `Lambdas.class` shows `#51 MethodType ()V`, `#52 MethodHandle
+    /// invokestatic Lambdas.lambda$task$0`, then the instantiated type.
+    pub fn implementation_handle(&self) -> Option<&DynamicArgumentFact> {
+        self.arguments
+            .iter()
+            .find(|argument| matches!(argument, DynamicArgumentFact::MethodHandle { .. }))
+    }
+
+    /// The SAM method type of a functional-interface site (§14.4 lists
+    /// it as its own piece of evidence, and it is the first argument).
+    pub fn sam_method_type(&self) -> Option<&str> {
+        match self.arguments.first() {
+            Some(DynamicArgumentFact::MethodType(descriptor)) => Some(descriptor.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// One static bootstrap argument, resolved as far as the class file
+/// allows without executing anything (JRX-M4-003 §13.2 rule 2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum DynamicArgumentFact {
+    /// `CONSTANT_String`.
+    String(String),
+    /// `CONSTANT_Integer`.
+    Int(i32),
+    /// `CONSTANT_Long`.
+    Long(i64),
+    /// `CONSTANT_Float`.
+    Float(f32),
+    /// `CONSTANT_Double`.
+    Double(f64),
+    /// `CONSTANT_Class`: binary name of the referenced type.
+    Class(String),
+    /// `CONSTANT_MethodHandle`.
+    MethodHandle {
+        /// `reference_kind` (1–9).
+        kind: u8,
+        /// Owner internal name, `None` when unreadable.
+        owner: Option<String>,
+        /// Member name.
+        name: String,
+        /// Member descriptor.
+        descriptor: String,
+    },
+    /// `CONSTANT_MethodType`: the method descriptor text.
+    MethodType(String),
+    /// Entry the class file does not resolve; callers must degrade
+    /// instead of guessing.
+    Unresolved,
 }
 
 fn covers(fact: &DebugVariableFact, offset: u32) -> bool {
@@ -358,8 +620,315 @@ pub fn adapt_method_analysis(
                 resolved_names(class_file, &exceptions.exception_index_table)
             }),
         max_locals: code.map_or(0, |code| code.max_locals),
+        owner_class: class_file.class_name().unwrap_or_default().to_string(),
+        super_class: class_file
+            .super_class
+            .and_then(|index| class_file.constant_pool.class_name(index))
+            .map(str::to_string),
+        method_name: resolved(class_file, method.name_index, "<unknown>"),
+        method_descriptor: resolved(class_file, method.descriptor_index, "<unknown>"),
+        method_is_static: method.access_flags & method_flags::STATIC != 0,
+        constants: referenced_constants(class_file, analysis.ir.as_ref()),
+        dynamic_sites: dynamic_site_facts(class_file, analysis.ir.as_ref()),
+        instructions: instruction_facts(class_file, code),
         diagnostics,
         uncertainties,
+    }
+}
+
+/// Resolves the constant pool entries the method IR materializes
+/// (JRX-M4-003 §8.1 input).
+///
+/// Driving off the IR instead of walking the whole pool keeps the map
+/// scoped to this method and keeps the iteration order stable.
+pub fn referenced_constants(
+    class_file: &ClassFile,
+    ir: Option<&MethodIR>,
+) -> BTreeMap<u32, JavaConstantSemantic> {
+    let mut constants = BTreeMap::new();
+    let Some(ir) = ir else {
+        return constants;
+    };
+    for value in &ir.values {
+        let IrOperation::Constant(IrConstant::Reference(index)) = &value.operation else {
+            continue;
+        };
+        if let Some(fact) = constant_semantic(&class_file.constant_pool, *index) {
+            constants.insert(u32::from(index.0), fact);
+        }
+    }
+    constants
+}
+
+/// Reads the bootstrap metadata of every dynamic call site the method IR
+/// contains, without ever executing a bootstrap method (JRX-M4-003
+/// §13.2, §14.4, §14.6).
+pub fn dynamic_site_facts(
+    class_file: &ClassFile,
+    ir: Option<&MethodIR>,
+) -> BTreeMap<String, Vec<DynamicSiteFact>> {
+    let mut sites = BTreeMap::new();
+    let Some(ir) = ir else {
+        return sites;
+    };
+    let bootstrap_methods = bootstrap_method_table(class_file);
+    let descriptors = invoke_dynamic_descriptors(class_file);
+    for value in &ir.values {
+        let IrOperation::Call {
+            kind: InvokeKind::Dynamic,
+            site,
+            ..
+        } = &value.operation
+        else {
+            continue;
+        };
+        let Some(site_descriptor) =
+            method_descriptor_text(&site.parameters, site.return_type.as_ref())
+        else {
+            continue;
+        };
+        let key = dynamic_site_key(&site.name, &site_descriptor);
+        // The IR keeps no constant pool index, so the call-site descriptor
+        // is the identity: match every InvokeDynamic entry with the same
+        // name and descriptor and merge the facts they agree on.
+        let mut facts: Vec<DynamicSiteFact> = Vec::new();
+        for index in descriptors
+            .get(&(site.name.clone(), key.clone()))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fact) = dynamic_site_fact(class_file, *index, bootstrap_methods)
+                .filter(|fact| !facts.contains(fact))
+            {
+                facts.push(fact);
+            }
+        }
+        if !facts.is_empty() {
+            sites.insert(key, facts);
+        }
+    }
+    sites
+}
+
+/// The `BootstrapMethods` table of the class, when present.
+fn bootstrap_method_table(class_file: &ClassFile) -> Option<&BootstrapMethodsAttribute> {
+    known_attributes(&class_file.attributes).find_map(|attribute| {
+        if let KnownAttribute::BootstrapMethods(methods) = attribute {
+            Some(methods)
+        } else {
+            None
+        }
+    })
+}
+
+/// Every InvokeDynamic entry grouped by `(name, "name:descriptor")`.
+fn invoke_dynamic_descriptors(
+    class_file: &ClassFile,
+) -> BTreeMap<(String, String), Vec<ConstantPoolIndex>> {
+    let mut grouped: BTreeMap<(String, String), Vec<ConstantPoolIndex>> = BTreeMap::new();
+    for (index, entry) in class_file.constant_pool.entries() {
+        let ConstantPoolEntry::InvokeDynamic {
+            name_and_type_index,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let Some(ConstantPoolEntry::NameAndType {
+            name_index,
+            descriptor_index,
+        }) = class_file.constant_pool.get(*name_and_type_index)
+        else {
+            continue;
+        };
+        let (Some(name), Some(descriptor)) = (
+            class_file.constant_pool.utf8(*name_index),
+            class_file.constant_pool.utf8(*descriptor_index),
+        ) else {
+            continue;
+        };
+        grouped
+            .entry((name.to_string(), dynamic_site_key(name, descriptor)))
+            .or_default()
+            .push(index);
+    }
+    grouped
+}
+
+/// Rebuilds a method descriptor text from resolved parameter and return
+/// types so dynamic sites can be matched against the constant pool
+/// (also the source of [`super::model::semantics::JavaMethodReference`]
+/// descriptor text).
+///
+/// `None` when a type has no descriptor spelling (`Top`, `Null`,
+/// return-address and uninitialized shapes are never legal in a real
+/// descriptor): the call site is then simply left without facts, which
+/// makes the downstream recovery degrade instead of mis-matching.
+pub fn method_descriptor_text(
+    parameters: &[VerificationType],
+    return_type: Option<&VerificationType>,
+) -> Option<String> {
+    let mut text = String::from("(");
+    for parameter in parameters {
+        text.push_str(&descriptor_of(parameter)?);
+    }
+    text.push(')');
+    match return_type {
+        Some(value) => text.push_str(&descriptor_of(value)?),
+        None => text.push('V'),
+    }
+    Some(text)
+}
+
+/// Verification type back into its field-descriptor spelling.
+fn descriptor_of(value: &VerificationType) -> Option<String> {
+    match value {
+        VerificationType::Integer => Some("I".to_string()),
+        VerificationType::Float => Some("F".to_string()),
+        VerificationType::Long => Some("J".to_string()),
+        VerificationType::Double => Some("D".to_string()),
+        // Arrays, classes and interfaces all carry their own exact
+        // descriptor text; re-spelling them here would drift.
+        VerificationType::Object(object) => Some(object.to_descriptor()),
+        // No Java descriptor exists for these machine states.
+        VerificationType::Null
+        | VerificationType::Top
+        | VerificationType::ReturnAddress
+        | VerificationType::UninitializedThis
+        | VerificationType::Uninitialized(_) => None,
+    }
+}
+
+/// Resolves one InvokeDynamic entry into its bootstrap facts.
+fn dynamic_site_fact(
+    class_file: &ClassFile,
+    index: ConstantPoolIndex,
+    bootstrap_methods: Option<&BootstrapMethodsAttribute>,
+) -> Option<DynamicSiteFact> {
+    let ConstantPoolEntry::InvokeDynamic {
+        bootstrap_method_attr_index,
+        name_and_type_index,
+    } = class_file.constant_pool.get(index)?
+    else {
+        return None;
+    };
+    let (name, descriptor) = name_and_type_text(class_file, *name_and_type_index)?;
+    let methods = bootstrap_methods?;
+    let method = methods
+        .methods
+        .get(usize::from(*bootstrap_method_attr_index))?;
+    let ConstantPoolEntry::MethodHandle {
+        reference_kind,
+        reference_index,
+    } = class_file.constant_pool.get(method.bootstrap_method_ref)?
+    else {
+        return None;
+    };
+    let (bootstrap_owner, bootstrap_name, bootstrap_descriptor) =
+        member_facts(class_file, *reference_index);
+    let arguments = method
+        .bootstrap_arguments
+        .iter()
+        .map(|argument| dynamic_argument_fact(class_file, *argument))
+        .collect();
+    Some(DynamicSiteFact {
+        name,
+        descriptor,
+        bootstrap_owner,
+        bootstrap_name,
+        bootstrap_descriptor,
+        bootstrap_kind: *reference_kind,
+        arguments,
+    })
+}
+
+/// `(name, descriptor)` of a NameAndType entry.
+fn name_and_type_text(
+    class_file: &ClassFile,
+    index: ConstantPoolIndex,
+) -> Option<(String, String)> {
+    let ConstantPoolEntry::NameAndType {
+        name_index,
+        descriptor_index,
+    } = class_file.constant_pool.get(index)?
+    else {
+        return None;
+    };
+    Some((
+        class_file.constant_pool.utf8(*name_index)?.to_string(),
+        class_file
+            .constant_pool
+            .utf8(*descriptor_index)?
+            .to_string(),
+    ))
+}
+
+/// Owner, name and descriptor behind a method-handle reference index.
+fn member_facts(
+    class_file: &ClassFile,
+    index: ConstantPoolIndex,
+) -> (Option<String>, String, String) {
+    let pool = &class_file.constant_pool;
+    let (class_index, name_and_type_index) = match pool.get(index) {
+        Some(
+            ConstantPoolEntry::Methodref {
+                class_index,
+                name_and_type_index,
+            }
+            | ConstantPoolEntry::InterfaceMethodref {
+                class_index,
+                name_and_type_index,
+            },
+        ) => (*class_index, *name_and_type_index),
+        _ => return (None, String::new(), String::new()),
+    };
+    let owner = pool.class_name(class_index).map(str::to_string);
+    let (name, descriptor) =
+        name_and_type_text(class_file, name_and_type_index).unwrap_or_default();
+    (owner, name, descriptor)
+}
+
+/// Resolves one bootstrap static argument (JRX-M4-003 §14.6: metadata
+/// analysis only).
+fn dynamic_argument_fact(class_file: &ClassFile, index: ConstantPoolIndex) -> DynamicArgumentFact {
+    let pool = &class_file.constant_pool;
+    match pool.get(index) {
+        Some(ConstantPoolEntry::Integer { bits }) => DynamicArgumentFact::Int(*bits as i32),
+        Some(ConstantPoolEntry::Float { bits }) => {
+            DynamicArgumentFact::Float(f32::from_bits(*bits))
+        }
+        Some(ConstantPoolEntry::Long { bits }) => DynamicArgumentFact::Long(*bits as i64),
+        Some(ConstantPoolEntry::Double { bits }) => {
+            DynamicArgumentFact::Double(f64::from_bits(*bits))
+        }
+        Some(ConstantPoolEntry::String { string_index }) => {
+            DynamicArgumentFact::String(pool.utf8(*string_index).unwrap_or_default().to_string())
+        }
+        Some(ConstantPoolEntry::Class { name_index }) => pool
+            .utf8(*name_index)
+            .map(|name| DynamicArgumentFact::Class(binary_name_of(name)))
+            .unwrap_or(DynamicArgumentFact::Unresolved),
+        Some(ConstantPoolEntry::MethodType { descriptor_index }) => {
+            DynamicArgumentFact::MethodType(
+                pool.utf8(*descriptor_index).unwrap_or_default().to_string(),
+            )
+        }
+        Some(ConstantPoolEntry::MethodHandle {
+            reference_kind,
+            reference_index,
+        }) => {
+            let (owner, name, descriptor) = member_facts(class_file, *reference_index);
+            if name.is_empty() {
+                return DynamicArgumentFact::Unresolved;
+            }
+            DynamicArgumentFact::MethodHandle {
+                kind: *reference_kind,
+                owner,
+                name,
+                descriptor,
+            }
+        }
+        _ => DynamicArgumentFact::Unresolved,
     }
 }
 

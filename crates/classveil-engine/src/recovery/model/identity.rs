@@ -202,6 +202,25 @@ impl SemanticIdBuilder {
         JavaExpressionId::build("expr", &[method_context, &format!("v{ssa_value}")])
     }
 
+    /// Identity of an expression that has no SSA value of its own.
+    ///
+    /// Java syntax sometimes needs more nodes than the JVM has values for:
+    /// the array or field target of a store expression, the literal
+    /// segments of a recognized concatenation. Those nodes still need a
+    /// unique, deterministic id, so they are keyed by the SSA value they
+    /// were derived from plus an ordinal inside that derivation
+    /// (JRX-M4-002 §3.3, JRX-M4-003 §6.3).
+    pub fn synthetic_expression_id(
+        method_context: &str,
+        ssa_value: u32,
+        ordinal: u32,
+    ) -> JavaExpressionId {
+        JavaExpressionId::build(
+            "expr",
+            &[method_context, &format!("v{ssa_value}~s{ordinal}")],
+        )
+    }
+
     /// Statement identity, anchored at the block start offset and the
     /// statement ordinal inside that block.
     ///

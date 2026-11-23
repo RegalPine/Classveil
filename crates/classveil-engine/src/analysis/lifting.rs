@@ -545,7 +545,7 @@ impl Lifter<'_> {
         }
         // Control transfers terminate the block.
         match opcode {
-            0x99..=0xa6 | 0xa7 | 0xc8 | 0xaa | 0xab | 0xac..=0xb1 | 0xbf => {
+            0x99..=0xa6 | 0xc6 | 0xc7 | 0xa7 | 0xc8 | 0xaa | 0xab | 0xac..=0xb1 | 0xbf => {
                 return self.lift_control(cfg, block, instruction, source, stack, descriptor);
             }
             _ => {}
@@ -807,7 +807,9 @@ impl Lifter<'_> {
             }
         };
         match opcode {
-            0x99..=0xa6 => {
+            0x99..=0xa6 | 0xc6 | 0xc7 => {
+                // `ifnull`/`ifnonnull` are the two remaining conditional
+                // branches: one reference popped, the same two edges.
                 let inputs = match self.pop_all(&effect, stack) {
                     Ok(popped) => popped,
                     Err(reason) => return Step::Unsupported(reason),
@@ -1230,7 +1232,9 @@ impl Lifter<'_> {
                 );
                 Step::Emit(vec![id])
             }
-            0x6e => {
+            0xbe => {
+                // arraylength (JVMS 6.5, opcode 0xBE): the operand stack
+                // shape is one reference in, one int out.
                 let effect = ResolvedStackEffect {
                     inputs: vec![StackInput::Reference],
                     outputs: vec![VerificationType::Integer],
@@ -1518,7 +1522,7 @@ fn is_structural(opcode: u8) -> bool {
             | 0xc5
             | 0x2e..=0x35
             | 0x4f..=0x56
-            | 0x6e
+            | 0xbe
     )
 }
 
@@ -1807,6 +1811,44 @@ mod tests {
     }
 
     #[test]
+    fn null_tests_lift_to_conditional_branches() {
+        // `ifnull`/`ifnonnull` pop one reference and keep the same two
+        // edges as the `if*` family; they belong to the control form the
+        // IR models, not to the unliftable remainder.
+        // 0 aload_0; 1 ifnull +5 -> 6; 4 iconst_1; 5 ireturn;
+        // 6 iconst_2; 7 ireturn
+        let fixture = Fixture {
+            code: vec![0x2A, 0xC6, 0x00, 0x05, 0x04, 0xAC, 0x05, 0xAC],
+            descriptor: "(Ljava/lang/Object;)I".to_string(),
+            ..Fixture::default()
+        };
+        let outcome = lift(&fixture, |_| Vec::new());
+        assert_eq!(
+            outcome.status,
+            AnalysisStatus::Complete,
+            "{:?}",
+            outcome.diagnostics
+        );
+        let ir = outcome.result.unwrap();
+        let branches = ir
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.terminator, IrTerminator::Branch { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(branches.len(), 1, "{branches:?}");
+        let IrTerminator::Branch {
+            condition,
+            target,
+            fall_through,
+        } = &branches[0].terminator
+        else {
+            unreachable!()
+        };
+        assert_eq!(condition.len(), 1, "the tested reference only");
+        assert_ne!(target, fall_through, "two distinct edges");
+    }
+
+    #[test]
     fn join_creates_block_params() {
         // merge block @11 reads slot 1 written differently on both arms.
         // 0 iload_0; 1 ifeq +8 -> 9 (else arm); 4 iconst_1; 5 istore_1;
@@ -2000,9 +2042,9 @@ mod tests {
     #[test]
     fn array_load_store_and_length() {
         // 0 aload_0; 1 iload_1; 2 iaload; 3 istore_2; 4 aload_0;
-        // 5 arraylength; 6 ireturn
+        // 5 arraylength (0xBE); 6 ireturn
         let fixture = Fixture {
-            code: vec![0x2A, 0x1B, 0x2F, 0x3D, 0x2A, 0x6E, 0xAC],
+            code: vec![0x2A, 0x1B, 0x2F, 0x3D, 0x2A, 0xBE, 0xAC],
             descriptor: "([II)I".to_string(),
             ..Fixture::default()
         };

@@ -203,6 +203,15 @@ pub fn resolve_fixed(opcode: u8) -> Option<ResolvedStackEffect> {
             inputs: vec![Reference],
             outputs: vec![Integer],
         },
+        // instanceof consumes a reference, produces int. The type check
+        // itself is evaluated by `Evaluator::evaluate_type_check`, which
+        // matches this opcode before the fixed-effect fallback; the entry
+        // exists so the lifting stage can reuse the same declaration
+        // instead of reporting the instruction as un-liftable.
+        0xC1 => ResolvedStackEffect {
+            inputs: vec![Reference],
+            outputs: vec![Integer],
+        },
         _ => return None,
     };
     Some(effect)
