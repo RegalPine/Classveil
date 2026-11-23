@@ -234,6 +234,21 @@ impl SemanticIdBuilder {
         )
     }
 
+    /// Java block identity: `block:<ctx>:<anchor>`.
+    ///
+    /// A block is carried by the statement identity type (JRX-M4-002
+    /// §8.4 calls `block_id` "a statement identity of `Block` kind"), but
+    /// it needs its own prefix: the model tables count statement and
+    /// block identities separately (JRX-M4-002 §14.1), so reusing the
+    /// `stmt:` namespace would make a block and one of its member
+    /// statements indistinguishable in a report.
+    ///
+    /// The anchor is a semantic one: a CFG-derived block is named by its
+    /// leader bytecode offset, the method body by the literal `body`.
+    pub fn block_id(method_context: &str, anchor: &str) -> JavaStatementId {
+        JavaStatementId::build("block", &[method_context, anchor])
+    }
+
     /// Scope identity, keyed by kind and lexical anchor.
     pub fn scope_id(method_context: &str, kind: &str, anchor: &str) -> JavaScopeId {
         JavaScopeId::build("scope", &[method_context, kind, anchor])
@@ -279,6 +294,20 @@ mod tests {
         assert_eq!(stmt.as_str(), "stmt:Test.m:()V:@12#0");
         let var = SemanticIdBuilder::variable_id("Test.m:()V", 3, 8);
         assert_eq!(var.as_str(), "var:Test.m:()V:s3@8");
+    }
+
+    #[test]
+    fn block_identity_uses_its_own_namespace() {
+        let block = SemanticIdBuilder::block_id("Test.m:()V", "@12");
+        let member = SemanticIdBuilder::statement_id("Test.m:()V", 12, 0);
+        assert_eq!(block.as_str(), "block:Test.m:()V:@12");
+        // A block and a statement of the same anchor must never collide.
+        assert_ne!(block, member);
+        assert!(block.is_well_formed());
+        assert_eq!(
+            SemanticIdBuilder::block_id("Test.m:()V", "body"),
+            SemanticIdBuilder::block_id("Test.m:()V", "body")
+        );
     }
 
     #[test]

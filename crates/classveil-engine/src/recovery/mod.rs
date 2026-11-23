@@ -20,7 +20,7 @@
 //! | [`model`] | JRX-M4-002 Java Semantic Model | M4-A |
 //! | [`adapter`] | JRX-M4-002 §13 M3 → semantic model mapping | M4-A |
 //! | [`expression`] | JRX-M4-003 | M4-B |
-//! | `statement` | JRX-M4-004 | M4-C |
+//! | [`statement`] | JRX-M4-004 | M4-C |
 //! | `control_flow` | JRX-M4-005 | M4-D |
 //! | `exception` | JRX-M4-006 | M4-E |
 //! | `variable` | JRX-M4-007 | M4-F |
@@ -35,6 +35,7 @@ pub mod error;
 pub mod expression;
 pub mod limits;
 pub mod model;
+pub mod statement;
 
 use serde::Serialize;
 
