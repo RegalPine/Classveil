@@ -21,6 +21,11 @@ allow = [
     # licenses Unicode data files under Unicode-3.0, a permissive license.
     # Recorded in docs/engineering/dependency-registry.md.
     "Unicode-3.0",
+    # Reviewed exception: foldhash (transitive via hashbrown, pulled by
+    # rusqlite/hashlink and toml/indexmap) is Zlib, an OSI-approved permissive
+    # license compatible with the allowlist policy. Recorded in
+    # docs/engineering/dependency-registry.md.
+    "Zlib",
 ]
 confidence-threshold = 0.8
 # Reviewed per-crate exception: option-ext (via directories/dirs-sys) is

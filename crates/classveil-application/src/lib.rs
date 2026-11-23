@@ -6,6 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bootstrap;
 pub mod error;
 
+pub use bootstrap::{
+    ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths, ApplicationState,
+    BootstrapOptions, ConfigError, LogLevel, PathError, ShutdownPolicy,
+};
 pub use error::{ApplicationError, ErrorContext, UserFacingError};

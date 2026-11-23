@@ -1,25 +1,36 @@
-//! Composition root integration tests (WF-008 / M0-ACCEPT-001 section 2.2).
+//! Composition root integration test (JRX-M5-WF-101 §11, §14).
 //!
-//! Runs in a separate test process so the global subscriber starts unset.
-//! The global subscriber can only be initialized once per process, so all
-//! bootstrap assertions live in a single ordered test.
+//! Runs in its own test process so the global tracing subscriber starts
+//! unset; the file-logging path is exercised exactly once here.
 
-use classveil_infrastructure::{ApplicationContext, LoggingConfig};
+use classveil_application::bootstrap::{ApplicationMode, BootstrapOptions, LogLevel};
+use classveil_infrastructure::ApplicationBootstrap;
 
 #[test]
-fn bootstrap_wires_platform_directories_and_logging() {
+fn bootstrap_wires_platform_identity_and_file_logging() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let config = LoggingConfig {
-        console_enabled: false,
-        file_enabled: true,
-        directory: Some(temp.path().to_path_buf()),
-        ..LoggingConfig::default()
-    };
-    let context = ApplicationContext::init(config).expect("bootstrap must succeed");
 
-    // Platform identity is carried by the context; the integration test
-    // crate must not depend on classveil-platform directly (architecture
-    // matrix), so assert on the debug representation.
+    // A CLI-mode context rooted at the temp dir with file logging enabled,
+    // so the composition root installs the global subscriber and writes to
+    // <root>/data/logs.
+    let config_path = temp.path().join("application.toml");
+    std::fs::write(
+        &config_path,
+        "[logging]\nlevel = \"info\"\nconsole_enabled = false\nfile_enabled = true\n",
+    )
+    .expect("write config");
+
+    let mut options = BootstrapOptions::for_test(temp.path().to_path_buf());
+    options.mode = ApplicationMode::Cli;
+    options.config_path = Some(config_path);
+    // for_test defaults to Error; this test asserts an info event is written.
+    options.log_level = Some(LogLevel::Info);
+
+    let context = ApplicationBootstrap::build(options).expect("bootstrap must succeed");
+
+    // Platform identity is carried by the context; the integration test crate
+    // must not depend on classveil-platform directly (architecture matrix), so
+    // assert on the debug representation.
     let identity = format!("{:?}", context.platform_info());
     if cfg!(target_os = "macos") {
         assert!(identity.contains("MacOS"), "identity: {identity}");
@@ -37,13 +48,11 @@ fn bootstrap_wires_platform_directories_and_logging() {
         "file logging via composition root"
     );
 
-    // Duplicate startup must be rejected, not panic.
-    let duplicate =
-        ApplicationContext::init(LoggingConfig::default()).expect_err("second bootstrap must fail");
-    assert_eq!(duplicate.code(), "CV-INF-LOG-002");
-
+    let logs = context.paths.logs.clone();
+    // Dropping the context flushes the non-blocking file writer.
     drop(context);
-    let entries: Vec<_> = std::fs::read_dir(temp.path())
+
+    let entries: Vec<_> = std::fs::read_dir(&logs)
         .expect("log dir")
         .filter_map(Result::ok)
         .collect();

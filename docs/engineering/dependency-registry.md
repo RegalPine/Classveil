@@ -13,6 +13,8 @@
 | directories | 6 | Infrastructure | platform | 平台标准应用目录解析（WF-008） | MIT OR Apache-2.0 | 1.74 | cargo audit 通过 | M0 计划批准 |
 | serde | 1（derive） | Core Runtime | infrastructure/engine | BuildInfo 序列化 （WF-009）；engine Class Model/Diagnostic Golden JSON 导出（M1 计划决策 5，仅 derive(Serialize)）；M2 语义模型/验证报告 Golden JSON（M2 计划决策 9，仅扩展现有消费方用途） | MIT OR Apache-2.0 | 1.31 | cargo audit 通过 | M0 计划批准；M1 新增 engine 消费方；M2 沿用 |
 | serde_json | 1 | Core Runtime | infrastructure | BuildInfo JSON 输出（WF-009，M0-ACCEPT §7.6） | MIT OR Apache-2.0 | 1.56 | cargo audit 通过 | M0 计划批准 |
+| rusqlite | 0.41（bundled） | Infrastructure | infrastructure | SQLite 持久化：任务/结果/Artifact 元数据（WF-101/105/107）；bundled 编译自带 SQLite C 源，避免系统库差异 | MIT | 1.77 | cargo audit 通过（选 0.41 使 libsqlite3-sys ≥ 0.39.1，规避 RUSTSEC-2026-0459） | M5 计划批准（WF-101） |
+| toml | 0.8 | Application Support | application | application.toml 配置解析（WF-101 §5，serde 反序列化） | MIT OR Apache-2.0 | 1.70 | cargo audit 通过 | M5 计划批准（WF-101） |
 
 ## 开发依赖
 
@@ -39,6 +41,7 @@
 |---|---|---|---|
 | Unicode-3.0 | unicode-ident（thiserror → proc-macro2/syn 传递依赖） | Unicode 数据文件的宽松许可，仅覆盖标识符数据表，不影响产品分发义务；Rust 生态标准组件 | M0 计划批准（WF-005 引入时审查） |
 | MPL-2.0 | option-ext（directories → dirs-sys 传递依赖） | 文件级弱 copyleft：以未修改库形式使用，不传染产品其余部分；MPL 覆盖源码经 crates.io 公开可得，满足提供义务；deny.toml 按 crate 限定例外，未全局放行 | M0 实施评审（WF-008） |
+| Zlib | foldhash（hashbrown 传递依赖；rusqlite → hashlink → hashbrown 与 toml → toml_edit → indexmap → hashbrown 引入） | Zlib 为 OSI 认证、FSF 自由的宽松许可，与既有白名单（MIT/ISC/BSD）义务同级，无 copyleft 传染；仅以未修改库形式传递引入 | M5 实施评审（WF-101，deny.toml 全局放行并记录） |
 
 ## 审计记录
 
@@ -46,9 +49,11 @@
 |---|---|---|
 | 2026-11-22 | cargo deny check / cargo audit | 见 m0-acceptance-report.md |
 | 2026-11-22 | cargo deny --offline check / cargo audit --no-fetch（M1 提交 10） | 见 m1-acceptance-report.md；serde 新消费方未引入新 crate，白名单无变更 |
+| 2026-11-23 | cargo deny check licenses / cargo audit --no-fetch（M5 WF-101 引入 rusqlite+toml） | licenses ok（新增 Zlib 例外）；audit 零漏洞（88 依赖）；rusqlite 选 0.41.1 → libsqlite3-sys 0.39.1 |
 
 ## 安全修复记录
 
 | 日期 | 公告 | 受影响 Crate | 处理 |
 |---|---|---|---|
 | 2026-11-22 | RUSTSEC-2026-0009（中危 DoS） | time 0.3.45（tracing-appender 传递依赖） | 升级 time → 0.3.55；修复版要求 Rust 1.88，经评审 MSRV 1.85 → 1.88（见 toolchain.md 变更记录）；复扫零漏洞 |
+| 2026-11-23 | RUSTSEC-2026-0459（中危，libsqlite3-sys 内置 SQLite C CVE） | rusqlite 0.32 → libsqlite3-sys 0.30.1 | 引入时即选 rusqlite 0.41.1（libsqlite3-sys 0.39.1 ≥ 修复版 0.39.0）规避；未使用受影响版本；audit --no-fetch 零漏洞 |

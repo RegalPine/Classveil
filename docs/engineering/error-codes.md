@@ -274,6 +274,11 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-OPS-002 | ApplicationError::Cancelled | 用户取消 |
 | CV-APP-OPS-003 | ApplicationError::TimedOut | 操作超时 |
 | CV-APP-PRT-001 | ApplicationError::PortFailed | 外部能力 Port 失败（保留擦除源链） |
+| CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
+| CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
+| CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |
+| CV-APP-PTH-001 | PathError::RootNotAbsolute | 应用根路径非绝对/为空 |
+| CV-APP-PTH-002 | PathError::Outside | 路径越界（穿越防护） |
 | （委托） | ApplicationError::Domain / Engine | 保留底层原始编码 |
 
 ## Infrastructure（classveil-infrastructure）
@@ -286,6 +291,12 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-LOG-001 | LoggingInitError::InvalidFilter | 日志过滤指令非法 |
 | CV-INF-LOG-002 | LoggingInitError::AlreadyInitialized | 日志重复初始化 |
 | CV-INF-LOG-003 | LoggingInitError::DirectoryMissing | 文件日志缺少目录配置 |
+| CV-INF-DB-001 | DatabaseError::Open | SQLite 打开/初始化失败 |
+| CV-INF-DB-002 | DatabaseError::Migrate | 数据库迁移失败 |
+| CV-INF-ART-001 | ArtifactError::Prepare | Artifact 存储布局创建失败 |
+| CV-INF-RUN-001 | RuntimeError::NotRunning | 任务运行时未启动/已关闭 |
+| CV-INF-BOOT-001 | BootstrapError::ServiceAssembly | 应用服务装配失败（未达 Ready） |
+| （委托） | BootstrapError::{Configuration,PathResolution,Platform,Logging,Database,ArtifactStorage,Runtime} | 保留各阶段底层编码 |
 | （委托） | InfrastructureError::Platform | 保留 Platform 原始编码 |
 
 ## Platform（classveil-platform）

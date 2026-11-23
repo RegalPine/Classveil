@@ -1,72 +1,256 @@
-//! Composition root entry (WF-002 section 6, JRX-TECH-003 section 4.3).
+//! Composition root (JRX-M5-WF-101 §7, §8, §9, §10; JRX-TECH-003 §4.3).
 //!
-//! CLI and Desktop call only this public bootstrap entry; they never touch
-//! Infrastructure internals or depend on Platform directly. Application
-//! services are assembled here in later milestones (M5).
+//! CLI and Desktop call only [`ApplicationBootstrap::build`]; they never touch
+//! Infrastructure internals or Platform directly. The builder assembles, in a
+//! fixed order, configuration, paths, logging, the SQLite database, artifact
+//! storage and the task/pipeline runtimes, then produces an
+//! [`ApplicationContext`]. Any step failure releases the resources already
+//! created and returns a [`BootstrapError`] — the application never reaches
+//! `Ready` on a partial initialization (§7.3).
 
+use std::sync::Arc;
+
+use classveil_application::bootstrap::{
+    ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths,
+    ArtifactStoragePort, BootstrapOptions, ConfigError, DatabasePort, PathError,
+    PipelineRuntimePort, ShutdownPolicy, TaskRuntimePort,
+};
+use classveil_application::error::ApplicationError;
 use classveil_platform::{
-    ApplicationDirectories, PlatformInfo, SystemDirectories, current_platform, ensure_directory,
+    ApplicationDirectories, PlatformError, PlatformInfo, SystemDirectories, current_platform,
+    ensure_directory,
 };
 use thiserror::Error;
 
+use crate::artifact::FileArtifactStorage;
+use crate::database::{DatabaseError, SqliteDatabase};
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
+use crate::runtime::{PipelineRuntime, TaskRuntime};
 
-/// Application startup failures at the composition boundary.
+/// Application startup failures at the composition boundary (§12.1).
 #[derive(Debug, Error)]
 pub enum BootstrapError {
-    /// Platform capability initialization failed.
-    #[error("Platform initialization failed: {0}")]
-    Platform(#[from] classveil_platform::PlatformError),
-
+    /// Configuration loading or validation failed.
+    #[error("configuration error: {0}")]
+    Configuration(#[from] ConfigError),
+    /// Application path resolution failed.
+    #[error("path resolution error: {0}")]
+    PathResolution(#[from] PathError),
+    /// Platform capability or directory creation failed.
+    #[error("platform initialization failed: {0}")]
+    Platform(#[from] PlatformError),
     /// Logging initialization failed.
-    #[error("Logging initialization failed: {0}")]
+    #[error("logging initialization failed: {0}")]
     Logging(#[from] LoggingInitError),
+    /// Database initialization or migration failed.
+    #[error("database initialization failed: {0}")]
+    Database(#[from] DatabaseError),
+    /// Artifact storage initialization failed.
+    #[error("artifact storage initialization failed: {0}")]
+    ArtifactStorage(#[source] ApplicationError),
+    /// Task/pipeline runtime initialization failed.
+    #[error("runtime initialization failed: {0}")]
+    Runtime(#[source] ApplicationError),
+    /// Application service assembly failed (WF-102 owns the full wiring).
+    #[error("service assembly failed: {0}")]
+    ServiceAssembly(String),
 }
 
 impl BootstrapError {
     /// Stable error code (see `docs/engineering/error-codes.md`).
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Configuration(source) => source.code(),
+            Self::PathResolution(source) => source.code(),
             Self::Platform(source) => source.code(),
             Self::Logging(source) => source.code(),
+            Self::Database(source) => source.code(),
+            Self::ArtifactStorage(source) => source.code(),
+            Self::Runtime(source) => source.code(),
+            Self::ServiceAssembly(_) => "CV-INF-BOOT-001",
         }
     }
 }
 
-/// Assembled application context owned by the entry point for the whole
-/// process lifetime. M0 carries platform identity and the logging guard;
-/// application services join in M5.
-#[derive(Debug)]
+/// The eight Application services (WF-102 assembles the concrete adapters).
+///
+/// WF-101 ships an empty placeholder so the context shape is stable; the
+/// service trait objects are added by WF-102 without changing callers.
+#[derive(Debug, Default)]
+pub struct ApplicationServices;
+
+/// Assembled application dependencies owned by the entry point for the whole
+/// process lifetime (§8.2).
 pub struct ApplicationContext {
+    /// Resolved and validated configuration.
+    pub config: Arc<ApplicationConfig>,
+    /// Resolved directory layout.
+    pub paths: Arc<ApplicationPaths>,
+    /// Shared lifecycle state machine.
+    pub lifecycle: Arc<ApplicationLifecycle>,
+    /// Assembled application services.
+    pub services: Arc<ApplicationServices>,
+    /// SQLite metadata store.
+    pub database: Arc<SqliteDatabase>,
+    /// Filesystem artifact store.
+    pub artifacts: Arc<FileArtifactStorage>,
+    /// Background task runtime.
+    pub task_runtime: Arc<TaskRuntime>,
+    /// Pipeline runtime.
+    pub pipeline_runtime: Arc<PipelineRuntime>,
     platform: PlatformInfo,
-    _logging: LoggingGuard,
+    // Held for the process lifetime; dropping flushes file logging.
+    _logging: Option<LoggingGuard>,
 }
 
 impl ApplicationContext {
-    /// Initialize platform capabilities and logging exactly once.
-    ///
-    /// When file logging is enabled without an explicit directory, the
-    /// platform-standard log directory is resolved and created here.
-    pub fn init(logging: LoggingConfig) -> Result<Self, BootstrapError> {
-        let platform = current_platform();
-
-        let mut logging = logging;
-        if logging.file_enabled && logging.directory.is_none() {
-            let directories = SystemDirectories::new()?;
-            let log_dir = directories.log_dir()?;
-            ensure_directory(&log_dir)?;
-            logging.directory = Some(log_dir);
-        }
-
-        let guard = init_logging(&logging)?;
-        Ok(Self {
-            platform,
-            _logging: guard,
-        })
-    }
-
     /// Identified build platform.
     pub fn platform_info(&self) -> &PlatformInfo {
         &self.platform
+    }
+
+    /// Runs the shutdown sequence (§10.1) and moves the lifecycle to Stopped.
+    ///
+    /// Idempotent: a second call, or a call after a failed startup, is a
+    /// no-op. Errors from the runtime shutdown are surfaced but never leave
+    /// the lifecycle in `Ready`.
+    pub fn shutdown(&self, policy: ShutdownPolicy) -> Result<(), BootstrapError> {
+        if !self.lifecycle.begin_shutdown() {
+            // Already shutting down / stopped / failed: nothing to do.
+            return Ok(());
+        }
+        let result = self
+            .task_runtime
+            .shutdown(policy)
+            .and_then(|()| self.pipeline_runtime.shutdown(policy))
+            .map_err(BootstrapError::Runtime);
+        // The database closes and logging flushes on drop; WF-105/107 add the
+        // explicit metadata/artifact flush steps ahead of them.
+        self.lifecycle.mark_stopped();
+        result
+    }
+}
+
+impl Drop for ApplicationContext {
+    fn drop(&mut self) {
+        // Best-effort release if the owner forgot to shut down explicitly.
+        if self.lifecycle.state().is_ready() {
+            let _ = self.shutdown(ShutdownPolicy::Immediate);
+        }
+    }
+}
+
+impl std::fmt::Debug for ApplicationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The concrete adapters hold non-Debug resources (a SQLite handle,
+        // worker threads, a logging guard); expose the observable identity.
+        f.debug_struct("ApplicationContext")
+            .field("state", &self.lifecycle.state())
+            .field("paths", &self.paths)
+            .field("schema_version", &self.database.schema_version())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The single application bootstrap entry (§7.1).
+pub struct ApplicationBootstrap;
+
+impl ApplicationBootstrap {
+    /// Builds the [`ApplicationContext`] from external startup options.
+    pub fn build(options: BootstrapOptions) -> Result<ApplicationContext, BootstrapError> {
+        // 1. Load and validate configuration (§4.3 precedence).
+        let root = match &options.data_path {
+            Some(path) => path.clone(),
+            None => {
+                let directories = SystemDirectories::new()?;
+                directories.data_dir()?
+            }
+        };
+        let config_path = options
+            .config_path
+            .clone()
+            .unwrap_or_else(|| root.join("config").join("application.toml"));
+        let mut config = ApplicationConfig::load_optional(&config_path)?;
+        config.apply_env(&|key| std::env::var(key).ok());
+        config.apply_options(&options);
+        config.validate()?;
+
+        // 2. Resolve application paths (§6). Test mode guards against
+        //    overrides escaping the temporary root.
+        let guarded = matches!(options.mode, ApplicationMode::Test);
+        let paths = ApplicationPaths::resolve(&root, &config, guarded)?;
+
+        // 3. Create the directory layout before any component writes to it.
+        //    The artifact root is created by the storage adapter itself (step
+        //    6) so its failure is reported as an ArtifactStorage error.
+        for directory in [
+            &paths.config,
+            &paths.data,
+            &paths.cache,
+            &paths.logs,
+            &paths.temporary,
+        ] {
+            ensure_directory(directory)?;
+        }
+
+        // 4. Initialize logging. Tests stay silent and never install a global
+        //    subscriber twice; an already-initialized subscriber is benign.
+        let quiet = matches!(options.mode, ApplicationMode::Test);
+        let file_enabled = config.logging.file_enabled && !quiet;
+        let logging_config = LoggingConfig {
+            level: config.logging.level.clone(),
+            console_enabled: config.logging.console_enabled && !quiet,
+            file_enabled,
+            directory: file_enabled.then(|| paths.logs.clone()),
+        };
+        let logging = match init_logging(&logging_config) {
+            Ok(guard) => Some(guard),
+            Err(LoggingInitError::AlreadyInitialized) => None,
+            Err(error) => return Err(BootstrapError::Logging(error)),
+        };
+
+        // 5. Initialize the database and apply migrations.
+        let database = Arc::new(SqliteDatabase::open(
+            &paths.database,
+            config.database.busy_timeout_ms,
+        )?);
+        database.migrate().map_err(DatabaseError::Migrate)?;
+
+        // 6. Initialize artifact storage (layout only, no content scan).
+        let artifacts = Arc::new(FileArtifactStorage::new(paths.artifacts.clone()));
+        artifacts
+            .prepare()
+            .map_err(BootstrapError::ArtifactStorage)?;
+
+        // 7. Initialize the task and pipeline runtimes.
+        let task_runtime = Arc::new(TaskRuntime::new(config.runtime.max_concurrent_tasks));
+        task_runtime.start().map_err(BootstrapError::Runtime)?;
+        let pipeline_runtime = Arc::new(PipelineRuntime::new(options.enable_recovery));
+
+        // 8. Assemble services and reach Ready (§8.3, §9.3).
+        let services = Arc::new(ApplicationServices);
+        let lifecycle = Arc::new(ApplicationLifecycle::new());
+        if !lifecycle.mark_ready() {
+            task_runtime
+                .shutdown(ShutdownPolicy::Immediate)
+                .map_err(BootstrapError::Runtime)?;
+            lifecycle.mark_failed();
+            return Err(BootstrapError::ServiceAssembly(
+                "application could not reach the Ready state".into(),
+            ));
+        }
+
+        Ok(ApplicationContext {
+            config: Arc::new(config),
+            paths: Arc::new(paths),
+            lifecycle,
+            services,
+            database,
+            artifacts,
+            task_runtime,
+            pipeline_runtime,
+            platform: current_platform(),
+            _logging: logging,
+        })
     }
 }
