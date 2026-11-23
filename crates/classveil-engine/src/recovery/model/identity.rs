@@ -234,6 +234,23 @@ impl SemanticIdBuilder {
         )
     }
 
+    /// Identity of a control-transfer statement published by control-flow
+    /// recovery (JRX-M4-005 §12.3 step 8).
+    ///
+    /// `break`/`continue`/label statements have no bytecode instruction of
+    /// their own: they name the jump that produced them, so the anchor is
+    /// the jumping block's leader offset plus the transfer index inside
+    /// that block. The prefix differs from [`Self::statement_id`] because
+    /// the same offset already carries the ordinary statements of that
+    /// block, and two structures must not share one identity (§16.1
+    /// `StatementOwnershipValidator`).
+    pub fn transfer_id(method_context: &str, block_offset: u32, index: u32) -> JavaStatementId {
+        JavaStatementId::build(
+            "stmt",
+            &[method_context, &format!("@{block_offset}~t{index}")],
+        )
+    }
+
     /// Java block identity: `block:<ctx>:<anchor>`.
     ///
     /// A block is carried by the statement identity type (JRX-M4-002
@@ -294,6 +311,25 @@ mod tests {
         assert_eq!(stmt.as_str(), "stmt:Test.m:()V:@12#0");
         let var = SemanticIdBuilder::variable_id("Test.m:()V", 3, 8);
         assert_eq!(var.as_str(), "var:Test.m:()V:s3@8");
+    }
+
+    #[test]
+    fn transfer_identity_is_distinct_from_the_block_statements() {
+        let ordinary = SemanticIdBuilder::statement_id("Test.m:()V", 12, 0);
+        let transfer = SemanticIdBuilder::transfer_id("Test.m:()V", 12, 0);
+        assert_eq!(transfer.as_str(), "stmt:Test.m:()V:@12~t0");
+        // The same jump at the same offset never collides with a statement
+        // of that block, and transfers are indexed inside the block.
+        assert_ne!(transfer, ordinary);
+        assert_ne!(
+            transfer,
+            SemanticIdBuilder::transfer_id("Test.m:()V", 12, 1)
+        );
+        assert_eq!(
+            SemanticIdBuilder::transfer_id("Test.m:()V", 12, 1),
+            SemanticIdBuilder::transfer_id("Test.m:()V", 12, 1)
+        );
+        assert!(transfer.is_well_formed());
     }
 
     #[test]

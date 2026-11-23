@@ -352,6 +352,12 @@ pub struct InstructionFact {
     /// Binary name of the class the operand denotes, when it is a
     /// `CONSTANT_Class` reference (`instanceof`, `checkcast`, `new`).
     pub class_name: Option<String>,
+    /// Integer case keys of a `tableswitch`/`lookupswitch`, in exactly the
+    /// order JRX-M3-006's `IrTerminator::Switch::cases` uses: `low..=high`
+    /// for a `tableswitch` and the pair keys for a `lookupswitch`
+    /// (JRX-M4-005 §10.4). Empty for every other instruction, and for a
+    /// switch whose operands the M1 decode did not carry.
+    pub switch_keys: Vec<i32>,
 }
 
 /// Republishes M1's decoded instruction stream for one method.
@@ -385,9 +391,32 @@ pub fn instruction_facts(
                 class_name: index
                     .and_then(|index| class_file.constant_pool.class_name(index))
                     .map(str::to_string),
+                switch_keys: switch_keys(&instruction.operands),
             }
         })
         .collect()
+}
+
+/// The case keys of one switch operand, aligned with the jump-table order
+/// M3 used for `IrTerminator::Switch::cases` (JRX-M4-005 §10.4).
+fn switch_keys(operands: &InstructionOperands) -> Vec<i32> {
+    match operands {
+        InstructionOperands::TableSwitch { low, high, .. } => {
+            let span = i64::from(*high)
+                .saturating_sub(i64::from(*low))
+                .saturating_add(1);
+            if span <= 0 {
+                return Vec::new();
+            }
+            (0..span)
+                .map(|step| low.saturating_add(i32::try_from(step).unwrap_or(i32::MAX)))
+                .collect()
+        }
+        InstructionOperands::LookupSwitch { pairs, .. } => {
+            pairs.iter().map(|(key, _)| *key).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// One statically read `invokedynamic` call-site fact (JRX-M4-003 §14.4).

@@ -30,6 +30,7 @@
 //! | `orchestration` | JRX-M4-011 | M4-J |
 
 pub mod adapter;
+pub mod control_flow;
 pub mod diagnostics;
 pub mod error;
 pub mod expression;
