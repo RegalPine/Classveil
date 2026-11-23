@@ -182,7 +182,7 @@ add("m3_12_backedge_entry.class", "M312Backedge", "M3-LOOP", "Unsupported",
         0xB1,                               # 12: return
     ]))])
 
-# M3-13 large straight-line method (~210 instructions)
+# M3-13 large method pressure sample (~5k instructions, JRX-M3-012 §6.7)
 add("m3_13_big_method.class", "M313Big", "M3-BIG", "Unsupported",
     "JRX-M3-012 6.7 (pressure shape); plan decision 7",
     [m(0x0009, "big", "(I)V", 4, 3,
@@ -190,7 +190,7 @@ add("m3_13_big_method.class", "M313Big", "M3-BIG", "Unsupported",
        + bytes([0x04, 0x3C])                    # 4..5
        + bytes([0xA7, 0x00, 0x05])               # 6..8 goto 11
        + bytes([0x05, 0x3C])                     # 9..10
-       + bytes([0x00] * 200)                     # 11..210 nop chain
+       + bytes([0x00] * 5000)                    # 11..5010 nop chain
        + bytes([0x1B, 0x3D])                     # live tail
        + bytes([0xB1]))])
 

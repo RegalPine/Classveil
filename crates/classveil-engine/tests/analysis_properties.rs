@@ -409,3 +409,25 @@ fn cancellation_yields_partial_with_diagnostic() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Fuzz regression (FZ-001, 2026-11-23): a mutated class whose Code
+/// array is degenerate must not underflow the instruction index in
+/// leader partitioning; build_cfg answers Unsupported with a
+/// diagnostic instead of panicking.
+#[test]
+fn fuzz_regression_degenerate_code_is_rejected_not_panicking() {
+    use classveil_engine::analysis::cfg_builder::build_cfg;
+    use classveil_engine::semantic::input::adapt_method;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/regression/fz_m3_cfg_builder_degenerate_code.class");
+    let bytes = std::fs::read(path).expect("regression sample");
+    let parsed = ClassParser::parse(&bytes, &ParseOptions::default()).expect("parse");
+    for method in &parsed.class_file.methods {
+        if let Ok(input) = adapt_method(&parsed.class_file, method) {
+            // The historical bug panicked here; any status is fine as
+            // long as the builder returns one.
+            let outcome = build_cfg(&input, &AnalysisLimits::default());
+            let _ = outcome.status;
+        }
+    }
+}

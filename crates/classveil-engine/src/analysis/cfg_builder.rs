@@ -189,7 +189,24 @@ pub fn build_cfg(
         } else {
             instructions.len()
         };
-        let last = &instructions[end_index - 1];
+        // Degenerate code (zero-length or an empty leading block) has
+        // no terminator to model; reject with a diagnostic instead of
+        // underflowing the instruction index (fuzz FZ-001 regression).
+        let Some(last_index) = end_index.checked_sub(1) else {
+            let context = AnalysisDiagnosticContext { ..context_base };
+            diagnostics.push(context.diagnostic(
+                DiagnosticSeverity::Warning,
+                codes::ANL_LIFT_002,
+                format!("block at offset {start} contains no instructions"),
+            ));
+            return AnalysisOutcome::with_status(
+                AnalysisStatus::Unsupported,
+                None,
+                diagnostics,
+                AnalysisStatistics::default(),
+            );
+        };
+        let last = &instructions[last_index];
         let terminator = terminator_of(last, code_length);
         let kind = if *start == 0 {
             BlockKind::Entry

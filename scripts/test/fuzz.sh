@@ -3,10 +3,10 @@
 # TECH-017 §11).
 #
 # Runs each cargo-fuzz target on nightly for FUZZ_BUDGET seconds (default
-# 120s per target). Seeds come from the tracked corpus (M1 + M2).
+# 120s per target). Seeds come from the tracked corpus (M1 + M2 + M3).
 # Crashes land in fuzz/artifacts/<target>/ and must become regression samples.
 #
-# Usage: scripts/test/fuzz.sh [target ...]   (default: all ten targets)
+# Usage: scripts/test/fuzz.sh [target ...]   (default: all 22 targets)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -15,7 +15,10 @@ TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
     TARGETS=(class_parser constant_pool bytecode_decoder descriptor_parser \
              semantic_validation operand_stack local_ops type_compat \
-             frame_transition stackmap_rebuild)
+             frame_transition stackmap_rebuild \
+             cfg_builder exceptional_cfg dominance loop ir_lifter ssa \
+             defuse dataflow type_lattice type_hierarchy type_propagation \
+             orchestrator)
 fi
 
 # Idempotent seeding from corpus + golden data.
@@ -91,6 +94,31 @@ if (m2 / "manifest.json").exists():
             dest = seed_dir / rel.replace("/", "__")
             if not dest.exists():
                 shutil.copyfile(m2 / rel, dest)
+
+# M3 analysis targets: every m3 corpus sample seeds the class-level
+# pipeline targets; type_lattice gets 2-byte merge pairs derived from
+# the m3 code bodies so mutations stay near meaningful type facts.
+m3 = Path("tests/corpus/m3")
+if (m3 / "manifest.json").exists():
+    m3_manifest = json.loads((m3 / "manifest.json").read_text())
+    m3_samples = [s["path"] for s in m3_manifest]
+    for target in ("cfg_builder", "exceptional_cfg", "dominance", "loop",
+                   "ir_lifter", "ssa", "defuse", "dataflow",
+                   "type_hierarchy", "type_propagation", "orchestrator"):
+        seed_dir = Path("fuzz/corpus") / target
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for rel in m3_samples:
+            dest = seed_dir / rel.replace("/", "__")
+            if not dest.exists():
+                shutil.copyfile(m3 / rel, dest)
+    lattice_dir = Path("fuzz/corpus/type_lattice")
+    lattice_dir.mkdir(parents=True, exist_ok=True)
+    for rel in m3_samples:
+        code = (m3 / rel).read_bytes()
+        for pair in range(0, min(len(code) - 1, 200), 1):
+            dest = lattice_dir / f"{rel.replace('/', '__')}-{pair:03d}"
+            if not dest.exists():
+                dest.write_bytes(bytes([code[pair], code[pair + 1]]))
 print("fuzz seeds ready")
 PY
 

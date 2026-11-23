@@ -19,8 +19,8 @@
 | Dependency | Version | Category | 使用 Crate | Purpose | License | Approval |
 |---|---|---|---|---|---|---|
 | tempfile | 3 | Development | infrastructure/platform | 文件系统/日志测试隔离 | MIT OR Apache-2.0 | M0 计划批准 |
-| serde_json | 1 | Development | engine | Golden/Corpus/性能基线测试 JSON 读写（M1-I；M2-J/K/L 语义 corpus/golden/性能/M3 contract） | MIT OR Apache-2.0 | M1 计划批准；M2 沿用 |
-| libfuzzer-sys | 0.4 | Development（fuzz 专用） | fuzz/（workspace exclude，不 入产品依赖树） | cargo-fuzz target 运行时（M1-I 4 target；M2-L 新增 6 语义 target，nightly 独立构建） | MIT OR Apache-2.0 | M1 计划批准；M2 沿用 |
+| serde_json | 1 | Development | engine | Golden/Corpus/性能基线测试 JSON 读写（M1-I；M2-J/K/L 语义 corpus/golden/性能/M3 contract；M3-K/L analysis corpus/golden/properties/M4 contract） | MIT OR Apache-2.0 | M1 计划批准；M2/M3 沿用 |
+| libfuzzer-sys | 0.4 | Development（fuzz 专用） | fuzz/（workspace exclude，不入产品依赖树） | cargo-fuzz target 运行时（M1-I 4 target；M2-L 新增 6 语义 target；M3-L 新增 12 分析 target，nightly 独立构建） | MIT OR Apache-2.0 | M1 计划批准；M2/M3 沿用 |
 
 ## 环境工具（不入产品依赖树）
 

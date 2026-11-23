@@ -68,7 +68,7 @@
 | M0 | Engineering Foundation | 可编译、可测试、可 CI 的 Rust 工程基础 | Workspace、Crate 边界、错误/日志/CI/Platform | S | Verified（本地）；远程 CI 待运行 |
 | M1 | Java Class Foundation | 安全解析 Class 文件与字节码 | Parser、Constant Pool、指令模型、Corpus | M | Verified（本地）；远程 CI 待运行（KI-001） |
 | M2 | JVM Semantic Foundation | 字节码 → JVM 语义模型 | 类型系统、栈/局部变 量/Frame 模型、StackMapTable 验证 | M | Verified（本地）；远程 CI 待运行（KI-001） |
-| M3 | IR & Analysis | 统一 IR 与静态分析 | CFG、Dominance、Loop、SSA、Def-Use、类型传播 | L | Planned |
+| M3 | IR & Analysis | 统一 IR 与静态分析 | CFG、Dominance、Loop、SSA、Def-Use、类型传播 | L | Verified（本地）；远程 CI 待运行（KI-001） |
 | M4 | Java Source Recovery | 语义恢复与源码生成（核心里程碑） | 表达式/语句/控制流恢复、AST、Generator、质量评估 | L | Planned |
 | M5 | Application Ready | 应用服务与完整 Pipeline | Application Services、Task/Pipeline Runtime、SQLite、Artifact、CLI/Desktop/Skill 基础集成 | L | Planned |
 | M6 | Product Experience | 三形态产品体验完善与一致性 | Desktop 完整工作流、CLI 契约冻结、Skill 工作流、跨平台 UI 验证 | M | Planned |
@@ -317,13 +317,13 @@ apps/classveil-desktop
 
 ### 6.4 Exit Criteria（M3 Accepted）
 
-- [ ] IR 完整表达目标指令语义，CFG 与 IR 映射关系明确且可追溯。
-- [ ] SSA 转换正确（Phi 放置、变量版本一致性 Property Test 通过）。
-- [ ] Def-Use 链正确，数据流分析在声明范围内收敛。
-- [ ] 类型推断结果带置信度，不确定类型显式表达。
-- [ ] 分析错误可定位到原始字节码偏移。
-- [ ] 超大方法具备资源限制与降级路径，不导致进程失控。
-- [ ] 按 JRX-M3-012 完成测试与验收归档。
+- [x] IR 完整表达目标指令语义，CFG 与 IR 映射关系明确且可追溯。
+- [x] SSA 转换正确（Phi 放置、变量版本一致性 Property Test 通过）。
+- [x] Def-Use 链正确，数据流分析在声明范围内收敛。
+- [x] 类型推断结果带置信度，不确定类型显式表达。
+- [x] 分析错误可定位到原始字节码偏移。
+- [x] 超大方法具备资源限制与降级路径，不导致进程失控。
+- [x] 按 JRX-M3-012 完成测试与验收归档（docs/engineering/m3-acceptance-report.md；本地 Verified + Conditional Go，与 M0/M1/M2 同口径）。
 
 ### 6.5 阶段风险
 
@@ -629,12 +629,18 @@ engine 内 semantic 子系统（验证类型系统 + 最小 JDK 核心层次索�
 性能基线（PERF-001～010）与 M3 Contract（十项）归档；全量本地门禁通过，M1 全部测试不回归。未新增依赖。
 剩余条件：远端 CI 证据（KI-001）；完整 JDK 元数据索引与多 JDK 真实语料（索引外类型 → Unknown/Incomplete，不阻塞）。
 
+M3 已完成本地实施与验证（M3-A～L，12 个提交，见 docs/engineering/m3-acceptance-report.md）：
+engine 内 analysis 子系统（CFG/Basic Block 模型与不变量、Leader 发现 + first-match 异常边、CHKB bitvector 支配/后支配/支配前沿、自然循环+嵌套森林+Irreducible 标记、arena+u32 Method IR + M2 栈效果提升 + SourceMapping、pruned Φ SSA + 单定义校验、Def-Use 双向链、通用 worklist 数据流框架（常量/到达定义/活跃变量）、复用 M2 类型格的置信度传播、9 阶段 Orchestration + MethodAnalyzer Facade）、
+27 样本 M3 Corpus（合成 + javac 8 fixture，期望状态规范推导）、10 份结构 Golden、仓库内 oracle I/II/III 差分全 PASS（决策 10：不引入外部工具）、属性测试（CFG≡字节码可达/支配树合法/单定义/预算与取消永不 Complete/双跑一致）、12 新 Fuzz target（120s/target，累计 38,314,144 次零崩溃；1 个引擎缺陷 M3-DEF-001 已修复并入 regression）、
+性能基线（PERF S1～S7，全流水线 11 类批处理含 ~5k 指令压力样本中位 1.89 ms）与 M4 Contract（九节 + 10 项测试）归档；全量本地门禁通过，M1/M2 全部测试不回归。未新增依赖。
+剩余条件：远端 CI 证据（KI-001）；外部工具对照（ASM/CFR 类）登记为后续增强，不入依赖树。
+
 立即执行顺序：
 
-1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含新增 fuzz-smoke Job 覆盖 10 target），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1/M2 转正式 Accepted。
-2. **启动 M3（有条件准入已给出）**：按 JRX-M3-001～003 推进 IR 与控制流/数据流分析，复用 M2 冻结接口（docs/engineering/m2-m3-contract.md）。
-3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别；扩充 JDK 核心元数据索引。
-4. **M3 验收前**：确认 M0/M1/M2 远程 CI 证据已归档。
+1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含 fuzz-smoke Job 覆盖 22 target），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1/M2/M3 转正式 Accepted。
+2. **启动 M4（准入已给出）**：按 JRX-M4 系列推进语义恢复与源码生成，消费 M3 冻结接口（docs/engineering/m3-m4-contract.md）；不确定性传递约定不得破坏。
+3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别；扩充 JDK 核心元数据索引（缓解 M2-KI-001/M3-KI-005）。
+4. **M4 验收前**：确认 M0/M1/M2/M3 远程 CI 证据已归档。
 
 ### 14.3 里程碑准入检查单（通用）
 

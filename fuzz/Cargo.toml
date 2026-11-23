@@ -83,6 +83,91 @@ test = false
 doc = false
 bench = false
 
+# M3 analysis targets (JRX-M3-012 §18.2 FZ-001..012).
+[[bin]]
+name = "cfg_builder"
+path = "targets/cfg_builder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exceptional_cfg"
+path = "targets/exceptional_cfg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dominance"
+path = "targets/dominance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "loop"
+path = "targets/loop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ir_lifter"
+path = "targets/ir_lifter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssa"
+path = "targets/ssa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "defuse"
+path = "targets/defuse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dataflow"
+path = "targets/dataflow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "type_lattice"
+path = "targets/type_lattice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "type_hierarchy"
+path = "targets/type_hierarchy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "type_propagation"
+path = "targets/type_propagation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "orchestrator"
+path = "targets/orchestrator.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
 
