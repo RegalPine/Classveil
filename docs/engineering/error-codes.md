@@ -274,6 +274,14 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-OPS-002 | ApplicationError::Cancelled | 用户取消 |
 | CV-APP-OPS-003 | ApplicationError::TimedOut | 操作超时 |
 | CV-APP-PRT-001 | ApplicationError::PortFailed | 外部能力 Port 失败（保留擦除源链） |
+| CV-APP-VAL-001 | ApplicationError::Validation | 请求校验失败 |
+| CV-APP-NOT-001 | ApplicationError::NotFound | 实体不存在 |
+| CV-APP-CNF-001 | ApplicationError::Conflict | 状态冲突 |
+| CV-APP-REPO-001 | ApplicationError::Repository | 持久化 Port 失败 |
+| CV-APP-STO-001 | ApplicationError::Storage | Artifact 存储失败 |
+| CV-APP-RUN-001 | ApplicationError::Runtime | 运行时不可用/队列满 |
+| CV-APP-RES-001 | ApplicationError::ResourceLimited | 资源限制触发 |
+| CV-APP-INT-001 | ApplicationError::Internal | 未分类内部错误 |
 | CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
 | CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
 | CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |

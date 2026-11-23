@@ -42,6 +42,70 @@ pub enum ApplicationError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// A request failed validation (§15.2 Validation).
+    #[error("Validation failed: {reason}")]
+    Validation {
+        /// Human-readable validation failure.
+        reason: String,
+    },
+
+    /// A referenced entity does not exist (§15.2 NotFound).
+    #[error("{entity} not found: {id}")]
+    NotFound {
+        /// Entity kind, e.g. "project".
+        entity: &'static str,
+        /// Identifier that was looked up.
+        id: String,
+    },
+
+    /// The operation conflicts with current state (§15.2 Conflict).
+    #[error("Conflict: {reason}")]
+    Conflict {
+        /// Human-readable conflict description.
+        reason: String,
+    },
+
+    /// A repository (persistence port) failed (§15.2 Repository).
+    #[error("Repository operation failed during {operation}")]
+    Repository {
+        /// Failing repository operation.
+        operation: String,
+        /// Underlying adapter error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// An artifact storage operation failed (§15.2 Storage).
+    #[error("Storage operation failed during {operation}")]
+    Storage {
+        /// Failing storage operation.
+        operation: String,
+        /// Underlying adapter error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// The task runtime rejected work (§15.2 Runtime).
+    #[error("Runtime unavailable: {reason}")]
+    Runtime {
+        /// Human-readable runtime condition, e.g. "queue full".
+        reason: String,
+    },
+
+    /// A resource limit was hit (§15.2 ResourceLimited).
+    #[error("Resource limit reached: {reason}")]
+    ResourceLimited {
+        /// Which limit triggered.
+        reason: String,
+    },
+
+    /// An unclassified internal failure (§15.2 Internal).
+    #[error("Internal error: {reason}")]
+    Internal {
+        /// Internal description (never leaked verbatim to users).
+        reason: String,
+    },
 }
 
 impl ApplicationError {
@@ -57,7 +121,23 @@ impl ApplicationError {
             Self::Domain(source) => source.code(),
             Self::Engine(source) => source.code(),
             Self::PortFailed { .. } => "CV-APP-PRT-001",
+            Self::Validation { .. } => "CV-APP-VAL-001",
+            Self::NotFound { .. } => "CV-APP-NOT-001",
+            Self::Conflict { .. } => "CV-APP-CNF-001",
+            Self::Repository { .. } => "CV-APP-REPO-001",
+            Self::Storage { .. } => "CV-APP-STO-001",
+            Self::Runtime { .. } => "CV-APP-RUN-001",
+            Self::ResourceLimited { .. } => "CV-APP-RES-001",
+            Self::Internal { .. } => "CV-APP-INT-001",
         }
+    }
+
+    /// Whether a retry could plausibly succeed (§15.3 retryable flag).
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Runtime { .. } | Self::Repository { .. } | Self::TimedOut
+        )
     }
 
     /// Map to the shared user-facing presentation model.
@@ -101,6 +181,51 @@ impl ApplicationError {
                 recoverable: true,
                 suggestion: Some("See the diagnostics report for details.".into()),
             },
+            Self::Validation { reason } => UserFacingError {
+                code: self.code().into(),
+                title: "Invalid request".into(),
+                message: reason.clone(),
+                recoverable: true,
+                suggestion: None,
+            },
+            Self::NotFound { entity, id } => UserFacingError {
+                code: self.code().into(),
+                title: "Not found".into(),
+                message: format!("The {entity} '{id}' does not exist."),
+                recoverable: true,
+                suggestion: None,
+            },
+            Self::Conflict { reason } => UserFacingError {
+                code: self.code().into(),
+                title: "Conflict".into(),
+                message: reason.clone(),
+                recoverable: true,
+                suggestion: None,
+            },
+            Self::Runtime { reason } => UserFacingError {
+                code: self.code().into(),
+                title: "Runtime unavailable".into(),
+                message: reason.clone(),
+                recoverable: true,
+                suggestion: Some("Retry shortly.".into()),
+            },
+            Self::ResourceLimited { reason } => UserFacingError {
+                code: self.code().into(),
+                title: "Resource limit reached".into(),
+                message: reason.clone(),
+                recoverable: true,
+                suggestion: Some("Retry with a smaller input or a higher limit.".into()),
+            },
+            Self::Repository { .. } | Self::Storage { .. } | Self::Internal { .. } => {
+                UserFacingError {
+                    code: self.code().into(),
+                    title: "Operation failed".into(),
+                    // Internal reasons are never surfaced verbatim (§15.3).
+                    message: "The operation could not be completed.".into(),
+                    recoverable: true,
+                    suggestion: Some("See the diagnostics report for details.".into()),
+                }
+            }
         }
     }
 }
