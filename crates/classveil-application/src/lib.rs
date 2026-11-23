@@ -18,6 +18,7 @@ pub mod pipeline_engine;
 pub mod ports;
 pub mod repo;
 pub mod services;
+pub mod task;
 
 pub use assembly::{ApplicationServices, ServiceDependencies};
 pub use bootstrap::{
@@ -41,4 +42,10 @@ pub use pipeline_engine::EnginePipeline;
 pub use services::{
     ArtifactService, ConfigurationService, DecompileService, DiagnosticsService, InputService,
     ProjectService, ResultService, TaskService,
+};
+pub use task::{
+    InterruptionReason, RecoveryAction, ResourceBudget, RetryPolicy, TaskConfiguration,
+    TaskErrorClass, TaskEvent, TaskEventType, TaskExecutionPolicy, TaskFailure, TaskPhase,
+    TaskPriority, TaskProgressEvent, TaskStateMachine, TaskTransitionError, TaskType,
+    recovery_action_for,
 };

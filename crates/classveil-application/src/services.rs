@@ -557,9 +557,11 @@ fn result_status_from_task(status: TaskStatus) -> ResultStatus {
         TaskStatus::Partial => ResultStatus::Partial,
         TaskStatus::Failed | TaskStatus::ResourceLimited => ResultStatus::Failed,
         TaskStatus::Cancelled => ResultStatus::Failed,
-        TaskStatus::Created | TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelling => {
-            ResultStatus::Partial
-        }
+        TaskStatus::Created
+        | TaskStatus::Queued
+        | TaskStatus::Dispatching
+        | TaskStatus::Running
+        | TaskStatus::Cancelling => ResultStatus::Partial,
     }
 }
 
@@ -628,8 +630,10 @@ impl TaskService for TaskServiceImpl {
         // Notify the runtime first (best-effort), then transition the record.
         let _ = self.queue.cancel(id);
         record.status = match record.status {
-            // Not yet started: cancel outright.
-            TaskStatus::Created | TaskStatus::Queued => TaskStatus::Cancelled,
+            // Not yet running: cancel outright (§4.3 Queued/Dispatching → Cancelled).
+            TaskStatus::Created | TaskStatus::Queued | TaskStatus::Dispatching => {
+                TaskStatus::Cancelled
+            }
             // Running: request cancellation; the pipeline finalizes the state.
             _ => TaskStatus::Cancelling,
         };

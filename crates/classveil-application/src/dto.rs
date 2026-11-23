@@ -145,7 +145,7 @@ pub struct InputDto {
 // --- Decompile (§7) --------------------------------------------------------
 
 /// Decompile options (§7.3).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DecompileOptions {
     /// Target Java class-file version override.
     pub target_java_version: Option<u16>,

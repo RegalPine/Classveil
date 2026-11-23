@@ -189,6 +189,8 @@ pub enum TaskStatus {
     Created,
     /// Waiting for a worker.
     Queued,
+    /// Claimed by the dispatcher, not yet running (JRX-M5-WF-105 §4.1).
+    Dispatching,
     /// Executing.
     Running,
     /// Cancellation requested, not yet terminal.
@@ -223,7 +225,10 @@ impl TaskStatus {
 
     /// Whether the task can still accept a cancellation request.
     pub fn is_cancellable(self) -> bool {
-        matches!(self, Self::Created | Self::Queued | Self::Running)
+        matches!(
+            self,
+            Self::Created | Self::Queued | Self::Dispatching | Self::Running
+        )
     }
 }
 

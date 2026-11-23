@@ -286,6 +286,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-PIPE-002 | PlanError::DuplicateStage | Pipeline Stage 标识重复 |
 | CV-APP-PIPE-003 | PlanError::Cycle | Pipeline Stage 依赖存在环 |
 | CV-APP-PIPE-004 | PlanError::Empty | Pipeline Definition 未声明任何 Stage |
+| CV-APP-TASK-001 | TaskTransitionError | 非法任务状态转换（状态机拒绝） |
 | CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
 | CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
 | CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |
