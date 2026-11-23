@@ -1,0 +1,1204 @@
+//! Declaration model, modifiers and annotations (JRX-M4-002 §5–§6).
+//!
+//! JVM access flags and Java source modifiers are *not* a one-to-one
+//! mapping: `ACC_SYNTHETIC`, `ACC_BRIDGE` and `ACC_MANDATED` have no
+//! source spelling, `ACC_ENUM` on a field means "enum constant", and
+//! interface members lose modifiers entirely. The set is therefore
+//! derived per declaration kind and legality is checked against the
+//! target language version by the validator.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use super::identity::{
+    JavaDeclarationId, JavaExpressionId, JavaFieldId, JavaMethodId, JavaTypeId, SemanticIdBuilder,
+};
+use super::provenance::{SemanticNodeStatus, SemanticOrigin};
+use super::semantics::JavaMethodBodySemantic;
+use super::types::{JavaTypeRef, PrimitiveType, TypeOrigin};
+use crate::classfile::structure::{ClassAccessFlags, field_flags, method_flags};
+
+/// The visibility bits are identical in the class, field and method
+/// access-flag tables (JVMS §4.1, §4.5, §4.6); only `ClassAccessFlags`
+/// documents the class column, so the member columns provide the bits.
+const ACC_PUBLIC: u16 = ClassAccessFlags::PUBLIC;
+const ACC_PRIVATE: u16 = field_flags::PRIVATE;
+const ACC_PROTECTED: u16 = field_flags::PROTECTED;
+
+/// Splits a JVM binary name into its qualified prefix and simple name.
+///
+/// `java/util/Map$Entry` becomes `("java.util.Map", "Entry")`: the
+/// innermost separator wins, because a nested class is compiled to
+/// `Outer$Inner` and `Class.getSimpleName()` reports the tail after the
+/// last `$`. The prefix is therefore a *qualified* name — it is a package
+/// only when no `$` is involved. Nested ownership is never a conclusion
+/// of this function: it needs `InnerClasses`/`EnclosingMethod` evidence,
+/// because binary-name string substitution alone is unreliable
+/// (JRX-M4-002 §4.4).
+pub fn split_binary_name(binary: &str) -> (Option<String>, String) {
+    let dotted = binary.replace('/', ".");
+    match dotted.rfind(['.', '$']) {
+        Some(index) => {
+            let simple = dotted[index + 1..].to_string();
+            let prefix = dotted[..index].to_string();
+            if prefix.is_empty() {
+                (None, simple)
+            } else {
+                (Some(prefix), simple)
+            }
+        }
+        None => (None, dotted),
+    }
+}
+
+/// Converts an internal name (`java/lang/String`) to a binary name.
+pub fn binary_name_of(internal: &str) -> String {
+    internal.replace('/', ".")
+}
+
+/// Visibility of a declaration (JRX-M4-002 §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Visibility {
+    /// `public`
+    Public,
+    /// `protected`
+    Protected,
+    /// package-private (no keyword)
+    PackagePrivate,
+    /// `private`
+    Private,
+}
+
+impl Visibility {
+    /// Derived from the access flag bits of any declaration kind.
+    ///
+    /// A class file cannot express more than one visibility bit, so the
+    /// first match wins in source order (`public`, `protected`,
+    /// `private`) and a zero mask means package-private.
+    pub fn from_flags(flags: u16) -> Self {
+        if flags & ACC_PUBLIC != 0 {
+            Self::Public
+        } else if flags & ACC_PROTECTED != 0 {
+            Self::Protected
+        } else if flags & ACC_PRIVATE != 0 {
+            Self::Private
+        } else {
+            Self::PackagePrivate
+        }
+    }
+
+    /// Source keyword, `None` for package-private.
+    pub fn keyword(self) -> Option<&'static str> {
+        match self {
+            Self::Public => Some("public"),
+            Self::Protected => Some("protected"),
+            Self::Private => Some("private"),
+            Self::PackagePrivate => None,
+        }
+    }
+}
+
+/// Java source modifiers recoverable for a declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum JavaModifier {
+    /// `static`
+    Static,
+    /// `final`
+    Final,
+    /// `abstract`
+    Abstract,
+    /// `native`
+    Native,
+    /// `synchronized`
+    Synchronized,
+    /// `strictfp`
+    Strictfp,
+    /// `transient`
+    Transient,
+    /// `volatile`
+    Volatile,
+    /// `default` (interface method)
+    Default,
+    /// `sealed`
+    Sealed,
+    /// `non-sealed`
+    NonSealed,
+}
+
+impl std::fmt::Display for JavaModifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.keyword())
+    }
+}
+
+impl JavaModifier {
+    /// Source keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Final => "final",
+            Self::Abstract => "abstract",
+            Self::Native => "native",
+            Self::Synchronized => "synchronized",
+            Self::Strictfp => "strictfp",
+            Self::Transient => "transient",
+            Self::Volatile => "volatile",
+            Self::Default => "default",
+            Self::Sealed => "sealed",
+            Self::NonSealed => "non-sealed",
+        }
+    }
+
+    /// Whether the modifier needs a target language version of at least
+    /// the given class-file major version.
+    pub fn min_major(self) -> u16 {
+        match self {
+            Self::Sealed | Self::NonSealed => 60,
+            Self::Default => 52,
+            Self::Static => 49,
+            _ => 45,
+        }
+    }
+}
+
+/// The modifier set of one declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JavaModifierSet {
+    /// Visibility, always exactly one.
+    pub visibility: Visibility,
+    /// Non-visibility modifiers in keyword order.
+    pub flags: Vec<JavaModifier>,
+}
+
+impl Default for JavaModifierSet {
+    fn default() -> Self {
+        Self {
+            visibility: Visibility::PackagePrivate,
+            flags: Vec::new(),
+        }
+    }
+}
+
+impl JavaModifierSet {
+    /// Builds a set from class access flags.
+    ///
+    /// `ACC_SUPER` (legacy, always set by modern javac), `ACC_INTERFACE`,
+    /// `ACC_ANNOTATION`, `ACC_ENUM`, `ACC_SYNTHETIC` and `ACC_MODULE` are
+    /// deliberately dropped: they are not source modifiers. There is no
+    /// `strictfp` bit in the class access-flag table, so a class-level
+    /// `strictfp` can only come from a `Signature`/source-level claim the
+    /// recovery does not make.
+    pub fn from_class_flags(flags: u16) -> Self {
+        let mut set = Self {
+            visibility: Visibility::from_flags(flags),
+            flags: Vec::new(),
+        };
+        if flags & ClassAccessFlags::ABSTRACT != 0 && flags & ClassAccessFlags::INTERFACE == 0 {
+            set.push(JavaModifier::Abstract);
+        }
+        if flags & ClassAccessFlags::FINAL != 0 {
+            set.push(JavaModifier::Final);
+        }
+        set
+    }
+
+    /// Builds a set from field access flags.
+    pub fn from_field_flags(flags: u16) -> Self {
+        let mut set = Self {
+            visibility: Visibility::from_flags(flags),
+            flags: Vec::new(),
+        };
+        if flags & field_flags::STATIC != 0 {
+            set.push(JavaModifier::Static);
+        }
+        if flags & field_flags::FINAL != 0 {
+            set.push(JavaModifier::Final);
+        }
+        if flags & field_flags::VOLATILE != 0 {
+            set.push(JavaModifier::Volatile);
+        }
+        if flags & field_flags::TRANSIENT != 0 {
+            set.push(JavaModifier::Transient);
+        }
+        set
+    }
+
+    /// Builds a set from method access flags.
+    pub fn from_method_flags(flags: u16) -> Self {
+        let mut set = Self {
+            visibility: Visibility::from_flags(flags),
+            flags: Vec::new(),
+        };
+        if flags & method_flags::STATIC != 0 {
+            set.push(JavaModifier::Static);
+        }
+        if flags & method_flags::FINAL != 0 {
+            set.push(JavaModifier::Final);
+        }
+        if flags & method_flags::SYNCHRONIZED != 0 {
+            set.push(JavaModifier::Synchronized);
+        }
+        if flags & method_flags::ABSTRACT != 0 {
+            set.push(JavaModifier::Abstract);
+        }
+        if flags & method_flags::NATIVE != 0 {
+            set.push(JavaModifier::Native);
+        }
+        if flags & method_flags::STRICT != 0 {
+            set.push(JavaModifier::Strictfp);
+        }
+        set
+    }
+
+    /// Adds a modifier, keeping the set sorted and duplicate-free.
+    pub fn push(&mut self, modifier: JavaModifier) {
+        if !self.flags.contains(&modifier) {
+            self.flags.push(modifier);
+            self.flags.sort();
+        }
+    }
+
+    /// Whether the set contains a modifier.
+    pub fn contains(&self, modifier: JavaModifier) -> bool {
+        self.flags.contains(&modifier)
+    }
+
+    /// Whether no modifier keyword at all is implied.
+    pub fn is_empty(&self) -> bool {
+        self.flags.is_empty() && self.visibility == Visibility::PackagePrivate
+    }
+
+    /// Mutually exclusive modifier pairs (JRX-M4-002 §6.1 legality).
+    ///
+    /// Visibility is not a `JavaModifier`, so pairs that involve it
+    /// (for example `private abstract`) are checked by the validator
+    /// that sees the complete set instead of through these pairs.
+    /// Legal-but-unusual combinations that the JLS does not forbid —
+    /// `static synchronized` (locks the class object) and
+    /// `static native` (`System.arraycopy`) — are deliberately absent:
+    /// a validator that reports false errors would degrade otherwise
+    /// correct recoveries.
+    pub fn conflicts(&self) -> Vec<(JavaModifier, JavaModifier)> {
+        let pairs = [
+            (JavaModifier::Abstract, JavaModifier::Final),
+            (JavaModifier::Abstract, JavaModifier::Static),
+            (JavaModifier::Abstract, JavaModifier::Synchronized),
+            (JavaModifier::Abstract, JavaModifier::Native),
+            (JavaModifier::Volatile, JavaModifier::Final),
+            (JavaModifier::Transient, JavaModifier::Volatile),
+            (JavaModifier::Native, JavaModifier::Synchronized),
+            (JavaModifier::Sealed, JavaModifier::NonSealed),
+        ];
+        pairs
+            .into_iter()
+            .filter(|(left, right)| self.contains(*left) && self.contains(*right))
+            .collect()
+    }
+
+    /// Modifiers that require a newer language version than `major`.
+    pub fn version_violations(&self, major: u16) -> Vec<JavaModifier> {
+        self.flags
+            .iter()
+            .copied()
+            .filter(|modifier| modifier.min_major() > major)
+            .collect()
+    }
+
+    /// Renders the modifiers in keyword order (visibility first).
+    pub fn render(&self) -> Vec<&'static str> {
+        let mut parts = Vec::with_capacity(self.flags.len() + 1);
+        if let Some(keyword) = self.visibility.keyword() {
+            parts.push(keyword);
+        }
+        parts.extend(self.flags.iter().map(|modifier| modifier.keyword()));
+        parts
+    }
+}
+
+/// A generic `Signature` attribute preserved without full parsing.
+///
+/// The text is always kept verbatim; the extracted formal type
+/// parameter names are a conservative subset (P2 scope, JRX-M4-002
+/// §4.6: erased types must never be dressed up as generic ones).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SignatureFacts {
+    /// Raw JVMS 4.7.9 signature text.
+    pub text: String,
+    /// Formal type parameter names, when the header could be parsed.
+    pub formal_parameters: Vec<String>,
+    /// Whether the header could not be parsed statically.
+    pub unparsed: bool,
+}
+
+impl SignatureFacts {
+    /// Builds signature facts from raw text.
+    pub fn parse(text: &str) -> Self {
+        let formal_parameters = parse_formal_type_parameters(text);
+        let unparsed = !text.is_empty() && formal_parameters.is_none();
+        Self {
+            text: text.to_string(),
+            formal_parameters: formal_parameters.unwrap_or_default(),
+            unparsed,
+        }
+    }
+
+    /// Whether the signature declares formal type parameters.
+    pub fn has_formals(&self) -> bool {
+        !self.formal_parameters.is_empty()
+    }
+}
+
+/// Extracts the formal type parameter names from a signature header.
+///
+/// Follows the JVMS §4.7.9 grammar iteratively:
+/// `FormalTypeParameter: Identifier [ClassBound] {InterfaceBound}`, where
+/// a bound is a `:` introduced type signature. Only the names are
+/// claimed — bounds, superclasses and type arguments stay in the raw text
+/// (P2 scope).
+///
+/// Returns `None` when the header is malformed or contains a construct
+/// this walker refuses to guess at (type annotations inside a signature),
+/// so callers keep the raw text and record that no structural claim about
+/// generics was made.
+pub fn parse_formal_type_parameters(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return Some(Vec::new());
+    }
+    let mut names = Vec::new();
+    let mut index = 1usize;
+    loop {
+        if bytes.get(index) == Some(&b'>') {
+            // The header must be followed by the erased remainder; a
+            // truncated signature is not a parseable one.
+            return if index + 1 < bytes.len() {
+                Some(names)
+            } else {
+                None
+            };
+        }
+        let start = index;
+        while index < bytes.len() && is_formal_name_byte(bytes[index]) {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+        names.push(String::from_utf8_lossy(&bytes[start..index]).into_owned());
+        if bytes.get(index) == Some(&b':') {
+            index += 1;
+            if bytes.get(index) == Some(&b':') {
+                // Empty class bound: the second `:` already introduces the
+                // first interface bound.
+                index += 1;
+                skip_type_signature(bytes, &mut index)?;
+            } else {
+                skip_type_signature(bytes, &mut index)?;
+            }
+        }
+        while bytes.get(index) == Some(&b':') {
+            index += 1;
+            skip_type_signature(bytes, &mut index)?;
+        }
+    }
+}
+
+/// Skips one `FieldTypeSignature`/`ReferenceTypeSignature` at `*index`,
+/// advancing past its final `;`.
+///
+/// Array dimensions (`[`) repeat, type variables are `TName;`, and class
+/// signatures run from `L` to the `;` taken at angle-bracket depth zero,
+/// which is what makes `Ljava/util/List<Ljava/lang/Class<TT;>;>;` one
+/// signature rather than three truncated ones.
+fn skip_type_signature(bytes: &[u8], index: &mut usize) -> Option<()> {
+    while bytes.get(*index) == Some(&b'[') {
+        *index += 1;
+    }
+    match bytes.get(*index)? {
+        b'T' => {
+            *index += 1;
+            let start = *index;
+            while *index < bytes.len() && is_formal_name_byte(bytes[*index]) {
+                *index += 1;
+            }
+            if *index == start || bytes.get(*index) != Some(&b';') {
+                return None;
+            }
+            *index += 1;
+            Some(())
+        }
+        b'L' => {
+            *index += 1;
+            let mut depth = 0usize;
+            while let Some(byte) = bytes.get(*index) {
+                *index += 1;
+                match byte {
+                    b'@' => {
+                        // A type annotation reference: the local bound it
+                        // decorates cannot be named without the
+                        // TypeAnnotations attribute, so nothing is guessed.
+                        return None;
+                    }
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth = depth.checked_sub(1)?;
+                    }
+                    b';' if depth == 0 => return Some(()),
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_formal_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+/// Annotation classification source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AnnotationVisibility {
+    /// `RuntimeVisibleAnnotations`
+    RuntimeVisible,
+    /// `RuntimeInvisibleAnnotations`
+    RuntimeInvisible,
+    /// `RuntimeVisibleTypeAnnotations` family
+    RuntimeVisibleType,
+    /// `RuntimeInvisibleTypeAnnotations` family
+    RuntimeInvisibleType,
+    /// Origin not recorded.
+    Unknown,
+}
+
+/// An annotation element value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum JavaAnnotationElement {
+    /// A constant value.
+    Constant(super::semantics::JavaConstantSemantic),
+    /// An enum constant reference.
+    EnumConstant {
+        /// Enum type.
+        enum_type: JavaTypeRef,
+        /// Constant name.
+        constant_name: String,
+    },
+    /// A class literal.
+    ClassLiteral(JavaTypeRef),
+    /// A nested annotation.
+    NestedAnnotation(JavaAnnotationSemantic),
+    /// An array of element values.
+    Array(Vec<JavaAnnotationElement>),
+    /// Value the recovery could not interpret.
+    Unknown,
+}
+
+/// One annotation occurrence (JRX-M4-002 §6.2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaAnnotationSemantic {
+    /// Annotation type.
+    pub annotation_type: JavaTypeRef,
+    /// Element-value pairs, in file order (`(name, value)`).
+    pub elements: Vec<(String, JavaAnnotationElement)>,
+    /// Which metadata attribute carried it.
+    pub visibility: AnnotationVisibility,
+    /// Evidence.
+    pub origin: SemanticOrigin,
+}
+
+/// Declaration classification (JRX-M4-002 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DeclarationKind {
+    /// Class declaration.
+    Class,
+    /// Interface declaration.
+    Interface,
+    /// Enum declaration.
+    Enum,
+    /// Record declaration.
+    Record,
+    /// Annotation type declaration.
+    Annotation,
+    /// Field declaration.
+    Field,
+    /// Method declaration.
+    Method,
+    /// Constructor declaration.
+    Constructor,
+    /// Parameter declaration.
+    Parameter,
+    /// Local variable declaration.
+    LocalVariable,
+    /// Type parameter declaration.
+    TypeParameter,
+}
+
+impl DeclarationKind {
+    /// Stable tag used inside identifiers.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Enum => "enum",
+            Self::Record => "record",
+            Self::Annotation => "annotation",
+            Self::Field => "field",
+            Self::Method => "method",
+            Self::Constructor => "constructor",
+            Self::Parameter => "parameter",
+            Self::LocalVariable => "local",
+            Self::TypeParameter => "type-parameter",
+        }
+    }
+
+    /// Whether the kind declares a type.
+    pub fn is_type(self) -> bool {
+        matches!(
+            self,
+            Self::Class | Self::Interface | Self::Enum | Self::Record | Self::Annotation
+        )
+    }
+}
+
+/// The common head of every declaration (JRX-M4-002 §5.2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaDeclaration {
+    /// Stable identity.
+    pub declaration_id: JavaDeclarationId,
+    /// Name as recovered, `None` when not yet resolved.
+    pub name: Option<String>,
+    /// Classification.
+    pub declaration_kind: DeclarationKind,
+    /// Modifiers.
+    pub modifiers: JavaModifierSet,
+    /// Annotations in file order.
+    pub annotations: Vec<JavaAnnotationSemantic>,
+    /// Evidence.
+    pub origin: SemanticOrigin,
+    /// Node status.
+    pub status: SemanticNodeStatus,
+}
+
+/// Class type classification (JRX-M4-002 §5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum JavaClassKind {
+    /// `class`
+    Class,
+    /// `interface`
+    Interface,
+    /// `@interface`
+    Annotation,
+    /// `enum`
+    Enum,
+    /// `record`
+    Record,
+    /// Classification could not be established.
+    Unknown,
+}
+
+/// A field declaration (JRX-M4-002 §5.4).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaFieldSemantic {
+    /// Declaration identity.
+    pub declaration_id: JavaDeclarationId,
+    /// Field identity (constant-pool level).
+    pub field_id: JavaFieldId,
+    /// Name.
+    pub name: String,
+    /// Declared type.
+    pub field_type: JavaTypeRef,
+    /// Modifiers.
+    pub modifiers: JavaModifierSet,
+    /// Annotations.
+    pub annotations: Vec<JavaAnnotationSemantic>,
+    /// `ConstantValue` attribute, when the field is a compile-time
+    /// constant.
+    pub constant_value: Option<super::semantics::JavaConstantSemantic>,
+    /// Initializer expression for `static`/instance field initializers.
+    pub initializer: Option<JavaExpressionId>,
+    /// Generic signature text, when present.
+    pub signature: Option<SignatureFacts>,
+    /// Whether the field is an enum constant.
+    pub is_enum_constant: bool,
+    /// Compiler-synthesized field (`this$0`, `$VALUES`, ...).
+    pub is_synthetic: bool,
+    /// Evidence.
+    pub origin: SemanticOrigin,
+    /// Node status.
+    pub status: SemanticNodeStatus,
+}
+
+/// Parameter classification of a method (JRX-M4-002 §5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum JavaMethodKind {
+    /// Ordinary method.
+    Ordinary,
+    /// `<init>`
+    Constructor,
+    /// `<clinit>`
+    StaticInitializer,
+    /// Abstract method (no body in the class file).
+    Abstract,
+    /// Native method (no body in the class file).
+    Native,
+    /// `ACC_BRIDGE`
+    Bridge,
+    /// `ACC_SYNTHETIC`
+    Synthetic,
+}
+
+impl JavaMethodKind {
+    /// Stable tag for reports and diagnostics.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Ordinary => "method",
+            Self::Constructor => "constructor",
+            Self::StaticInitializer => "static-initializer",
+            Self::Abstract => "abstract-method",
+            Self::Native => "native-method",
+            Self::Bridge => "bridge",
+            Self::Synthetic => "synthetic",
+        }
+    }
+
+    /// Whether the class file legitimately carries no Code attribute.
+    pub fn has_no_body(self) -> bool {
+        matches!(self, Self::Abstract | Self::Native)
+    }
+
+    /// Whether the method is a compiler artifact rather than a source
+    /// declaration (JRX-M4-002 §5.6).
+    pub fn is_compiler_artifact(self) -> bool {
+        matches!(self, Self::Bridge | Self::Synthetic)
+    }
+}
+
+/// A parameter declaration (JRX-M4-002 §5.7).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaParameterSemantic {
+    /// Declaration identity.
+    pub declaration_id: JavaDeclarationId,
+    /// Name as recovered (`None` before M4-F or when absent).
+    pub name: Option<String>,
+    /// Declared type.
+    pub parameter_type: JavaTypeRef,
+    /// Position in the parameter list, counting from zero.
+    pub position: u16,
+    /// Modifiers (`final`).
+    pub modifiers: JavaModifierSet,
+    /// `ACC_SYNTHETIC` parameter (outer `this`, captured values).
+    pub is_synthetic: bool,
+    /// `ACC_MANDATED` parameter (receiver, resource variable).
+    pub is_mandated: bool,
+    /// Evidence for the name, kept separate from the type evidence: the
+    /// naming precedence of JRX-M4-007 §7 can pick a different source for
+    /// the identifier than for the type (`None` before M4-F names it).
+    pub name_origin: Option<SemanticOrigin>,
+    /// Node status.
+    pub status: SemanticNodeStatus,
+}
+
+/// A method declaration (JRX-M4-002 §5.5).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaMethodSemantic {
+    /// Declaration identity.
+    pub declaration_id: JavaDeclarationId,
+    /// Method identity.
+    pub method_id: JavaMethodId,
+    /// Name (`<init>` kept as the class-file name for traceability).
+    pub name: String,
+    /// Declared return type; `Void` for constructors is not implied.
+    pub return_type: JavaTypeRef,
+    /// Parameters in declaration order.
+    pub parameters: Vec<JavaParameterSemantic>,
+    /// Formal type parameters.
+    pub type_parameters: Vec<JavaTypeId>,
+    /// Declared thrown types (`Exceptions` attribute).
+    pub thrown_types: Vec<JavaTypeRef>,
+    /// Modifiers.
+    pub modifiers: JavaModifierSet,
+    /// Annotations.
+    pub annotations: Vec<JavaAnnotationSemantic>,
+    /// Recovery classification.
+    pub method_kind: JavaMethodKind,
+    /// Recovered body; `None` when not recovered or not possible.
+    pub body: Option<JavaMethodBodySemantic>,
+    /// Generic signature text, when present.
+    pub signature: Option<SignatureFacts>,
+    /// Whether the method is varargs in source.
+    pub is_varargs: bool,
+    /// Evidence.
+    pub origin: SemanticOrigin,
+    /// Node status.
+    pub status: SemanticNodeStatus,
+}
+
+impl JavaMethodSemantic {
+    /// Builds a declaration, deriving identities from the class context.
+    ///
+    /// One argument per field the declaration layer can prove on its
+    /// own; the remaining fields (`signature`, annotations, thrown
+    /// types, body) are attached by the adapter as their evidence
+    /// arrives.
+    #[allow(clippy::too_many_arguments)] // flat declaration constructor
+    pub fn new(
+        class_context: &str,
+        name: &str,
+        descriptor: &str,
+        return_type: JavaTypeRef,
+        parameters: Vec<JavaParameterSemantic>,
+        method_kind: JavaMethodKind,
+        modifiers: JavaModifierSet,
+        origin: SemanticOrigin,
+        status: SemanticNodeStatus,
+    ) -> Self {
+        let method_id = SemanticIdBuilder::method_id(class_context, name, descriptor);
+        let declaration_id =
+            SemanticIdBuilder::declaration_id(class_context, "method", name, descriptor);
+        Self {
+            declaration_id,
+            method_id,
+            name: name.to_string(),
+            return_type,
+            parameters,
+            type_parameters: Vec::new(),
+            thrown_types: Vec::new(),
+            modifiers,
+            annotations: Vec::new(),
+            method_kind,
+            body: None,
+            signature: None,
+            is_varargs: false,
+            origin,
+            status,
+        }
+    }
+
+    /// JVM descriptor parameter count (excludes a synthetic receiver).
+    pub fn descriptor_parameter_count(&self) -> usize {
+        self.parameters.len()
+    }
+
+    /// Whether a body may be generated for this method.
+    pub fn accepts_body(&self) -> bool {
+        !self.method_kind.has_no_body()
+    }
+}
+
+/// A class declaration (JRX-M4-002 §5.3).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaClassSemantic {
+    /// Declaration identity.
+    pub declaration_id: JavaDeclarationId,
+    /// Simple name as recovered.
+    pub name: String,
+    /// Binary name (`com.example.Foo.Bar`).
+    pub binary_name: String,
+    /// Internal name (`com/example/Foo$Bar`).
+    pub internal_name: String,
+    /// Package name, `None` for the default package.
+    pub package_name: Option<String>,
+    /// Classification.
+    pub class_kind: JavaClassKind,
+    /// Modifiers.
+    pub modifiers: JavaModifierSet,
+    /// Superclass reference, `None` for `Object` and interfaces.
+    pub superclass: Option<JavaTypeRef>,
+    /// Direct superinterfaces.
+    pub interfaces: Vec<JavaTypeRef>,
+    /// Fields in class-file order.
+    pub fields: Vec<JavaFieldSemantic>,
+    /// Methods in class-file order.
+    pub methods: Vec<JavaMethodSemantic>,
+    /// Nested types proven by metadata (never guessed from `$`).
+    pub nested_types: Vec<JavaTypeId>,
+    /// Formal type parameters.
+    pub type_parameters: Vec<JavaTypeId>,
+    /// Annotations.
+    pub annotations: Vec<JavaAnnotationSemantic>,
+    /// Generic signature text, when present.
+    pub signature: Option<SignatureFacts>,
+    /// `SourceFile` attribute value.
+    pub source_file: Option<String>,
+    /// Class-file major version of the artifact.
+    pub major_version: u16,
+    /// Evidence.
+    pub origin: SemanticOrigin,
+    /// Node status.
+    pub status: SemanticNodeStatus,
+}
+
+/// Declaration identity index (JRX-M4-002 §3.1 declaration table).
+///
+/// Stores only identity plus kind, so every reference in the model can
+/// be resolved without duplicating declaration content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JavaDeclarationTable {
+    entries: BTreeMap<String, DeclarationRef>,
+}
+
+/// A declaration table entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeclarationRef {
+    /// Declaration kind.
+    pub kind: DeclarationKind,
+    /// Owning declaration identity, when nested.
+    pub owner: Option<String>,
+    /// Name as recorded.
+    pub name: Option<String>,
+}
+
+impl JavaDeclarationTable {
+    /// Registers (or refreshes) one declaration.
+    pub fn register(&mut self, id: &JavaDeclarationId, reference: DeclarationRef) {
+        self.entries.insert(id.as_str().to_string(), reference);
+    }
+
+    /// Looks up one declaration.
+    pub fn lookup(&self, id: &JavaDeclarationId) -> Option<&DeclarationRef> {
+        self.entries.get(id.as_str())
+    }
+
+    /// Whether the identifier is declared.
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// Number of declarations.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates entries in identifier order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &DeclarationRef)> {
+        self.entries.iter().map(|(id, entry)| (id.as_str(), entry))
+    }
+
+    /// Identifier duplicates cannot happen (map keyed by identifier);
+    /// this reports identifiers that are not well-formed (§3.3 rule 1).
+    pub fn malformed_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| !super::identity::is_well_formed_id(id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+/// Classifies a class from its access flags and super type.
+///
+/// Flags alone are not enough (JRX-M4-002 §5.3): an `enum` requires the
+/// `java/lang/Enum` supertype, a `record` the `java/lang/Record`
+/// supertype plus a `Record` attribute.
+pub fn classify_class(
+    access_flags: u16,
+    super_name: Option<&str>,
+    has_record_attribute: bool,
+) -> JavaClassKind {
+    if access_flags & ClassAccessFlags::INTERFACE != 0 {
+        return if access_flags & ClassAccessFlags::ANNOTATION != 0 {
+            JavaClassKind::Annotation
+        } else {
+            JavaClassKind::Interface
+        };
+    }
+    if access_flags & ClassAccessFlags::ENUM != 0 {
+        return if super_name == Some("java/lang/Enum") {
+            JavaClassKind::Enum
+        } else {
+            JavaClassKind::Unknown
+        };
+    }
+    if has_record_attribute {
+        return if super_name == Some("java/lang/Record") {
+            JavaClassKind::Record
+        } else {
+            JavaClassKind::Unknown
+        };
+    }
+    if access_flags & ClassAccessFlags::ANNOTATION != 0 {
+        // `ACC_ANNOTATION` without `ACC_INTERFACE` cannot be proven.
+        return JavaClassKind::Unknown;
+    }
+    JavaClassKind::Class
+}
+
+/// Primitive type from a single descriptor character.
+pub fn primitive_from_descriptor_char(byte: char) -> Option<PrimitiveType> {
+    match byte {
+        'Z' => Some(PrimitiveType::Boolean),
+        'B' => Some(PrimitiveType::Byte),
+        'S' => Some(PrimitiveType::Short),
+        'C' => Some(PrimitiveType::Char),
+        'I' => Some(PrimitiveType::Int),
+        'J' => Some(PrimitiveType::Long),
+        'F' => Some(PrimitiveType::Float),
+        'D' => Some(PrimitiveType::Double),
+        _ => None,
+    }
+}
+
+/// Type origin used for descriptor-derived types.
+pub const DESCRIPTOR_ORIGIN: TypeOrigin = TypeOrigin::ClassDescriptor;
+
+#[cfg(test)]
+mod tests {
+    use super::super::types::TypeResolutionStatus;
+    use super::*;
+
+    /// Class-level bits, spelled through `ClassAccessFlags`.
+    const CLASS_PUBLIC: u16 = ClassAccessFlags::PUBLIC;
+    const CLASS_FINAL: u16 = ClassAccessFlags::FINAL;
+    const CLASS_INTERFACE: u16 = ClassAccessFlags::INTERFACE;
+    const CLASS_ABSTRACT: u16 = ClassAccessFlags::ABSTRACT;
+    const CLASS_ANNOTATION: u16 = ClassAccessFlags::ANNOTATION;
+    const CLASS_ENUM: u16 = ClassAccessFlags::ENUM;
+
+    #[test]
+    fn binary_names_split_package_and_simple_names() {
+        assert_eq!(
+            split_binary_name("java/util/Map$Entry"),
+            (Some("java.util.Map".into()), "Entry".into())
+        );
+        assert_eq!(split_binary_name("Foo"), (None, "Foo".into()));
+        assert_eq!(binary_name_of("java/lang/String"), "java.lang.String");
+    }
+
+    #[test]
+    fn visibility_from_flags() {
+        assert_eq!(
+            Visibility::from_flags(method_flags::PUBLIC),
+            Visibility::Public
+        );
+        assert_eq!(
+            Visibility::from_flags(method_flags::PROTECTED),
+            Visibility::Protected
+        );
+        assert_eq!(
+            Visibility::from_flags(method_flags::PRIVATE),
+            Visibility::Private
+        );
+        assert_eq!(Visibility::from_flags(0), Visibility::PackagePrivate);
+        assert_eq!(Visibility::PackagePrivate.keyword(), None);
+    }
+
+    #[test]
+    fn method_flags_map_to_source_modifiers() {
+        let flags = method_flags::PUBLIC
+            | method_flags::STATIC
+            | method_flags::FINAL
+            | method_flags::SYNCHRONIZED
+            | method_flags::STRICT;
+        let set = JavaModifierSet::from_method_flags(flags);
+        assert_eq!(set.visibility, Visibility::Public);
+        assert!(set.contains(JavaModifier::Static));
+        assert!(set.contains(JavaModifier::Final));
+        assert!(set.contains(JavaModifier::Synchronized));
+        assert!(set.contains(JavaModifier::Strictfp));
+        assert!(!set.contains(JavaModifier::Abstract));
+        assert_eq!(set.render()[..2], ["public", "static"][..]);
+    }
+
+    #[test]
+    fn interface_and_abstract_class_flags_differ() {
+        let interface = JavaModifierSet::from_class_flags(CLASS_INTERFACE | CLASS_ABSTRACT);
+        assert!(!interface.contains(JavaModifier::Abstract));
+        let class = JavaModifierSet::from_class_flags(CLASS_ABSTRACT);
+        assert!(class.contains(JavaModifier::Abstract));
+        assert!(
+            JavaModifierSet::from_class_flags(CLASS_PUBLIC | CLASS_FINAL)
+                .contains(JavaModifier::Final)
+        );
+    }
+
+    #[test]
+    fn field_flags_map_to_source_modifiers() {
+        let set = JavaModifierSet::from_field_flags(
+            field_flags::PRIVATE | field_flags::VOLATILE | field_flags::STATIC,
+        );
+        assert_eq!(set.visibility, Visibility::Private);
+        assert!(set.contains(JavaModifier::Volatile));
+        assert!(set.contains(JavaModifier::Static));
+        assert!(!set.contains(JavaModifier::Transient));
+        assert!(!set.is_empty());
+    }
+
+    #[test]
+    fn modifier_conflicts_are_detected() {
+        let mut set = JavaModifierSet::default();
+        set.push(JavaModifier::Abstract);
+        set.push(JavaModifier::Final);
+        set.push(JavaModifier::Abstract);
+        assert_eq!(set.flags.len(), 2);
+        let conflicts = set.conflicts();
+        assert!(conflicts.contains(&(JavaModifier::Abstract, JavaModifier::Final)));
+        let clean = JavaModifierSet::from_method_flags(method_flags::PUBLIC | method_flags::FINAL);
+        assert!(clean.conflicts().is_empty());
+    }
+
+    #[test]
+    fn version_gates_for_modifiers() {
+        let mut set = JavaModifierSet::default();
+        set.push(JavaModifier::Sealed);
+        set.push(JavaModifier::Final);
+        assert_eq!(set.version_violations(52), vec![JavaModifier::Sealed]);
+        assert!(set.version_violations(60).is_empty());
+        assert_eq!(JavaModifier::Default.min_major(), 52);
+    }
+
+    #[test]
+    fn formal_type_parameters_are_extracted() {
+        assert_eq!(
+            parse_formal_type_parameters("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+            Some(vec!["T".into()])
+        );
+        assert_eq!(
+            parse_formal_type_parameters(
+                "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Object;"
+            ),
+            Some(vec!["K".into(), "V".into()])
+        );
+        assert_eq!(
+            parse_formal_type_parameters("<T::Ljava/lang/Comparable<TT;>;>Ljava/lang/Object;"),
+            Some(vec!["T".into()])
+        );
+        assert_eq!(
+            parse_formal_type_parameters("Ljava/lang/Object;"),
+            Some(Vec::new())
+        );
+        assert_eq!(parse_formal_type_parameters("<T:Ljava/lang/Object;"), None);
+        assert_eq!(parse_formal_type_parameters("<:Ljava/lang/Object;>"), None);
+    }
+
+    #[test]
+    fn signature_facts_keep_raw_text_and_flag_unparsed() {
+        let good = SignatureFacts::parse("<E:Ljava/lang/Object;>Ljava/lang/Object;");
+        assert!(good.has_formals());
+        assert!(!good.unparsed);
+        assert_eq!(good.formal_parameters, vec!["E"]);
+        let bad = SignatureFacts::parse("<T:");
+        assert!(bad.unparsed);
+        assert!(bad.formal_parameters.is_empty());
+        assert_eq!(bad.text, "<T:");
+    }
+
+    #[test]
+    fn class_classification_needs_flags_and_supertype() {
+        assert_eq!(
+            classify_class(CLASS_ENUM, Some("java/lang/Enum"), false),
+            JavaClassKind::Enum
+        );
+        assert_eq!(
+            classify_class(CLASS_INTERFACE | CLASS_ANNOTATION, None, false),
+            JavaClassKind::Annotation
+        );
+        assert_eq!(
+            classify_class(CLASS_INTERFACE, None, false),
+            JavaClassKind::Interface
+        );
+        assert_eq!(
+            classify_class(CLASS_FINAL, Some("java/lang/Record"), true),
+            JavaClassKind::Record
+        );
+        // ENUM flag without the Enum supertype is not provable.
+        assert_eq!(
+            classify_class(CLASS_ENUM, Some("java/lang/Object"), false),
+            JavaClassKind::Unknown
+        );
+        // Record attribute without the Record supertype is not provable.
+        assert_eq!(
+            classify_class(CLASS_FINAL, Some("java/lang/Object"), true),
+            JavaClassKind::Unknown
+        );
+        assert_eq!(
+            classify_class(0, Some("java/lang/Object"), false),
+            JavaClassKind::Class
+        );
+    }
+
+    #[test]
+    fn method_identities_are_content_derived() {
+        let method = JavaMethodSemantic::new(
+            "Test",
+            "run",
+            "()V",
+            JavaTypeRef::resolved(
+                None,
+                "void",
+                TypeOrigin::ClassDescriptor,
+                TypeResolutionStatus::Resolved,
+            ),
+            Vec::new(),
+            JavaMethodKind::Ordinary,
+            JavaModifierSet::from_method_flags(method_flags::PUBLIC),
+            SemanticOrigin::from_metadata(Vec::new()),
+            SemanticNodeStatus::Complete,
+        );
+        assert_eq!(method.method_id.as_str(), "method:Test:run:()V");
+        assert_eq!(method.declaration_id.as_str(), "decl:Test:method:run:()V");
+        assert!(method.accepts_body());
+        assert!(JavaMethodKind::Native.has_no_body());
+        assert!(!JavaMethodKind::Ordinary.has_no_body());
+        assert_eq!(method.descriptor_parameter_count(), 0);
+    }
+
+    #[test]
+    fn declaration_table_indexes_by_identifier() {
+        let mut table = JavaDeclarationTable::default();
+        let id = SemanticIdBuilder::declaration_id("Test", "field", "count", "I");
+        table.register(
+            &id,
+            DeclarationRef {
+                kind: DeclarationKind::Field,
+                owner: Some("Test".into()),
+                name: Some("count".into()),
+            },
+        );
+        assert_eq!(table.len(), 1);
+        assert!(table.contains(id.as_str()));
+        assert_eq!(
+            table.lookup(&id).map(|entry| entry.kind),
+            Some(DeclarationKind::Field)
+        );
+        assert!(table.malformed_ids().is_empty());
+        table.register(
+            &JavaDeclarationId("bad id".into()),
+            DeclarationRef {
+                kind: DeclarationKind::Class,
+                owner: None,
+                name: None,
+            },
+        );
+        assert_eq!(table.malformed_ids(), vec!["bad id"]);
+    }
+
+    #[test]
+    fn declaration_kind_predicates() {
+        assert!(DeclarationKind::Enum.is_type());
+        assert!(!DeclarationKind::Field.is_type());
+        assert_eq!(DeclarationKind::LocalVariable.tag(), "local");
+        assert!(JavaMethodKind::Bridge.is_compiler_artifact());
+        assert!(JavaMethodKind::Abstract.has_no_body());
+    }
+
+    #[test]
+    fn primitive_descriptor_chars_map_to_types() {
+        assert_eq!(
+            primitive_from_descriptor_char('V'),
+            None,
+            "void is only legal as a return type"
+        );
+        assert_eq!(
+            primitive_from_descriptor_char('J'),
+            Some(PrimitiveType::Long)
+        );
+        assert_eq!(DESCRIPTOR_ORIGIN, TypeOrigin::ClassDescriptor);
+    }
+}

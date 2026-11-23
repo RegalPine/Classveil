@@ -10,6 +10,7 @@
 pub mod analysis;
 pub mod classfile;
 pub mod error;
+pub mod recovery;
 pub mod semantic;
 
 pub use error::EngineError;

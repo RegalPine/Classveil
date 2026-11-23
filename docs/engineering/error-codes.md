@@ -155,6 +155,117 @@ SemanticError 其余变体与诊断码同表映射（StackUnderflow→STACK-001�
 
 AnalysisError 变体与诊断码同表映射（InputNotReady→ORCH-002、ResourceLimitExceeded→RES-001、Cancelled→CANCEL-001、Unsupported→LIFT-002、MetadataMissing→TYPE-001、InvalidControlFlowTarget→CFG-001、InvariantViolation→CFG-002、NonConvergence→DF-001、Internal→INT-001）。
 
+### Engine / Source Recovery 诊断（M4，CV-RCV-*，JRX-M4-011 §17 阶段分类，M4 计划冻结决策 3）
+
+复用统一双轨体系：结构/不变量违反 → Error；能力边界、信息缺失、保守降级 → Warning（Approximate/Partial 绝不可伪装 Complete，Validator 只报告不静默修复）；状态转译、取消等仅记录 → Info。致命内部一致性错误走 `RecoveryError`（`recovery::error`，经 `From` 到 `EngineError`，映射见本节末段）。诊断定位字段分离：`method`（`Class.name:descriptor`）/ `ast_node` / `bytecode_offset`，另携 `status`（状态审计）与 `source_code`（上游码追溯）。
+
+`RecoveryStage` 十一阶段 tag：`adapt` `expr` `stmt` `ctrl` `exc` `var` `ast` `gen` `qual` `orch` `can`。`CV-RCV-MDL-*` 不属管线阶段（模型一致性，JRX-M4-002 §15），其 stage 按类别归口：Identity/Type/Declaration/Provenance/Uncertainty→`adapt`，Expression→`expr`，Statement→`stmt`，Scope/Control→`ctrl`。
+
+上游（M1 CV-VAL-*、M2 CV-SEM-*、M3 CV-ANL-*）发现经 `translate_diagnostic` 进入恢复轨道时**保留原始编码**于 `code` 与 `source_code`（契约 §8，M4 不得私改上游码语义），因此这些码不在本表重复分配。
+
+`启用` 列标注首个实际产出该码的 M4 提交；`预留` 表示编码位已冻结分配、当前无产出点（M4 后续提交接入，不另起新码）。
+
+| 编码 | 含义 | 启用 |
+|---|---|---|
+| CV-RCV-ADAPT-001 | 恢复所需 M3 产物缺失 | M4-A |
+| CV-RCV-ADAPT-002 | M3 分析方法失败，拒绝恢复方法体 | M4-A |
+| CV-RCV-ADAPT-003 | M3 报告不支持语义，方法体整体降级 | M4-A |
+| CV-RCV-ADAPT-004 | 类型结论低于 exact 置信度（输出不确定性注释） | 预留（M4-F/M4-H） |
+| CV-RCV-ADAPT-005 | 上游发现/M3 状态已转译进恢复轨道 | M4-A |
+| CV-RCV-ADAPT-006 | 泛型签名文本无法静态解析（原文保留） | M4-A |
+| CV-RCV-ADAPT-007 | 内部类/nest 成员归属证据不一致 | M4-A |
+| CV-RCV-ADAPT-008 | 恢复输入非法或元数据自相矛盾 | M4-A |
+| CV-RCV-EXPR-001 | 该值的表达式图无法构建 | M4-B |
+| CV-RCV-EXPR-002 | 表达式深度预算耗尽 | M4-B |
+| CV-RCV-EXPR-003 | 检测到表达式环，恢复停止 | M4-B |
+| CV-RCV-EXPR-004 | 为保持求值语义拒绝内联 | M4-B |
+| CV-RCV-EXPR-005 | 保守插入括号 | M4-B |
+| CV-RCV-EXPR-006 | 类型转换按近似恢复 | M4-B |
+| CV-RCV-EXPR-007 | 字符串拼接模式未识别 | M4-B |
+| CV-RCV-EXPR-008 | lambda/方法引用模式未识别 | M4-B |
+| CV-RCV-EXPR-009 | 未知 invokedynamic 调用点保留动态表示 | M4-B |
+| CV-RCV-EXPR-010 | 存在副作用，拒绝恢复条件表达式 | M4-B |
+| CV-RCV-STMT-001 | IR 序列无法转换为语句 | M4-C |
+| CV-RCV-STMT-002 | 语句顺序无法确立 | M4-C |
+| CV-RCV-STMT-003 | 复合赋值不可证明安全 | M4-C |
+| CV-RCV-STMT-004 | 声明放置被推迟或降级 | M4-C |
+| CV-RCV-STMT-005 | 按策略保留合成语句 | M4-C |
+| CV-RCV-STMT-006 | 语句数量预算耗尽 | M4-C |
+| CV-RCV-STMT-007 | 规范化规则前置条件不满足 | M4-C |
+| CV-RCV-STMT-008 | 拒绝删除不可达/悬空语句 | M4-C |
+| CV-RCV-CTRL-001 | 区域无法结构化 | M4-D |
+| CV-RCV-CTRL-002 | 不可归约区域以标签降级 | M4-D |
+| CV-RCV-CTRL-003 | 不可归约区域保留非结构形态 | M4-D |
+| CV-RCV-CTRL-004 | 循环形态降级为较弱构造 | M4-D |
+| CV-RCV-CTRL-005 | switch 分组无法重建 | M4-D |
+| CV-RCV-CTRL-006 | break/continue 目标需要标签 | M4-D |
+| CV-RCV-CTRL-007 | break/continue 目标无法解析 | M4-D |
+| CV-RCV-CTRL-008 | 短路条件模式未识别 | M4-D |
+| CV-RCV-CTRL-009 | Edge Coverage 存在未归属 CFG 边 | M4-D |
+| CV-RCV-CTRL-010 | Region 深度预算耗尽 | M4-D |
+| CV-RCV-CTRL-011 | Region 数量预算耗尽 | M4-D |
+| CV-RCV-EXC-001 | 保护区间无法关联 handler | M4-E |
+| CV-RCV-EXC-002 | handler 顺序为近似 | M4-E |
+| CV-RCV-EXC-003 | finally 清理仅近似合并 | M4-E |
+| CV-RCV-EXC-004 | finally 清理保留为显式重复结构 | M4-E |
+| CV-RCV-EXC-005 | try-with-resources 模式未识别 | M4-E |
+| CV-RCV-EXC-006 | 抑制（addSuppressed）语义不可证 | M4-E |
+| CV-RCV-EXC-007 | synchronized 非全退出路径可证 | M4-E |
+| CV-RCV-EXC-008 | legacy jsr 型 finally 不支持 | M4-E |
+| CV-RCV-EXC-009 | 异常变量绑定未解析 | M4-E |
+| CV-RCV-EXC-010 | 重抛与包装抛出不可区分 | M4-E |
+| CV-RCV-EXC-011 | handler 区域数量预算耗尽 | M4-E |
+| CV-RCV-EXC-012 | 异常结构校验失败 | M4-E |
+| CV-RCV-VAR-001 | 变量身份无法确立 | M4-F |
+| CV-RCV-VAR-002 | 槽生命周期跨区域歧义 | M4-F |
+| CV-RCV-VAR-003 | 变量名确定性合成 | M4-F |
+| CV-RCV-VAR-004 | 变量名冲突已消解 | M4-F |
+| CV-RCV-VAR-005 | 变量类型保持 Unknown（不猜测） | M4-F |
+| CV-RCV-VAR-006 | Scope 边界近似 | M4-F |
+| CV-RCV-VAR-007 | 声明放置近似 | M4-F |
+| CV-RCV-VAR-008 | definite assignment 不可证 | M4-F |
+| CV-RCV-VAR-009 | 参数名恢复降级 | M4-F |
+| CV-RCV-VAR-010 | 调试元数据与分析事实冲突 | M4-F |
+| CV-RCV-VAR-011 | 变量引用超出任何可恢复 scope | M4-F |
+| CV-RCV-AST-001 | 语义节点无法以 AST 表示 | M4-G |
+| CV-RCV-AST-002 | AST 引用完整性违反 | M4-G |
+| CV-RCV-AST-003 | AST 节点预算耗尽 | M4-G |
+| CV-RCV-AST-004 | AST 不变量违反 | M4-A（仅 `RecoveryError`）/ M4-G |
+| CV-RCV-AST-005 | 特性对选定目标版本非法 | M4-G |
+| CV-RCV-AST-006 | Scope 绑定无法附加到节点 | M4-G |
+| CV-RCV-AST-007 | provenance 多对多约束违反 | M4-G |
+| CV-RCV-GEN-001 | 单单元源码生成失败 | M4-H |
+| CV-RCV-GEN-002 | 输出行数预算耗尽 | M4-H |
+| CV-RCV-GEN-003 | import 解析降级（通配或限定名） | M4-H |
+| CV-RCV-GEN-004 | 生成源码命名冲突 | M4-H |
+| CV-RCV-GEN-005 | Partial 策略应用于失败成员 | M4-H |
+| CV-RCV-GEN-006 | 目标版本门禁生效，语法降级 | M4-H |
+| CV-RCV-GEN-007 | 生成源码映射条目缺失 | M4-H |
+| CV-RCV-QUAL-001 | 质量维度不可评价（记 None，不作 0 分） | M4-I |
+| CV-RCV-QUAL-002 | Semantic Gate 违反（已证语义错误） | M4-I |
+| CV-RCV-QUAL-003 | 质量证据不完整 | M4-I |
+| CV-RCV-QUAL-004 | 结构保真度低于接受阈值 | M4-I |
+| CV-RCV-QUAL-005 | 可编译性验证失败或不可用 | M4-I |
+| CV-RCV-ORCH-001 | 恢复阶段依赖未满足 | M4-J |
+| CV-RCV-ORCH-002 | 结果聚合规则违反 | M4-J |
+| CV-RCV-ORCH-003 | 单方法失败已隔离于类结果 | M4-J |
+| CV-RCV-ORCH-004 | 请求范围内无可恢复对象 | M4-J |
+| CV-RCV-ORCH-005 | 任务状态迁移非法 | M4-J |
+| CV-RCV-RES-001 | 恢复资源预算耗尽（保留 Partial） | M4-A（仅 `RecoveryError`）/ M4-B…M4-J |
+| CV-RCV-CAN-001 | 阶段边界取消 | M4-A |
+| CV-RCV-INT-001 | 内部一致性错误（绝不应触发） | M4-A（仅 `RecoveryError`） |
+| CV-RCV-MDL-001 | 模型 Identity 完整性违反 | M4-A |
+| CV-RCV-MDL-002 | 模型 Type 完整性违反 | M4-A |
+| CV-RCV-MDL-003 | 模型 Declaration 完整性违反 | M4-A |
+| CV-RCV-MDL-004 | 模型 Expression 完整性违反 | M4-A |
+| CV-RCV-MDL-005 | 模型 Statement 完整性违反 | M4-A |
+| CV-RCV-MDL-006 | 模型 Scope 完整性违反 | M4-A |
+| CV-RCV-MDL-007 | 模型 Control 完整性违反 | M4-A |
+| CV-RCV-MDL-008 | 模型 provenance 信息缺失 | M4-A |
+| CV-RCV-MDL-009 | 不确定性未向父节点传播 | M4-A |
+
+RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、ResourceLimitExceeded→RES-001、Cancelled→CAN-001、Unsupported→ADAPT-003、InvariantViolation→AST-004、ArtifactMissing→ADAPT-001、Internal→INT-001）。
+
 ## Application（classveil-application）
 
 | 编码 | 变体 | 含义 |
