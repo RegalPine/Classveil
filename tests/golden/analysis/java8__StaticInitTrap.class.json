@@ -1,0 +1,1950 @@
+{
+  "class": "StaticInitTrap",
+  "methods": [
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 5,
+            "id": 0,
+            "instruction_range": [
+              0,
+              3
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 4,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 5,
+            "id": 1,
+            "instruction_range": [
+              3,
+              3
+            ],
+            "kind": "Exit",
+            "start_offset": 5,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 5,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 5,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          }
+        ],
+        "entry": 0,
+        "exit": 1,
+        "pred": [
+          [],
+          [
+            0
+          ]
+        ],
+        "reachable": [
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 2,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0
+          },
+          "rpo": [
+            0,
+            1
+          ]
+        },
+        "frontier_all": {},
+        "frontier_normal": {}
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "StaticInitTrap.<init>:()V",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1,
+              2
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": null
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  0
+                ],
+                "kind": "Special",
+                "site": {
+                  "name": "<init>",
+                  "owner": "java/lang/Object",
+                  "parameters": [],
+                  "return_type": null
+                }
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 1,
+              "instruction_index": 1
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "unknown": 2
+        },
+        "iterations": 2,
+        "per_value": [],
+        "unresolved": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 4,
+            "id": 0,
+            "instruction_range": [
+              0,
+              2
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 3,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 4,
+            "id": 1,
+            "instruction_range": [
+              2,
+              2
+            ],
+            "kind": "Exit",
+            "start_offset": 4,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 4,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 4,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          }
+        ],
+        "entry": 0,
+        "exit": 1,
+        "pred": [
+          [],
+          [
+            0
+          ]
+        ],
+        "reachable": [
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 2,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Operation": [
+              0,
+              0
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 0
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0
+          },
+          "rpo": [
+            0,
+            1
+          ]
+        },
+        "frontier_all": {},
+        "frontier_normal": {}
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "StaticInitTrap.loaded:()Ljava/lang/Class;",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              0
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": 0
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "Field": {
+                "access": {
+                  "name": "LOADED",
+                  "owner": "StaticInitTrap",
+                  "value_type": {
+                    "Object": {
+                      "class_type": {
+                        "Class": "java/lang/Class"
+                      }
+                    }
+                  }
+                },
+                "inputs": [],
+                "kind": "GetStatic"
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/Class"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 1
+        },
+        "iterations": 2,
+        "per_value": [
+          [
+            0,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": {
+                "Object": {
+                  "class_type": {
+                    "Class": "java/lang/Class"
+                  }
+                }
+              }
+            }
+          ]
+        ],
+        "unresolved": []
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 4,
+            "id": 0,
+            "instruction_range": [
+              0,
+              2
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 3,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 4,
+            "id": 1,
+            "instruction_range": [
+              2,
+              2
+            ],
+            "kind": "Exit",
+            "start_offset": 4,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 4,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 4,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          }
+        ],
+        "entry": 0,
+        "exit": 1,
+        "pred": [
+          [],
+          [
+            0
+          ]
+        ],
+        "reachable": [
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 2,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Operation": [
+              0,
+              0
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 0
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0
+          },
+          "rpo": [
+            0,
+            1
+          ]
+        },
+        "frontier_all": {},
+        "frontier_normal": {}
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "StaticInitTrap.mark:()I",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              0
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": 0
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "Field": {
+                "access": {
+                  "name": "MARK",
+                  "owner": "StaticInitTrap",
+                  "value_type": "Integer"
+                },
+                "inputs": [],
+                "kind": "GetStatic"
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 1
+        },
+        "iterations": 2,
+        "per_value": [
+          [
+            0,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ]
+        ],
+        "unresolved": []
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 6,
+            "id": 0,
+            "instruction_range": [
+              0,
+              3
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 5,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 9,
+            "id": 1,
+            "instruction_range": [
+              3,
+              4
+            ],
+            "kind": "Normal",
+            "start_offset": 6,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 6,
+              "kind": "Goto",
+              "target": 12
+            }
+          },
+          {
+            "end_offset": 12,
+            "id": 2,
+            "instruction_range": [
+              4,
+              7
+            ],
+            "kind": "Handler",
+            "start_offset": 9,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 11,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 20,
+            "id": 3,
+            "instruction_range": [
+              7,
+              11
+            ],
+            "kind": "Normal",
+            "start_offset": 12,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 17,
+              "kind": "ConditionalBranch",
+              "target": 24
+            }
+          },
+          {
+            "end_offset": 24,
+            "id": 4,
+            "instruction_range": [
+              11,
+              13
+            ],
+            "kind": "Normal",
+            "start_offset": 20,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 21,
+              "kind": "Goto",
+              "target": 25
+            }
+          },
+          {
+            "end_offset": 25,
+            "id": 5,
+            "instruction_range": [
+              13,
+              14
+            ],
+            "kind": "Normal",
+            "start_offset": 24,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 24,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 29,
+            "id": 6,
+            "instruction_range": [
+              14,
+              16
+            ],
+            "kind": "Normal",
+            "start_offset": 25,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 28,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 29,
+            "id": 7,
+            "instruction_range": [
+              16,
+              16
+            ],
+            "kind": "Exit",
+            "start_offset": 29,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 29,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 29,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          },
+          {
+            "id": 1,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 1,
+            "target": 3
+          },
+          {
+            "id": 2,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 2,
+            "target": 3
+          },
+          {
+            "id": 3,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 3,
+            "target": 4
+          },
+          {
+            "id": 4,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 3,
+            "target": 5
+          },
+          {
+            "id": 5,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 4,
+            "target": 6
+          },
+          {
+            "id": 6,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 5,
+            "target": 6
+          },
+          {
+            "id": 7,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 6,
+            "target": 7
+          },
+          {
+            "id": 8,
+            "kind": {
+              "Exceptional": {
+                "catch_type": 6,
+                "guard_end": 6,
+                "guard_start": 0,
+                "handler_index": 0
+              }
+            },
+            "source": 0,
+            "target": 2
+          }
+        ],
+        "entry": 0,
+        "exit": 7,
+        "pred": [
+          [],
+          [
+            0
+          ],
+          [
+            8
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            3
+          ],
+          [
+            4
+          ],
+          [
+            5,
+            6
+          ],
+          [
+            7
+          ]
+        ],
+        "reachable": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0,
+            8
+          ],
+          [
+            1
+          ],
+          [
+            2
+          ],
+          [
+            3,
+            4
+          ],
+          [
+            5
+          ],
+          [
+            6
+          ],
+          [
+            7
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 8,
+        "per_block": [
+          [
+            0,
+            [
+              2
+            ]
+          ],
+          [
+            1,
+            [
+              2
+            ]
+          ],
+          [
+            2,
+            [
+              4,
+              6
+            ]
+          ],
+          [
+            3,
+            [
+              2,
+              4,
+              6
+            ]
+          ],
+          [
+            4,
+            [
+              2,
+              4,
+              6
+            ]
+          ],
+          [
+            5,
+            [
+              2,
+              4,
+              6
+            ]
+          ],
+          [
+            6,
+            [
+              2,
+              4,
+              6
+            ]
+          ],
+          [
+            7,
+            [
+              2,
+              4,
+              6
+            ]
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Operation": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "10": {
+            "Operation": [
+              3,
+              10
+            ]
+          },
+          "11": {
+            "Operation": [
+              3,
+              11
+            ]
+          },
+          "12": {
+            "Operation": [
+              4,
+              12
+            ]
+          },
+          "13": {
+            "Operation": [
+              5,
+              13
+            ]
+          },
+          "14": {
+            "Incoming": [
+              6,
+              14
+            ]
+          },
+          "15": {
+            "Operation": [
+              6,
+              15
+            ]
+          },
+          "16": {
+            "Phi": [
+              3,
+              16
+            ]
+          },
+          "17": {
+            "Phi": [
+              6,
+              17
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          },
+          "3": {
+            "Incoming": [
+              2,
+              3
+            ]
+          },
+          "4": {
+            "Operation": [
+              2,
+              4
+            ]
+          },
+          "5": {
+            "Operation": [
+              2,
+              5
+            ]
+          },
+          "6": {
+            "Operation": [
+              2,
+              6
+            ]
+          },
+          "7": {
+            "Incoming": [
+              3,
+              7
+            ]
+          },
+          "8": {
+            "Operation": [
+              3,
+              8
+            ]
+          },
+          "9": {
+            "Operation": [
+              3,
+              9
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1,
+          "1": 2,
+          "12": 1,
+          "13": 1,
+          "16": 2,
+          "17": 1,
+          "3": 1,
+          "5": 2
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 1
+            }
+          ],
+          "1": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            },
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 16
+            }
+          ],
+          "12": [
+            {
+              "block": 6,
+              "operand": 0,
+              "user": 17
+            }
+          ],
+          "13": [
+            {
+              "block": 6,
+              "operand": 1,
+              "user": 17
+            }
+          ],
+          "16": [
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 9
+            },
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 11
+            }
+          ],
+          "17": [
+            {
+              "block": 6,
+              "operand": 0,
+              "user": 15
+            }
+          ],
+          "3": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 4
+            }
+          ],
+          "5": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 6
+            },
+            {
+              "block": 3,
+              "operand": 1,
+              "user": 16
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1,
+              2,
+              3
+            ],
+            "3": [
+              4,
+              5,
+              6
+            ],
+            "6": [
+              7
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 3,
+            "5": 3,
+            "6": 3,
+            "7": 6
+          },
+          "rpo": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ]
+        },
+        "frontier_all": {
+          "1": [
+            3
+          ],
+          "2": [
+            3
+          ],
+          "4": [
+            6
+          ],
+          "5": [
+            6
+          ]
+        },
+        "frontier_normal": {
+          "1": [
+            3
+          ],
+          "2": [
+            3
+          ],
+          "4": [
+            6
+          ],
+          "5": [
+            6
+          ]
+        }
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "StaticInitTrap.<clinit>:()V",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              0,
+              1,
+              2
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 1,
+            "operations": [],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 3
+              }
+            }
+          },
+          {
+            "id": 2,
+            "operations": [
+              4,
+              5,
+              6
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 3,
+            "operations": [
+              8,
+              9,
+              10,
+              11
+            ],
+            "phis": [
+              16
+            ],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 4,
+            "operations": [
+              12
+            ],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 6
+              }
+            }
+          },
+          {
+            "id": 5,
+            "operations": [
+              13
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 6,
+            "operations": [
+              15
+            ],
+            "phis": [
+              17
+            ],
+            "terminator": {
+              "Return": {
+                "value": null
+              }
+            }
+          }
+        ],
+        "phi_index": [
+          [
+            3,
+            {
+              "Local": 0
+            },
+            16
+          ],
+          [
+            6,
+            {
+              "Stack": 0
+            },
+            17
+          ]
+        ],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "Constant": {
+                "Reference": 4
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/String"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  0
+                ],
+                "kind": "Static",
+                "site": {
+                  "name": "forName",
+                  "owner": "java/lang/Class",
+                  "parameters": [
+                    {
+                      "Object": {
+                        "class_type": {
+                          "Class": "java/lang/String"
+                        }
+                      }
+                    }
+                  ],
+                  "return_type": {
+                    "Object": {
+                      "class_type": {
+                        "Class": "java/lang/Class"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/Class"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 2,
+              "instruction_index": 1
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "LocalStore": {
+                "index": 0,
+                "value": 1
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 5,
+              "instruction_index": 2
+            }
+          },
+          {
+            "id": 3,
+            "operation": {
+              "ExceptionFlow": {
+                "catch_type": {
+                  "Object": {
+                    "class_type": {
+                      "Class": "java/lang/ClassNotFoundException"
+                    }
+                  }
+                },
+                "handler_param": true
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/ClassNotFoundException"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 9,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 4,
+            "operation": {
+              "LocalStore": {
+                "index": 1,
+                "value": 3
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 9,
+              "instruction_index": 4
+            }
+          },
+          {
+            "id": 5,
+            "operation": {
+              "Constant": "Null"
+            },
+            "result_type": "Null",
+            "source": {
+              "bytecode_offset": 10,
+              "instruction_index": 5
+            }
+          },
+          {
+            "id": 6,
+            "operation": {
+              "LocalStore": {
+                "index": 0,
+                "value": 5
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 11,
+              "instruction_index": 6
+            }
+          },
+          {
+            "id": 7,
+            "operation": {
+              "BlockParam": {
+                "block": 3,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/Class"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 12,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 8,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/Class"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 12,
+              "instruction_index": 7
+            }
+          },
+          {
+            "id": 9,
+            "operation": {
+              "Field": {
+                "access": {
+                  "name": "LOADED",
+                  "owner": "StaticInitTrap",
+                  "value_type": {
+                    "Object": {
+                      "class_type": {
+                        "Class": "java/lang/Class"
+                      }
+                    }
+                  }
+                },
+                "inputs": [
+                  16
+                ],
+                "kind": "PutStatic"
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 13,
+              "instruction_index": 8
+            }
+          },
+          {
+            "id": 10,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": {
+              "Object": {
+                "class_type": {
+                  "Class": "java/lang/Class"
+                }
+              }
+            },
+            "source": {
+              "bytecode_offset": 16,
+              "instruction_index": 9
+            }
+          },
+          {
+            "id": 11,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  16
+                ],
+                "mnemonic": "ifnonnull",
+                "opcode": 199,
+                "outputs": []
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 17,
+              "instruction_index": 10
+            }
+          },
+          {
+            "id": 12,
+            "operation": {
+              "Constant": {
+                "Int": -1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 20,
+              "instruction_index": 11
+            }
+          },
+          {
+            "id": 13,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 24,
+              "instruction_index": 13
+            }
+          },
+          {
+            "id": 14,
+            "operation": {
+              "BlockParam": {
+                "block": 6,
+                "which": {
+                  "Stack": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 25,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 15,
+            "operation": {
+              "Field": {
+                "access": {
+                  "name": "MARK",
+                  "owner": "StaticInitTrap",
+                  "value_type": "Integer"
+                },
+                "inputs": [
+                  17
+                ],
+                "kind": "PutStatic"
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 25,
+              "instruction_index": 14
+            }
+          },
+          {
+            "id": 16,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    1,
+                    1
+                  ],
+                  [
+                    2,
+                    5
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          },
+          {
+            "id": 17,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    4,
+                    12
+                  ],
+                  [
+                    5,
+                    13
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "conservative": 1,
+          "exact": 4,
+          "inferred": 1,
+          "strong": 1,
+          "unknown": 8
+        },
+        "iterations": 8,
+        "per_value": [
+          [
+            0,
+            {
+              "confidence": "Conservative",
+              "provenance": [
+                "Descriptor",
+                "HierarchyGap"
+              ],
+              "ty": {
+                "Object": {
+                  "class_type": {
+                    "Class": "java/lang/Object"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            1,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": {
+                "Object": {
+                  "class_type": {
+                    "Class": "java/lang/Class"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            5,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Null"
+            }
+          ],
+          [
+            12,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            13,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            16,
+            {
+              "confidence": "Inferred",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": {
+                "Object": {
+                  "class_type": {
+                    "Class": "java/lang/Class"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            17,
+            {
+              "confidence": "Strong",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ]
+        ],
+        "unresolved": [
+          2,
+          4,
+          6,
+          8,
+          9,
+          10,
+          11,
+          15
+        ]
+      }
+    }
+  ],
+  "sample": "java8/StaticInitTrap.class",
+  "status": "Complete"
+}

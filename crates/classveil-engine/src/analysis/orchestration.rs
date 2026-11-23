@@ -341,6 +341,7 @@ impl<'o> Runner<'o> {
         };
         let post = compute_post_dominance(&cfg);
         self.post_status = post.status;
+        self.diagnostics.extend(post.diagnostics.clone());
         if self.post_status == AnalysisStatus::Unknown
             && let Some(last) = self.stages.last_mut()
         {
@@ -356,9 +357,9 @@ impl<'o> Runner<'o> {
         }
         let loops_outcome = analyze_loops(&cfg, &self.dominance.as_ref().unwrap().dominators);
         self.record(AnalysisStage::Loop, loops_outcome.status);
+        self.diagnostics.extend(loops_outcome.diagnostics.clone());
         self.loops = loops_outcome.result.clone();
         if loops_outcome.status == AnalysisStatus::Failed {
-            self.record(AnalysisStage::Loop, AnalysisStatus::Failed);
             self.skip_from(4, downstream_status(semantic_unsupported));
             return;
         }
@@ -370,8 +371,8 @@ impl<'o> Runner<'o> {
         }
         let lifted = lift_method(&input, &cfg, limits);
         self.record(AnalysisStage::Lifting, lifted.status);
+        self.diagnostics.extend(lifted.diagnostics.clone());
         let Some(ir) = lifted.result.clone() else {
-            self.record(AnalysisStage::Lifting, lifted.status);
             self.skip_from(5, downstream_failure(lifted.status));
             return;
         };
@@ -380,6 +381,7 @@ impl<'o> Runner<'o> {
         // -- Stage 5: SSA --
         let ssa_outcome = to_ssa(&ir, &self.dominance.as_ref().unwrap().dominators);
         self.record(AnalysisStage::Ssa, ssa_outcome.status);
+        self.diagnostics.extend(ssa_outcome.diagnostics.clone());
         let Some(ssa) = ssa_outcome.result.clone() else {
             self.skip_from(6, downstream_failure(ssa_outcome.status));
             return;
@@ -419,6 +421,7 @@ impl<'o> Runner<'o> {
         let propagated =
             TypePropagator::propagate(&cfg, &ssa, hierarchy_ref, limits, &self.options.cancel);
         self.record(AnalysisStage::TypeAnalysis, propagated.status);
+        self.diagnostics.extend(propagated.diagnostics.clone());
         self.types = propagated.result.clone();
     }
 

@@ -880,9 +880,11 @@ impl Lifter<'_> {
             }
             0xac..=0xb1 => {
                 let requirement = match opcode {
+                    // JVMS 6.5: 0xac ireturn, 0xad lreturn, 0xae freturn,
+                    // 0xaf dreturn, 0xb0 areturn, 0xb1 return.
                     0xac => Some(StackInput::Exact(VerificationType::Integer)),
-                    0xad => Some(StackInput::Exact(VerificationType::Float)),
-                    0xae => Some(StackInput::Exact(VerificationType::Long)),
+                    0xad => Some(StackInput::Exact(VerificationType::Long)),
+                    0xae => Some(StackInput::Exact(VerificationType::Float)),
                     0xaf => Some(StackInput::Exact(VerificationType::Double)),
                     0xb0 => Some(match &descriptor.return_type {
                         ReturnType::Field(field) => {
@@ -900,9 +902,12 @@ impl Lifter<'_> {
                     Some(requirement) => match self.pop_one(&requirement, stack) {
                         Some(value) => Some(value.id),
                         None => {
-                            return Step::Unsupported(
-                                "return without the declared type on stack".into(),
-                            );
+                            let found = stack
+                                .last()
+                                .map_or("empty".to_string(), |top| format!("{:?}", top.ty));
+                            return Step::Unsupported(format!(
+                                "return without the declared type on stack (found {found})"
+                            ));
                         }
                     },
                 };

@@ -1,0 +1,1811 @@
+{
+  "class": "LoopNested",
+  "methods": [
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 5,
+            "id": 0,
+            "instruction_range": [
+              0,
+              3
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 4,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 5,
+            "id": 1,
+            "instruction_range": [
+              3,
+              3
+            ],
+            "kind": "Exit",
+            "start_offset": 5,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 5,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 5,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          }
+        ],
+        "entry": 0,
+        "exit": 1,
+        "pred": [
+          [],
+          [
+            0
+          ]
+        ],
+        "reachable": [
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 2,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0
+          },
+          "rpo": [
+            0,
+            1
+          ]
+        },
+        "frontier_all": {},
+        "frontier_normal": {}
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "LoopNested.<init>:()V",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1,
+              2
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": null
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  0
+                ],
+                "kind": "Special",
+                "site": {
+                  "name": "<init>",
+                  "owner": "java/lang/Object",
+                  "parameters": [],
+                  "return_type": null
+                }
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 1,
+              "instruction_index": 1
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "unknown": 2
+        },
+        "iterations": 2,
+        "per_value": [],
+        "unresolved": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 4,
+            "id": 0,
+            "instruction_range": [
+              0,
+              4
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 3,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 9,
+            "id": 1,
+            "instruction_range": [
+              4,
+              7
+            ],
+            "kind": "Normal",
+            "start_offset": 4,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 6,
+              "kind": "ConditionalBranch",
+              "target": 44
+            }
+          },
+          {
+            "end_offset": 12,
+            "id": 2,
+            "instruction_range": [
+              7,
+              9
+            ],
+            "kind": "Normal",
+            "start_offset": 9,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 10,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 18,
+            "id": 3,
+            "instruction_range": [
+              9,
+              12
+            ],
+            "kind": "Normal",
+            "start_offset": 12,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 15,
+              "kind": "ConditionalBranch",
+              "target": 38
+            }
+          },
+          {
+            "end_offset": 26,
+            "id": 4,
+            "instruction_range": [
+              12,
+              17
+            ],
+            "kind": "Normal",
+            "start_offset": 18,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 23,
+              "kind": "ConditionalBranch",
+              "target": 29
+            }
+          },
+          {
+            "end_offset": 29,
+            "id": 5,
+            "instruction_range": [
+              17,
+              18
+            ],
+            "kind": "Normal",
+            "start_offset": 26,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 26,
+              "kind": "Goto",
+              "target": 38
+            }
+          },
+          {
+            "end_offset": 38,
+            "id": 6,
+            "instruction_range": [
+              18,
+              21
+            ],
+            "kind": "Normal",
+            "start_offset": 29,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 35,
+              "kind": "Goto",
+              "target": 12
+            }
+          },
+          {
+            "end_offset": 44,
+            "id": 7,
+            "instruction_range": [
+              21,
+              23
+            ],
+            "kind": "Normal",
+            "start_offset": 38,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 41,
+              "kind": "Goto",
+              "target": 4
+            }
+          },
+          {
+            "end_offset": 46,
+            "id": 8,
+            "instruction_range": [
+              23,
+              25
+            ],
+            "kind": "Normal",
+            "start_offset": 44,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 45,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 46,
+            "id": 9,
+            "instruction_range": [
+              25,
+              25
+            ],
+            "kind": "Exit",
+            "start_offset": 46,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 46,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 46,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          },
+          {
+            "id": 1,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 1,
+            "target": 2
+          },
+          {
+            "id": 2,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 1,
+            "target": 8
+          },
+          {
+            "id": 3,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 2,
+            "target": 3
+          },
+          {
+            "id": 4,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 3,
+            "target": 4
+          },
+          {
+            "id": 5,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 3,
+            "target": 7
+          },
+          {
+            "id": 6,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 4,
+            "target": 5
+          },
+          {
+            "id": 7,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 4,
+            "target": 6
+          },
+          {
+            "id": 8,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 5,
+            "target": 7
+          },
+          {
+            "id": 9,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 6,
+            "target": 3
+          },
+          {
+            "id": 10,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 7,
+            "target": 1
+          },
+          {
+            "id": 11,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 8,
+            "target": 9
+          }
+        ],
+        "entry": 0,
+        "exit": 9,
+        "pred": [
+          [],
+          [
+            0,
+            10
+          ],
+          [
+            1
+          ],
+          [
+            3,
+            9
+          ],
+          [
+            4
+          ],
+          [
+            6
+          ],
+          [
+            7
+          ],
+          [
+            5,
+            8
+          ],
+          [
+            2
+          ],
+          [
+            11
+          ]
+        ],
+        "reachable": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            3
+          ],
+          [
+            4,
+            5
+          ],
+          [
+            6,
+            7
+          ],
+          [
+            8
+          ],
+          [
+            9
+          ],
+          [
+            10
+          ],
+          [
+            11
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 32,
+        "per_block": [
+          [
+            0,
+            [
+              3,
+              5
+            ]
+          ],
+          [
+            1,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            2,
+            [
+              3,
+              5,
+              9,
+              16,
+              18
+            ]
+          ],
+          [
+            3,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            4,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            5,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            6,
+            [
+              5,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            7,
+            [
+              3,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            8,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ],
+          [
+            9,
+            [
+              3,
+              5,
+              9,
+              16,
+              17,
+              18
+            ]
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Incoming": [
+              0,
+              1
+            ]
+          },
+          "10": {
+            "Operation": [
+              3,
+              10
+            ]
+          },
+          "11": {
+            "Operation": [
+              3,
+              11
+            ]
+          },
+          "12": {
+            "Operation": [
+              4,
+              12
+            ]
+          },
+          "13": {
+            "Operation": [
+              4,
+              13
+            ]
+          },
+          "14": {
+            "Operation": [
+              4,
+              14
+            ]
+          },
+          "15": {
+            "Operation": [
+              4,
+              15
+            ]
+          },
+          "16": {
+            "Operation": [
+              6,
+              16
+            ]
+          },
+          "17": {
+            "Operation": [
+              6,
+              17
+            ]
+          },
+          "18": {
+            "Operation": [
+              7,
+              18
+            ]
+          },
+          "19": {
+            "Operation": [
+              8,
+              19
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          },
+          "20": {
+            "Phi": [
+              1,
+              20
+            ]
+          },
+          "21": {
+            "Phi": [
+              3,
+              21
+            ]
+          },
+          "22": {
+            "Phi": [
+              3,
+              22
+            ]
+          },
+          "3": {
+            "Operation": [
+              0,
+              3
+            ]
+          },
+          "4": {
+            "Operation": [
+              0,
+              4
+            ]
+          },
+          "5": {
+            "Operation": [
+              0,
+              5
+            ]
+          },
+          "6": {
+            "Operation": [
+              1,
+              6
+            ]
+          },
+          "7": {
+            "Operation": [
+              1,
+              7
+            ]
+          },
+          "8": {
+            "Operation": [
+              2,
+              8
+            ]
+          },
+          "9": {
+            "Operation": [
+              2,
+              9
+            ]
+          }
+        },
+        "use_count": {
+          "0": 2,
+          "1": 1,
+          "14": 1,
+          "16": 1,
+          "17": 1,
+          "18": 1,
+          "2": 1,
+          "20": 9,
+          "21": 3,
+          "22": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 1,
+              "operand": 1,
+              "user": 7
+            },
+            {
+              "block": 3,
+              "operand": 1,
+              "user": 11
+            }
+          ],
+          "1": [
+            {
+              "block": 4,
+              "operand": 1,
+              "user": 15
+            }
+          ],
+          "14": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 15
+            }
+          ],
+          "16": [
+            {
+              "block": 3,
+              "operand": 1,
+              "user": 21
+            }
+          ],
+          "17": [
+            {
+              "block": 3,
+              "operand": 1,
+              "user": 22
+            }
+          ],
+          "18": [
+            {
+              "block": 1,
+              "operand": 1,
+              "user": 20
+            }
+          ],
+          "2": [
+            {
+              "block": 8,
+              "operand": 0,
+              "user": 19
+            }
+          ],
+          "20": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 5
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 7
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 20
+            },
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 9
+            },
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 22
+            },
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 14
+            },
+            {
+              "block": 4,
+              "operand": 1,
+              "user": 14
+            },
+            {
+              "block": 6,
+              "operand": 0,
+              "user": 17
+            },
+            {
+              "block": 7,
+              "operand": 0,
+              "user": 18
+            }
+          ],
+          "21": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 3
+            },
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 21
+            },
+            {
+              "block": 6,
+              "operand": 0,
+              "user": 16
+            }
+          ],
+          "22": [
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 11
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ],
+            "1": [
+              2,
+              8
+            ],
+            "2": [
+              3
+            ],
+            "3": [
+              4,
+              7
+            ],
+            "4": [
+              5,
+              6
+            ],
+            "8": [
+              9
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0,
+            "2": 1,
+            "3": 2,
+            "4": 3,
+            "5": 4,
+            "6": 4,
+            "7": 3,
+            "8": 1,
+            "9": 8
+          },
+          "rpo": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ]
+        },
+        "frontier_all": {
+          "1": [
+            1
+          ],
+          "2": [
+            1
+          ],
+          "3": [
+            1,
+            3
+          ],
+          "4": [
+            3,
+            7
+          ],
+          "5": [
+            7
+          ],
+          "6": [
+            3
+          ],
+          "7": [
+            1
+          ]
+        },
+        "frontier_normal": {
+          "1": [
+            1
+          ],
+          "2": [
+            1
+          ],
+          "3": [
+            1,
+            3
+          ],
+          "4": [
+            3,
+            7
+          ],
+          "5": [
+            7
+          ],
+          "6": [
+            3
+          ],
+          "7": [
+            1
+          ]
+        }
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [
+          {
+            "blocks": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "exits": [
+              8
+            ],
+            "head": 1,
+            "latches": [
+              7
+            ],
+            "loop_id": 0,
+            "multiple_entries": false,
+            "preheader": 0
+          },
+          {
+            "blocks": [
+              3,
+              4,
+              6
+            ],
+            "exits": [
+              5,
+              7
+            ],
+            "head": 3,
+            "latches": [
+              6
+            ],
+            "loop_id": 1,
+            "multiple_entries": false,
+            "preheader": 2
+          }
+        ],
+        "parents": {
+          "0": null,
+          "1": 0
+        }
+      },
+      "method": "LoopNested.pairCount:(II)I",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              2,
+              3,
+              4,
+              5
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 1,
+            "operations": [
+              6,
+              7
+            ],
+            "phis": [
+              20
+            ],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  20,
+                  0
+                ],
+                "fall_through": 2,
+                "target": 8
+              }
+            }
+          },
+          {
+            "id": 2,
+            "operations": [
+              8,
+              9
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 3,
+            "operations": [
+              10,
+              11
+            ],
+            "phis": [
+              21,
+              22
+            ],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  22,
+                  0
+                ],
+                "fall_through": 4,
+                "target": 7
+              }
+            }
+          },
+          {
+            "id": 4,
+            "operations": [
+              12,
+              13,
+              14,
+              15
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  14,
+                  1
+                ],
+                "fall_through": 5,
+                "target": 6
+              }
+            }
+          },
+          {
+            "id": 5,
+            "operations": [],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 7
+              }
+            }
+          },
+          {
+            "id": 6,
+            "operations": [
+              16,
+              17
+            ],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 3
+              }
+            }
+          },
+          {
+            "id": 7,
+            "operations": [
+              18
+            ],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 1
+              }
+            }
+          },
+          {
+            "id": 8,
+            "operations": [
+              19
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": 2
+              }
+            }
+          }
+        ],
+        "phi_index": [
+          [
+            1,
+            {
+              "Local": 3
+            },
+            20
+          ],
+          [
+            3,
+            {
+              "Local": 2
+            },
+            21
+          ],
+          [
+            3,
+            {
+              "Local": 4
+            },
+            22
+          ]
+        ],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 1
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "Constant": {
+                "Int": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 3,
+            "operation": {
+              "LocalStore": {
+                "index": 2,
+                "value": 21
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 1,
+              "instruction_index": 1
+            }
+          },
+          {
+            "id": 4,
+            "operation": {
+              "Constant": {
+                "Int": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 2,
+              "instruction_index": 2
+            }
+          },
+          {
+            "id": 5,
+            "operation": {
+              "LocalStore": {
+                "index": 3,
+                "value": 20
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 3,
+              "instruction_index": 3
+            }
+          },
+          {
+            "id": 6,
+            "operation": {
+              "LocalLoad": {
+                "index": 3
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 4,
+              "instruction_index": 4
+            }
+          },
+          {
+            "id": 7,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 5,
+              "instruction_index": 5
+            }
+          },
+          {
+            "id": 8,
+            "operation": {
+              "LocalLoad": {
+                "index": 3
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 9,
+              "instruction_index": 7
+            }
+          },
+          {
+            "id": 9,
+            "operation": {
+              "LocalStore": {
+                "index": 4,
+                "value": 20
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 10,
+              "instruction_index": 8
+            }
+          },
+          {
+            "id": 10,
+            "operation": {
+              "LocalLoad": {
+                "index": 4
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 12,
+              "instruction_index": 9
+            }
+          },
+          {
+            "id": 11,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 14,
+              "instruction_index": 10
+            }
+          },
+          {
+            "id": 12,
+            "operation": {
+              "LocalLoad": {
+                "index": 3
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 18,
+              "instruction_index": 12
+            }
+          },
+          {
+            "id": 13,
+            "operation": {
+              "LocalLoad": {
+                "index": 4
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 19,
+              "instruction_index": 13
+            }
+          },
+          {
+            "id": 14,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  20,
+                  20
+                ],
+                "mnemonic": "imul",
+                "opcode": 104,
+                "outputs": []
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 21,
+              "instruction_index": 14
+            }
+          },
+          {
+            "id": 15,
+            "operation": {
+              "LocalLoad": {
+                "index": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 22,
+              "instruction_index": 15
+            }
+          },
+          {
+            "id": 16,
+            "operation": {
+              "Increment": {
+                "current": 21,
+                "delta": 1,
+                "index": 2
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 29,
+              "instruction_index": 18
+            }
+          },
+          {
+            "id": 17,
+            "operation": {
+              "Increment": {
+                "current": 20,
+                "delta": 1,
+                "index": 4
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 32,
+              "instruction_index": 19
+            }
+          },
+          {
+            "id": 18,
+            "operation": {
+              "Increment": {
+                "current": 20,
+                "delta": 1,
+                "index": 3
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 38,
+              "instruction_index": 21
+            }
+          },
+          {
+            "id": 19,
+            "operation": {
+              "LocalLoad": {
+                "index": 2
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 44,
+              "instruction_index": 23
+            }
+          },
+          {
+            "id": 20,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    0,
+                    20
+                  ],
+                  [
+                    7,
+                    18
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          },
+          {
+            "id": 21,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    2,
+                    21
+                  ],
+                  [
+                    6,
+                    16
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          },
+          {
+            "id": 22,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    2,
+                    20
+                  ],
+                  [
+                    6,
+                    17
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 6,
+          "inferred": 3,
+          "unknown": 12
+        },
+        "iterations": 44,
+        "per_value": [
+          [
+            2,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            4,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            14,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            16,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            17,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            18,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            20,
+            {
+              "confidence": "Inferred",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            21,
+            {
+              "confidence": "Inferred",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            22,
+            {
+              "confidence": "Inferred",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ]
+        ],
+        "unresolved": [
+          3,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          15,
+          19
+        ]
+      }
+    }
+  ],
+  "sample": "java8/LoopNested.class",
+  "status": "Complete"
+}

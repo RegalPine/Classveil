@@ -1,0 +1,2677 @@
+{
+  "class": "RecursiveFib",
+  "methods": [
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 5,
+            "id": 0,
+            "instruction_range": [
+              0,
+              3
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 4,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 5,
+            "id": 1,
+            "instruction_range": [
+              3,
+              3
+            ],
+            "kind": "Exit",
+            "start_offset": 5,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 5,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 5,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          }
+        ],
+        "entry": 0,
+        "exit": 1,
+        "pred": [
+          [],
+          [
+            0
+          ]
+        ],
+        "reachable": [
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 2,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          }
+        },
+        "use_count": {
+          "0": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0
+          },
+          "rpo": [
+            0,
+            1
+          ]
+        },
+        "frontier_all": {},
+        "frontier_normal": {}
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "RecursiveFib.<init>:()V",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1,
+              2
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": null
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "UninitializedThis",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  0
+                ],
+                "kind": "Special",
+                "site": {
+                  "name": "<init>",
+                  "owner": "java/lang/Object",
+                  "parameters": [],
+                  "return_type": null
+                }
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 1,
+              "instruction_index": 1
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "unknown": 2
+        },
+        "iterations": 2,
+        "per_value": [],
+        "unresolved": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 5,
+            "id": 0,
+            "instruction_range": [
+              0,
+              3
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 2,
+              "kind": "ConditionalBranch",
+              "target": 8
+            }
+          },
+          {
+            "end_offset": 8,
+            "id": 1,
+            "instruction_range": [
+              3,
+              6
+            ],
+            "kind": "Normal",
+            "start_offset": 5,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 7,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 22,
+            "id": 2,
+            "instruction_range": [
+              6,
+              16
+            ],
+            "kind": "Normal",
+            "start_offset": 8,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 21,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 22,
+            "id": 3,
+            "instruction_range": [
+              16,
+              16
+            ],
+            "kind": "Exit",
+            "start_offset": 22,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 22,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 22,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          },
+          {
+            "id": 1,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 0,
+            "target": 2
+          },
+          {
+            "id": 2,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 1,
+            "target": 3
+          },
+          {
+            "id": 3,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 2,
+            "target": 3
+          }
+        ],
+        "entry": 0,
+        "exit": 3,
+        "pred": [
+          [],
+          [
+            0
+          ],
+          [
+            1
+          ],
+          [
+            2,
+            3
+          ]
+        ],
+        "reachable": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0,
+            1
+          ],
+          [
+            2
+          ],
+          [
+            3
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 4,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ],
+          [
+            2,
+            []
+          ],
+          [
+            3,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "10": {
+            "Operation": [
+              2,
+              10
+            ]
+          },
+          "11": {
+            "Operation": [
+              2,
+              11
+            ]
+          },
+          "12": {
+            "Operation": [
+              2,
+              12
+            ]
+          },
+          "13": {
+            "Operation": [
+              2,
+              13
+            ]
+          },
+          "2": {
+            "Operation": [
+              0,
+              2
+            ]
+          },
+          "3": {
+            "Operation": [
+              1,
+              3
+            ]
+          },
+          "4": {
+            "Operation": [
+              1,
+              4
+            ]
+          },
+          "5": {
+            "Operation": [
+              2,
+              5
+            ]
+          },
+          "6": {
+            "Operation": [
+              2,
+              6
+            ]
+          },
+          "7": {
+            "Operation": [
+              2,
+              7
+            ]
+          },
+          "8": {
+            "Operation": [
+              2,
+              8
+            ]
+          },
+          "9": {
+            "Operation": [
+              2,
+              9
+            ]
+          }
+        },
+        "use_count": {
+          "0": 4,
+          "10": 1,
+          "11": 1,
+          "12": 1,
+          "13": 1,
+          "2": 1,
+          "4": 1,
+          "6": 1,
+          "7": 1,
+          "8": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 4
+            },
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 7
+            },
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 11
+            }
+          ],
+          "10": [
+            {
+              "block": 2,
+              "operand": 1,
+              "user": 11
+            }
+          ],
+          "11": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 12
+            }
+          ],
+          "12": [
+            {
+              "block": 2,
+              "operand": 1,
+              "user": 13
+            }
+          ],
+          "13": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 13
+            }
+          ],
+          "2": [
+            {
+              "block": 0,
+              "operand": 1,
+              "user": 2
+            }
+          ],
+          "4": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 4
+            }
+          ],
+          "6": [
+            {
+              "block": 2,
+              "operand": 1,
+              "user": 7
+            }
+          ],
+          "7": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 8
+            }
+          ],
+          "8": [
+            {
+              "block": 2,
+              "operand": 0,
+              "user": 13
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1,
+              2,
+              3
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0,
+            "2": 0,
+            "3": 0
+          },
+          "rpo": [
+            0,
+            1,
+            2,
+            3
+          ]
+        },
+        "frontier_all": {
+          "1": [
+            3
+          ],
+          "2": [
+            3
+          ]
+        },
+        "frontier_normal": {
+          "1": [
+            3
+          ],
+          "2": [
+            3
+          ]
+        }
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "RecursiveFib.fib:(I)J",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1,
+              2
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  0,
+                  2
+                ],
+                "fall_through": 1,
+                "target": 2
+              }
+            }
+          },
+          {
+            "id": 1,
+            "operations": [
+              3,
+              4
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": 4
+              }
+            }
+          },
+          {
+            "id": 2,
+            "operations": [
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13
+            ],
+            "phis": [],
+            "terminator": {
+              "Return": {
+                "value": 13
+              }
+            }
+          }
+        ],
+        "phi_index": [],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "Constant": {
+                "Int": 2
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 1,
+              "instruction_index": 1
+            }
+          },
+          {
+            "id": 3,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 5,
+              "instruction_index": 3
+            }
+          },
+          {
+            "id": 4,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  0
+                ],
+                "mnemonic": "i2l",
+                "opcode": 133,
+                "outputs": []
+              }
+            },
+            "result_type": "Long",
+            "source": {
+              "bytecode_offset": 6,
+              "instruction_index": 4
+            }
+          },
+          {
+            "id": 5,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 8,
+              "instruction_index": 6
+            }
+          },
+          {
+            "id": 6,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 9,
+              "instruction_index": 7
+            }
+          },
+          {
+            "id": 7,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  0,
+                  6
+                ],
+                "mnemonic": "isub",
+                "opcode": 100,
+                "outputs": []
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 10,
+              "instruction_index": 8
+            }
+          },
+          {
+            "id": 8,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  7
+                ],
+                "kind": "Static",
+                "site": {
+                  "name": "fib",
+                  "owner": "RecursiveFib",
+                  "parameters": [
+                    "Integer"
+                  ],
+                  "return_type": "Long"
+                }
+              }
+            },
+            "result_type": "Long",
+            "source": {
+              "bytecode_offset": 11,
+              "instruction_index": 9
+            }
+          },
+          {
+            "id": 9,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 14,
+              "instruction_index": 10
+            }
+          },
+          {
+            "id": 10,
+            "operation": {
+              "Constant": {
+                "Int": 2
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 15,
+              "instruction_index": 11
+            }
+          },
+          {
+            "id": 11,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  0,
+                  10
+                ],
+                "mnemonic": "isub",
+                "opcode": 100,
+                "outputs": []
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 16,
+              "instruction_index": 12
+            }
+          },
+          {
+            "id": 12,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  11
+                ],
+                "kind": "Static",
+                "site": {
+                  "name": "fib",
+                  "owner": "RecursiveFib",
+                  "parameters": [
+                    "Integer"
+                  ],
+                  "return_type": "Long"
+                }
+              }
+            },
+            "result_type": "Long",
+            "source": {
+              "bytecode_offset": 17,
+              "instruction_index": 13
+            }
+          },
+          {
+            "id": 13,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  8,
+                  12
+                ],
+                "mnemonic": "ladd",
+                "opcode": 97,
+                "outputs": []
+              }
+            },
+            "result_type": "Long",
+            "source": {
+              "bytecode_offset": 20,
+              "instruction_index": 14
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 9,
+          "unknown": 4
+        },
+        "iterations": 4,
+        "per_value": [
+          [
+            2,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            4,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Long"
+            }
+          ],
+          [
+            6,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            7,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            8,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Long"
+            }
+          ],
+          [
+            10,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            11,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            12,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Long"
+            }
+          ],
+          [
+            13,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Long"
+            }
+          ]
+        ],
+        "unresolved": [
+          1,
+          3,
+          5,
+          9
+        ]
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 4,
+            "id": 0,
+            "instruction_range": [
+              0,
+              2
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 1,
+              "kind": "ConditionalBranch",
+              "target": 13
+            }
+          },
+          {
+            "end_offset": 13,
+            "id": 1,
+            "instruction_range": [
+              2,
+              7
+            ],
+            "kind": "Normal",
+            "start_offset": 4,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 10,
+              "kind": "ConditionalBranch",
+              "target": 17
+            }
+          },
+          {
+            "end_offset": 17,
+            "id": 2,
+            "instruction_range": [
+              7,
+              9
+            ],
+            "kind": "Normal",
+            "start_offset": 13,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 14,
+              "kind": "Goto",
+              "target": 18
+            }
+          },
+          {
+            "end_offset": 18,
+            "id": 3,
+            "instruction_range": [
+              9,
+              10
+            ],
+            "kind": "Normal",
+            "start_offset": 17,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 17,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 19,
+            "id": 4,
+            "instruction_range": [
+              10,
+              11
+            ],
+            "kind": "Normal",
+            "start_offset": 18,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 18,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 19,
+            "id": 5,
+            "instruction_range": [
+              11,
+              11
+            ],
+            "kind": "Exit",
+            "start_offset": 19,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 19,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 19,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          },
+          {
+            "id": 1,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 0,
+            "target": 2
+          },
+          {
+            "id": 2,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 1,
+            "target": 2
+          },
+          {
+            "id": 3,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 1,
+            "target": 3
+          },
+          {
+            "id": 4,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 2,
+            "target": 4
+          },
+          {
+            "id": 5,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 3,
+            "target": 4
+          },
+          {
+            "id": 6,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 4,
+            "target": 5
+          }
+        ],
+        "entry": 0,
+        "exit": 5,
+        "pred": [
+          [],
+          [
+            0
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            3
+          ],
+          [
+            4,
+            5
+          ],
+          [
+            6
+          ]
+        ],
+        "reachable": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            4
+          ],
+          [
+            5
+          ],
+          [
+            6
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 6,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ],
+          [
+            2,
+            []
+          ],
+          [
+            3,
+            []
+          ],
+          [
+            4,
+            []
+          ],
+          [
+            5,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "2": {
+            "Operation": [
+              1,
+              2
+            ]
+          },
+          "3": {
+            "Operation": [
+              1,
+              3
+            ]
+          },
+          "4": {
+            "Operation": [
+              1,
+              4
+            ]
+          },
+          "5": {
+            "Operation": [
+              1,
+              5
+            ]
+          },
+          "6": {
+            "Operation": [
+              3,
+              6
+            ]
+          },
+          "7": {
+            "Operation": [
+              2,
+              7
+            ]
+          },
+          "8": {
+            "Incoming": [
+              4,
+              8
+            ]
+          },
+          "9": {
+            "Phi": [
+              4,
+              9
+            ]
+          }
+        },
+        "use_count": {
+          "0": 2,
+          "3": 1,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1,
+          "9": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 1
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 4
+            }
+          ],
+          "3": [
+            {
+              "block": 1,
+              "operand": 1,
+              "user": 4
+            }
+          ],
+          "4": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 5
+            }
+          ],
+          "5": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 5
+            }
+          ],
+          "6": [
+            {
+              "block": 4,
+              "operand": 1,
+              "user": 9
+            }
+          ],
+          "7": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 9
+            }
+          ],
+          "9": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 9
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1,
+              2,
+              4
+            ],
+            "1": [
+              3
+            ],
+            "4": [
+              5
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0,
+            "2": 0,
+            "3": 1,
+            "4": 0,
+            "5": 4
+          },
+          "rpo": [
+            0,
+            1,
+            3,
+            2,
+            4,
+            5
+          ]
+        },
+        "frontier_all": {
+          "1": [
+            2,
+            4
+          ],
+          "2": [
+            4
+          ],
+          "3": [
+            4
+          ]
+        },
+        "frontier_normal": {
+          "1": [
+            2,
+            4
+          ],
+          "2": [
+            4
+          ],
+          "3": [
+            4
+          ]
+        }
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "RecursiveFib.isEven:(I)Z",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  0
+                ],
+                "fall_through": 1,
+                "target": 2
+              }
+            }
+          },
+          {
+            "id": 1,
+            "operations": [
+              2,
+              3,
+              4,
+              5
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  5
+                ],
+                "fall_through": 2,
+                "target": 3
+              }
+            }
+          },
+          {
+            "id": 2,
+            "operations": [
+              7
+            ],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 4
+              }
+            }
+          },
+          {
+            "id": 3,
+            "operations": [
+              6
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 4,
+            "operations": [],
+            "phis": [
+              9
+            ],
+            "terminator": {
+              "Return": {
+                "value": 9
+              }
+            }
+          }
+        ],
+        "phi_index": [
+          [
+            4,
+            {
+              "Stack": 0
+            },
+            9
+          ]
+        ],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 4,
+              "instruction_index": 2
+            }
+          },
+          {
+            "id": 3,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 5,
+              "instruction_index": 3
+            }
+          },
+          {
+            "id": 4,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  0,
+                  3
+                ],
+                "mnemonic": "isub",
+                "opcode": 100,
+                "outputs": []
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 6,
+              "instruction_index": 4
+            }
+          },
+          {
+            "id": 5,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  4
+                ],
+                "kind": "Static",
+                "site": {
+                  "name": "isOdd",
+                  "owner": "RecursiveFib",
+                  "parameters": [
+                    "Integer"
+                  ],
+                  "return_type": "Integer"
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 7,
+              "instruction_index": 5
+            }
+          },
+          {
+            "id": 6,
+            "operation": {
+              "Constant": {
+                "Int": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 17,
+              "instruction_index": 9
+            }
+          },
+          {
+            "id": 7,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 13,
+              "instruction_index": 7
+            }
+          },
+          {
+            "id": 8,
+            "operation": {
+              "BlockParam": {
+                "block": 4,
+                "which": {
+                  "Stack": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 18,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 9,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    2,
+                    7
+                  ],
+                  [
+                    3,
+                    6
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 5,
+          "strong": 1,
+          "unknown": 2
+        },
+        "iterations": 6,
+        "per_value": [
+          [
+            3,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            4,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            5,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            6,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            7,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            9,
+            {
+              "confidence": "Strong",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ]
+        ],
+        "unresolved": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "cfg": {
+        "blocks": [
+          {
+            "end_offset": 4,
+            "id": 0,
+            "instruction_range": [
+              0,
+              2
+            ],
+            "kind": "Entry",
+            "start_offset": 0,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 1,
+              "kind": "ConditionalBranch",
+              "target": 17
+            }
+          },
+          {
+            "end_offset": 13,
+            "id": 1,
+            "instruction_range": [
+              2,
+              7
+            ],
+            "kind": "Normal",
+            "start_offset": 4,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 10,
+              "kind": "ConditionalBranch",
+              "target": 17
+            }
+          },
+          {
+            "end_offset": 17,
+            "id": 2,
+            "instruction_range": [
+              7,
+              9
+            ],
+            "kind": "Normal",
+            "start_offset": 13,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 14,
+              "kind": "Goto",
+              "target": 18
+            }
+          },
+          {
+            "end_offset": 18,
+            "id": 3,
+            "instruction_range": [
+              9,
+              10
+            ],
+            "kind": "Normal",
+            "start_offset": 17,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 17,
+              "kind": "FallThrough",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 19,
+            "id": 4,
+            "instruction_range": [
+              10,
+              11
+            ],
+            "kind": "Normal",
+            "start_offset": 18,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 18,
+              "kind": "Return",
+              "target": null
+            }
+          },
+          {
+            "end_offset": 19,
+            "id": 5,
+            "instruction_range": [
+              11,
+              11
+            ],
+            "kind": "Exit",
+            "start_offset": 19,
+            "terminator": {
+              "cases": [],
+              "instruction_offset": 19,
+              "kind": "Exit",
+              "target": null
+            }
+          }
+        ],
+        "code_length": 19,
+        "edges": [
+          {
+            "id": 0,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 0,
+            "target": 1
+          },
+          {
+            "id": 1,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 0,
+            "target": 3
+          },
+          {
+            "id": 2,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 1,
+            "target": 2
+          },
+          {
+            "id": 3,
+            "kind": {
+              "Normal": "ConditionalBranch"
+            },
+            "source": 1,
+            "target": 3
+          },
+          {
+            "id": 4,
+            "kind": {
+              "Normal": "Goto"
+            },
+            "source": 2,
+            "target": 4
+          },
+          {
+            "id": 5,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 3,
+            "target": 4
+          },
+          {
+            "id": 6,
+            "kind": {
+              "Normal": "FallThrough"
+            },
+            "source": 4,
+            "target": 5
+          }
+        ],
+        "entry": 0,
+        "exit": 5,
+        "pred": [
+          [],
+          [
+            0
+          ],
+          [
+            2
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            4,
+            5
+          ],
+          [
+            6
+          ]
+        ],
+        "reachable": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "succ": [
+          [
+            0,
+            1
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            4
+          ],
+          [
+            5
+          ],
+          [
+            6
+          ],
+          []
+        ]
+      },
+      "dataflow": {
+        "iterations": 6,
+        "per_block": [
+          [
+            0,
+            []
+          ],
+          [
+            1,
+            []
+          ],
+          [
+            2,
+            []
+          ],
+          [
+            3,
+            []
+          ],
+          [
+            4,
+            []
+          ],
+          [
+            5,
+            []
+          ]
+        ]
+      },
+      "def_use": {
+        "defs": {
+          "0": {
+            "Incoming": [
+              0,
+              0
+            ]
+          },
+          "1": {
+            "Operation": [
+              0,
+              1
+            ]
+          },
+          "2": {
+            "Operation": [
+              1,
+              2
+            ]
+          },
+          "3": {
+            "Operation": [
+              1,
+              3
+            ]
+          },
+          "4": {
+            "Operation": [
+              1,
+              4
+            ]
+          },
+          "5": {
+            "Operation": [
+              1,
+              5
+            ]
+          },
+          "6": {
+            "Operation": [
+              2,
+              6
+            ]
+          },
+          "7": {
+            "Operation": [
+              3,
+              7
+            ]
+          },
+          "8": {
+            "Incoming": [
+              4,
+              8
+            ]
+          },
+          "9": {
+            "Phi": [
+              4,
+              9
+            ]
+          }
+        },
+        "use_count": {
+          "0": 2,
+          "3": 1,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1,
+          "9": 1
+        },
+        "uses": {
+          "0": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 1
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 4
+            }
+          ],
+          "3": [
+            {
+              "block": 1,
+              "operand": 1,
+              "user": 4
+            }
+          ],
+          "4": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 5
+            }
+          ],
+          "5": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 5
+            }
+          ],
+          "6": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 9
+            }
+          ],
+          "7": [
+            {
+              "block": 4,
+              "operand": 1,
+              "user": 9
+            }
+          ],
+          "9": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 9
+            }
+          ]
+        }
+      },
+      "dominance": {
+        "dominators": {
+          "children": {
+            "0": [
+              1,
+              3,
+              4
+            ],
+            "1": [
+              2
+            ],
+            "4": [
+              5
+            ]
+          },
+          "idoms": {
+            "0": null,
+            "1": 0,
+            "2": 1,
+            "3": 0,
+            "4": 0,
+            "5": 4
+          },
+          "rpo": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "frontier_all": {
+          "1": [
+            3,
+            4
+          ],
+          "2": [
+            4
+          ],
+          "3": [
+            4
+          ]
+        },
+        "frontier_normal": {
+          "1": [
+            3,
+            4
+          ],
+          "2": [
+            4
+          ],
+          "3": [
+            4
+          ]
+        }
+      },
+      "loops": {
+        "irreducible": false,
+        "irreducible_entries": [],
+        "loops": [],
+        "parents": {}
+      },
+      "method": "RecursiveFib.isOdd:(I)Z",
+      "post_status": "Complete",
+      "ssa": {
+        "blocks": [
+          {
+            "id": 0,
+            "operations": [
+              1
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  0
+                ],
+                "fall_through": 1,
+                "target": 3
+              }
+            }
+          },
+          {
+            "id": 1,
+            "operations": [
+              2,
+              3,
+              4,
+              5
+            ],
+            "phis": [],
+            "terminator": {
+              "Branch": {
+                "condition": [
+                  5
+                ],
+                "fall_through": 2,
+                "target": 3
+              }
+            }
+          },
+          {
+            "id": 2,
+            "operations": [
+              6
+            ],
+            "phis": [],
+            "terminator": {
+              "Jump": {
+                "target": 4
+              }
+            }
+          },
+          {
+            "id": 3,
+            "operations": [
+              7
+            ],
+            "phis": [],
+            "terminator": "Unlifted"
+          },
+          {
+            "id": 4,
+            "operations": [],
+            "phis": [
+              9
+            ],
+            "terminator": {
+              "Return": {
+                "value": 9
+              }
+            }
+          }
+        ],
+        "phi_index": [
+          [
+            4,
+            {
+              "Stack": 0
+            },
+            9
+          ]
+        ],
+        "values": [
+          {
+            "id": 0,
+            "operation": {
+              "BlockParam": {
+                "block": 0,
+                "which": {
+                  "Local": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 1,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 2,
+            "operation": {
+              "LocalLoad": {
+                "index": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 4,
+              "instruction_index": 2
+            }
+          },
+          {
+            "id": 3,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 5,
+              "instruction_index": 3
+            }
+          },
+          {
+            "id": 4,
+            "operation": {
+              "Algebraic": {
+                "inputs": [
+                  0,
+                  3
+                ],
+                "mnemonic": "isub",
+                "opcode": 100,
+                "outputs": []
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 6,
+              "instruction_index": 4
+            }
+          },
+          {
+            "id": 5,
+            "operation": {
+              "Call": {
+                "inputs": [
+                  4
+                ],
+                "kind": "Static",
+                "site": {
+                  "name": "isEven",
+                  "owner": "RecursiveFib",
+                  "parameters": [
+                    "Integer"
+                  ],
+                  "return_type": "Integer"
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 7,
+              "instruction_index": 5
+            }
+          },
+          {
+            "id": 6,
+            "operation": {
+              "Constant": {
+                "Int": 1
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 13,
+              "instruction_index": 7
+            }
+          },
+          {
+            "id": 7,
+            "operation": {
+              "Constant": {
+                "Int": 0
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 17,
+              "instruction_index": 9
+            }
+          },
+          {
+            "id": 8,
+            "operation": {
+              "BlockParam": {
+                "block": 4,
+                "which": {
+                  "Stack": 0
+                }
+              }
+            },
+            "result_type": "Integer",
+            "source": {
+              "bytecode_offset": 18,
+              "instruction_index": 0
+            }
+          },
+          {
+            "id": 9,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    2,
+                    6
+                  ],
+                  [
+                    3,
+                    7
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
+            }
+          }
+        ]
+      },
+      "stages": [
+        {
+          "stage": "Input",
+          "status": "Complete"
+        },
+        {
+          "stage": "Cfg",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dominance",
+          "status": "Complete"
+        },
+        {
+          "stage": "Loop",
+          "status": "Complete"
+        },
+        {
+          "stage": "Lifting",
+          "status": "Complete"
+        },
+        {
+          "stage": "Ssa",
+          "status": "Complete"
+        },
+        {
+          "stage": "DefUse",
+          "status": "Complete"
+        },
+        {
+          "stage": "Dataflow",
+          "status": "Complete"
+        },
+        {
+          "stage": "TypeAnalysis",
+          "status": "Complete"
+        }
+      ],
+      "status": "Complete",
+      "types": {
+        "confidence_profile": {
+          "exact": 5,
+          "strong": 1,
+          "unknown": 2
+        },
+        "iterations": 6,
+        "per_value": [
+          [
+            3,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            4,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            5,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            6,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            7,
+            {
+              "confidence": "Exact",
+              "provenance": [
+                "Descriptor"
+              ],
+              "ty": "Integer"
+            }
+          ],
+          [
+            9,
+            {
+              "confidence": "Strong",
+              "provenance": [
+                "LatticeJoin"
+              ],
+              "ty": "Integer"
+            }
+          ]
+        ],
+        "unresolved": [
+          1,
+          2
+        ]
+      }
+    }
+  ],
+  "sample": "java8/RecursiveFib.class",
+  "status": "Complete"
+}

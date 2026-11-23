@@ -42,7 +42,10 @@ pub enum TypeConfidence {
 }
 
 /// Supporting evidence for a conclusion (JRX-M3-010 §13, simplified).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Set semantics: provenance lists are sorted and deduplicated on every
+/// merge so the (type, confidence, provenance) triple always ascends
+/// towards a fixed point — an ever-growing list would never converge.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum TypeProvenance {
     /// Method/field descriptor or literal constant.
     Descriptor,
@@ -75,6 +78,8 @@ pub fn merge_states(a: &TypeState, b: &TypeState, hierarchy: &dyn ClassHierarchy
     if a.ty == b.ty {
         let mut provenance = a.provenance.clone();
         provenance.extend(b.provenance.iter().cloned());
+        provenance.sort();
+        provenance.dedup();
         // an identical frame keeps at most the weakest evidence; a
         // merge across differing frames is lowered once more (§12.4).
         return TypeState {
@@ -531,7 +536,9 @@ fn result_statistics(iterations: u32) -> AnalysisStatistics {
 /// Full type analysis result for one method (JRX-M3-010 §11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypePropagationResult {
-    /// Propagated conclusion per SSA value id.
+    /// Propagated conclusion per SSA value id (serialized as a sorted
+    /// entry list: integer keys are not JSON object keys).
+    #[serde(with = "serde_per_value")]
     pub per_value: BTreeMap<u32, TypeState>,
     /// Values without any reliable conclusion.
     pub unresolved: Vec<u32>,
@@ -539,6 +546,24 @@ pub struct TypePropagationResult {
     pub confidence_profile: BTreeMap<&'static str, u32>,
     /// Worklist pops consumed.
     pub iterations: u32,
+}
+
+/// JSON encoding for the integer-keyed conclusion map: entry list.
+mod serde_per_value {
+    use serde::ser::{SerializeSeq, Serializer};
+
+    use super::TypeState;
+
+    pub fn serialize<S: Serializer>(
+        map: &std::collections::BTreeMap<u32, TypeState>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for (key, state) in map {
+            seq.serialize_element(&(key, state))?;
+        }
+        seq.end()
+    }
 }
 
 #[cfg(test)]

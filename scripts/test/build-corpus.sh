@@ -29,3 +29,11 @@ mkdir -p tests/corpus/m2/java8
 "$JAVAC" -g -encoding UTF-8 -d tests/corpus/m2/java8 tests/fixtures/java-src/m2/*.java
 python3 scripts/test/gen-m2-corpus.py finalize
 echo "m2 corpus ready: tests/corpus/m2/manifest.json"
+
+# M3 analysis corpus (JRX-M3-012 §5). Synthetic CFG/loop/exception shapes
+# plus dedicated javac analysis fixtures; independent manifest.
+python3 scripts/test/gen-m3-corpus.py generate
+mkdir -p tests/corpus/m3/java8
+"$JAVAC" -g -encoding UTF-8 -d tests/corpus/m3/java8 tests/fixtures/java-src/m3/*.java
+python3 scripts/test/gen-m3-corpus.py finalize
+echo "m3 corpus ready: tests/corpus/m3/manifest.json"

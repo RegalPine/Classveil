@@ -56,7 +56,9 @@ pub struct SsaFunction {
     pub values: Vec<IrValue>,
     /// Blocks in offset order.
     pub blocks: Vec<SsaBlock>,
-    /// Phi index per block key.
+    /// Phi index per block key (serialized as a sorted entry list:
+    /// tuple keys are not JSON object keys).
+    #[serde(with = "serde_phi_index")]
     pub phi_index: BTreeMap<(BasicBlockId, SsaKey), ValueId>,
 }
 
@@ -481,6 +483,24 @@ fn rewrite_terminator(terminator: &IrTerminator, map: &BTreeMap<ValueId, ValueId
             value: apply(value),
         },
         IrTerminator::Unlifted => IrTerminator::Unlifted,
+    }
+}
+
+/// JSON encoding for the tuple-keyed phi index: a sorted entry list.
+mod serde_phi_index {
+    use serde::ser::{SerializeSeq, Serializer};
+
+    use super::{BasicBlockId, SsaKey, ValueId};
+
+    pub fn serialize<S: Serializer>(
+        map: &std::collections::BTreeMap<(BasicBlockId, SsaKey), ValueId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for ((block, key), value) in map {
+            seq.serialize_element(&(block.0, key, value.0))?;
+        }
+        seq.end()
     }
 }
 
