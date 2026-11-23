@@ -38,6 +38,7 @@ pub mod expression;
 pub mod limits;
 pub mod model;
 pub mod statement;
+pub mod variable;
 
 use serde::Serialize;
 
