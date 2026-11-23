@@ -15,10 +15,11 @@ use crate::common::{
 };
 use crate::dto::{
     ArtifactDto, CreateProjectRequest, DecompileRequest, DecompileResultDto, DecompileSubmission,
-    DiagnosticDto, DiagnosticSummary, InputDto, ProjectDto, RegisterInputRequest, TaskDto,
-    TaskProgress, UpdateProjectRequest,
+    DiagnosticDto, DiagnosticSummary, InputDto, InputSource, ProjectDto, RegisterInputRequest,
+    TaskDto, TaskProgress, UpdateProjectRequest,
 };
 use crate::error::ApplicationError;
+use crate::input::{InputScanResultDto, InputScanStatus, InputScannerPort, ScanInputRequest};
 use crate::ports::{ClockPort, IdGeneratorPort, PipelineJob, TaskQueuePort};
 use crate::repo::{
     ArtifactRecord, ArtifactRepository, ArtifactStorageReader, ConfigurationRepository,
@@ -175,6 +176,9 @@ pub trait InputService: Send + Sync {
     fn list_inputs(&self, project_id: &ProjectId, page: PageRequest) -> AppResult<Page<InputDto>>;
     /// Validates the input source exists, moving it to Ready/Invalid (§6.5).
     fn validate_input(&self, id: &InputId) -> AppResult<InputDto>;
+    /// Scans the input into a manifest, updating status and class count
+    /// (JRX-M5-WF-103 §12.1).
+    fn scan(&self, request: ScanInputRequest) -> AppResult<InputScanResultDto>;
     /// Removes an input registration.
     fn remove_input(&self, id: &InputId) -> AppResult<()>;
 }
@@ -184,6 +188,7 @@ pub struct InputServiceImpl {
     inputs: Arc<dyn InputRepository>,
     projects: Arc<dyn ProjectRepository>,
     ids: Arc<dyn IdGeneratorPort>,
+    scanner: Arc<dyn InputScannerPort>,
 }
 
 impl InputServiceImpl {
@@ -192,11 +197,13 @@ impl InputServiceImpl {
         inputs: Arc<dyn InputRepository>,
         projects: Arc<dyn ProjectRepository>,
         ids: Arc<dyn IdGeneratorPort>,
+        scanner: Arc<dyn InputScannerPort>,
     ) -> Self {
         Self {
             inputs,
             projects,
             ids,
+            scanner,
         }
     }
 }
@@ -220,6 +227,7 @@ impl InputService for InputServiceImpl {
             source_name,
             source_path: request.source.path().clone(),
             class_count: None,
+            source_hash: None,
             status: InputStatus::Registered,
         };
         self.inputs.create(record.clone())?;
@@ -262,6 +270,71 @@ impl InputService for InputServiceImpl {
 
     fn remove_input(&self, id: &InputId) -> AppResult<()> {
         self.inputs.delete(id)
+    }
+
+    fn scan(&self, request: ScanInputRequest) -> AppResult<InputScanResultDto> {
+        let mut record = self
+            .inputs
+            .find(&request.input_id)?
+            .ok_or_else(|| not_found("input", &request.input_id))?;
+        let source = source_of(&record);
+        let manifest = self
+            .scanner
+            .scan(&request.input_id, &source, &request.options)?;
+
+        // Change detection (§9.3): a differing source hash marks the input
+        // Changed before it is re-validated to Ready.
+        let changed = record
+            .source_hash
+            .as_ref()
+            .is_some_and(|previous| manifest.source_hash.as_ref() != Some(previous));
+
+        let has_errors = manifest.warnings.iter().any(|warning| !warning.warning);
+        let has_warnings = manifest.warnings.iter().any(|warning| warning.warning);
+        let status = if has_errors {
+            InputScanStatus::Partial
+        } else if has_warnings {
+            InputScanStatus::CompleteWithWarnings
+        } else {
+            InputScanStatus::Complete
+        };
+
+        record.class_count = Some(manifest.class_entry_count);
+        record.source_hash = manifest.source_hash.clone();
+        record.status = if changed {
+            InputStatus::Changed
+        } else {
+            match status {
+                InputScanStatus::Complete => InputStatus::Ready,
+                InputScanStatus::CompleteWithWarnings => InputStatus::ReadyWithWarnings,
+                _ => InputStatus::Invalid,
+            }
+        };
+        self.inputs.update(record.clone())?;
+
+        Ok(InputScanResultDto {
+            input_id: request.input_id,
+            status,
+            total_entries: manifest.total_entries,
+            class_entries: manifest.class_entry_count,
+            rejected_entries: manifest.rejected_entries,
+            diagnostics: manifest.warnings,
+        })
+    }
+}
+
+/// Rebuilds the logical input source from a persisted record.
+fn source_of(record: &InputRecord) -> InputSource {
+    match record.source_kind {
+        crate::common::InputSourceKind::ClassFile => {
+            InputSource::ClassFile(record.source_path.clone())
+        }
+        crate::common::InputSourceKind::JarArchive | crate::common::InputSourceKind::ZipArchive => {
+            InputSource::Archive(record.source_path.clone())
+        }
+        crate::common::InputSourceKind::Directory => {
+            InputSource::Directory(record.source_path.clone())
+        }
     }
 }
 

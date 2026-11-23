@@ -45,6 +45,8 @@ pub struct InputRecord {
     pub source_path: std::path::PathBuf,
     /// Discovered class count, once scanned.
     pub class_count: Option<u64>,
+    /// Content hash of the source at the last scan (change detection, §9.3).
+    pub source_hash: Option<crate::input::ContentHash>,
     /// Status.
     pub status: InputStatus,
 }

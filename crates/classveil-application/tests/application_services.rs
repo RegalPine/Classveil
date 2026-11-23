@@ -18,6 +18,10 @@ use classveil_application::dto::{
     RegisterInputRequest,
 };
 use classveil_application::error::ApplicationError;
+use classveil_application::input::{
+    DetectionConfidence, InputDetectionResult, InputEntry, InputEntryId, InputEntryStatus,
+    InputManifest, InputScanOptions, InputScannerPort, SourceLocator,
+};
 use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
     MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
@@ -101,6 +105,50 @@ impl ArtifactStorageReader for FakeStorage {
     }
 }
 
+/// A minimal scanner fake: one class entry per scan (WF-103 exercises the real
+/// adapter; WF-102 only needs the port satisfied).
+struct FakeScanner;
+
+impl InputScannerPort for FakeScanner {
+    fn detect(
+        &self,
+        _source: &classveil_application::dto::InputSource,
+    ) -> Result<InputDetectionResult, ApplicationError> {
+        Ok(InputDetectionResult {
+            detected_kind: classveil_application::InputSourceKind::ClassFile,
+            confidence: DetectionConfidence::High,
+            warnings: Vec::new(),
+        })
+    }
+    fn scan(
+        &self,
+        input_id: &InputId,
+        source: &classveil_application::dto::InputSource,
+        _options: &InputScanOptions,
+    ) -> Result<InputManifest, ApplicationError> {
+        Ok(InputManifest {
+            input_id: input_id.clone(),
+            source_hash: None,
+            entries: vec![InputEntry {
+                entry_id: InputEntryId(format!("{input_id}#0")),
+                input_id: input_id.clone(),
+                source_locator: SourceLocator::StandaloneFile {
+                    path: source.path().clone(),
+                },
+                binary_name: Some("A".into()),
+                content_size: 8,
+                content_hash: None,
+                status: InputEntryStatus::Accepted,
+            }],
+            archive_entries: Vec::new(),
+            total_entries: 1,
+            class_entry_count: 1,
+            rejected_entries: 0,
+            warnings: Vec::new(),
+        })
+    }
+}
+
 // --- Harness ---------------------------------------------------------------
 
 struct Harness {
@@ -138,6 +186,7 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
         pipeline: Arc::new(FakePipeline {
             fail: pipeline_fail,
         }),
+        scanner: Arc::new(FakeScanner),
     }));
     Harness {
         services,
@@ -234,7 +283,7 @@ fn app_svc_002_003_register_class_and_archive_input() {
         .expect("register archive");
     assert_eq!(
         registered.source_kind,
-        classveil_application::InputSourceKind::Archive
+        classveil_application::InputSourceKind::JarArchive
     );
 }
 

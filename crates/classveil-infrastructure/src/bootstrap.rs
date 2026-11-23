@@ -32,6 +32,7 @@ use thiserror::Error;
 
 use crate::artifact::FileArtifactStorage;
 use crate::database::{DatabaseError, SqliteDatabase};
+use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
 use crate::runtime::{PendingPipeline, PipelineRuntime, TaskRuntime};
 
@@ -248,6 +249,7 @@ impl ApplicationBootstrap {
             ids: Arc::new(IdGenerator::new()),
             queue,
             pipeline: Arc::new(PendingPipeline),
+            scanner: Arc::new(LocalInputAdapter::new()),
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {

@@ -391,6 +391,7 @@ mod tests {
             source_name: "A.class".into(),
             source_path: PathBuf::from("/x/A.class"),
             class_count: None,
+            source_hash: None,
             status: InputStatus::Registered,
         })
         .expect("create");

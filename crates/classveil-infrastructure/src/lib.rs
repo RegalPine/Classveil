@@ -12,6 +12,7 @@ pub mod bootstrap;
 pub mod build_info;
 pub mod database;
 pub mod error;
+pub mod input;
 pub mod logging;
 pub mod runtime;
 
@@ -20,5 +21,6 @@ pub use bootstrap::{ApplicationBootstrap, ApplicationContext, BootstrapError};
 pub use build_info::{BuildInfo, build_info};
 pub use database::{DatabaseError, SqliteDatabase};
 pub use error::InfrastructureError;
+pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
 pub use runtime::{PendingPipeline, PipelineRuntime, RuntimeError, TaskRuntime};

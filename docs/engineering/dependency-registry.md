@@ -15,6 +15,8 @@
 | serde_json | 1 | Core Runtime | infrastructure | BuildInfo JSON 输出（WF-009，M0-ACCEPT §7.6） | MIT OR Apache-2.0 | 1.56 | cargo audit 通过 | M0 计划批准 |
 | rusqlite | 0.41（bundled） | Infrastructure | infrastructure | SQLite 持久化：任务/结果/Artifact 元数据（WF-101/105/107）；bundled 编译自带 SQLite C 源，避免系统库差异 | MIT | 1.77 | cargo audit 通过（选 0.41 使 libsqlite3-sys ≥ 0.39.1，规避 RUSTSEC-2026-0459） | M5 计划批准（WF-101） |
 | toml | 0.8 | Application Support | application | application.toml 配置解析（WF-101 §5，serde 反序列化） | MIT OR Apache-2.0 | 1.70 | cargo audit 通过 | M5 计划批准（WF-101） |
+| zip | 9（default-features=false, deflate） | Infrastructure | infrastructure | JAR/ZIP 容器读取（WF-103 §6）；仅启用 deflate，不引入 bzip2/zstd/aes 等重型后端；仅流式读取 entry，不解压到磁盘 | MIT | 1.85 | cargo audit 通过（选 9.7.3 规避 RUSTSEC-2026-0367/0368/0369/0429/0545/0548） | M5 计划批准（WF-103） |
+| sha2 | 0.10 | Infrastructure | infrastructure | 输入内容 SHA-256 完整性 Hash（WF-103 §9） | MIT OR Apache-2.0 | 1.57 | cargo audit 通过 | M5 计划批准（WF-103） |
 
 ## 开发依赖
 
@@ -50,6 +52,7 @@
 | 2026-11-22 | cargo deny check / cargo audit | 见 m0-acceptance-report.md |
 | 2026-11-22 | cargo deny --offline check / cargo audit --no-fetch（M1 提交 10） | 见 m1-acceptance-report.md；serde 新消费方未引入新 crate，白名单无变更 |
 | 2026-11-23 | cargo deny check licenses / cargo audit --no-fetch（M5 WF-101 引入 rusqlite+toml） | licenses ok（新增 Zlib 例外）；audit 零漏洞（88 依赖）；rusqlite 选 0.41.1 → libsqlite3-sys 0.39.1 |
+| 2026-11-23 | cargo deny check licenses bans / cargo audit（M5 WF-103 引入 zip+sha2） | licenses ok / bans ok；audit 零漏洞（106 依赖）；zip 选 9.7.3 规避 6 则公告（含 1 critical） |
 
 ## 安全修复记录
 

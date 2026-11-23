@@ -11,6 +11,7 @@ pub mod bootstrap;
 pub mod common;
 pub mod dto;
 pub mod error;
+pub mod input;
 pub mod memory;
 pub mod ports;
 pub mod repo;

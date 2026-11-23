@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::input::InputScannerPort;
 use crate::ports::{ClockPort, IdGeneratorPort, PipelineExecutionPort, TaskQueuePort};
 use crate::repo::{
     ArtifactRepository, ArtifactStorageReader, ConfigurationRepository, DiagnosticRepository,
@@ -65,6 +66,8 @@ pub struct ServiceDependencies {
     pub queue: Arc<dyn TaskQueuePort>,
     /// Pipeline execution.
     pub pipeline: Arc<dyn PipelineExecutionPort>,
+    /// Input scanning (JRX-M5-WF-103).
+    pub scanner: Arc<dyn InputScannerPort>,
 }
 
 impl ApplicationServices {
@@ -80,6 +83,7 @@ impl ApplicationServices {
             Arc::clone(&dependencies.inputs),
             Arc::clone(&dependencies.projects),
             Arc::clone(&dependencies.ids),
+            Arc::clone(&dependencies.scanner),
         ));
         let decompile: Arc<dyn DecompileService> = Arc::new(DecompileServiceImpl::new(
             Arc::clone(&dependencies.inputs),

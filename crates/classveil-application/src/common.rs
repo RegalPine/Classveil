@@ -240,28 +240,36 @@ pub enum ResultStatus {
     Failed,
 }
 
-/// Input source classification (§6.4).
+/// Input source classification (JRX-M5-WF-103 §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputSourceKind {
     /// A single `.class` file.
     ClassFile,
-    /// A `.jar`/`.zip` archive.
-    Archive,
+    /// A `.jar` archive (ZIP container with a manifest convention).
+    JarArchive,
+    /// A plain `.zip` archive.
+    ZipArchive,
     /// A directory of class files.
     Directory,
 }
 
-/// Input registration/scan status (§6.4).
+/// Input registration/scan status (JRX-M5-WF-103 §3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputStatus {
     /// Registered but not yet scanned.
     Registered,
+    /// Scan in progress.
+    Inspecting,
     /// Scanned and ready for decompilation.
     Ready,
-    /// Scan found the input unusable.
+    /// Usable, but the scan produced warnings.
+    ReadyWithWarnings,
+    /// The input is invalid.
     Invalid,
-    /// The container/format is not supported.
-    Unsupported,
+    /// The original input is no longer accessible.
+    Unavailable,
+    /// The content changed since registration.
+    Changed,
 }
 
 /// Artifact classification (§10.4).

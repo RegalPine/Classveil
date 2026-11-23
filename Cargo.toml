@@ -41,6 +41,10 @@ directories = "6"
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 
+# Input management (WF-103 / M5): ZIP/JAR container reading and content hashing.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+
 # Build metadata serialization (WF-009).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

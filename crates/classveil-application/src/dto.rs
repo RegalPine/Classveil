@@ -73,11 +73,21 @@ impl InputSource {
         }
     }
 
-    /// The classified source kind.
+    /// The classified source kind (extension-based; the scanner refines it
+    /// from content per JRX-M5-WF-103 §4).
     pub fn kind(&self) -> InputSourceKind {
         match self {
             Self::ClassFile(_) => InputSourceKind::ClassFile,
-            Self::Archive(_) => InputSourceKind::Archive,
+            Self::Archive(path) => {
+                let is_jar = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
+                if is_jar {
+                    InputSourceKind::JarArchive
+                } else {
+                    InputSourceKind::ZipArchive
+                }
+            }
             Self::Directory(_) => InputSourceKind::Directory,
         }
     }
@@ -339,9 +349,11 @@ mod tests {
 
     #[test]
     fn input_source_classifies_kind_and_path() {
-        let source = InputSource::Archive(PathBuf::from("/x/app.jar"));
-        assert_eq!(source.kind(), InputSourceKind::Archive);
-        assert_eq!(source.path(), &PathBuf::from("/x/app.jar"));
+        let jar = InputSource::Archive(PathBuf::from("/x/app.jar"));
+        assert_eq!(jar.kind(), InputSourceKind::JarArchive);
+        assert_eq!(jar.path(), &PathBuf::from("/x/app.jar"));
+        let zip = InputSource::Archive(PathBuf::from("/x/app.zip"));
+        assert_eq!(zip.kind(), InputSourceKind::ZipArchive);
     }
 
     #[test]

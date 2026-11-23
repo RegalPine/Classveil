@@ -17,6 +17,8 @@ tracing-appender.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+zip.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
