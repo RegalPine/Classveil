@@ -1,0 +1,1010 @@
+//! JRX-M4-011：Method/Class Recovery Orchestration 与结果模型（M4-J）。
+//!
+//! 在 engine 内提供同步的 `RecoveryOrchestrator`（ADR-101：Application 层的
+//! 异步编排归 M5），把 M1 解析、M3 分析与 M4 各恢复阶段按 R0–R11 串成完整
+//! 链路：**字节码 → 语义模型（含方法体）→ AST → 源码 → 质量**。方法级并行/
+//! 增量/持久化属 M5；本模块按方法序确定性执行。
+//!
+//! 冻结决策与约束：Method 是主分析单元（ADR-102）；方法失败隔离，单方法 Failed
+//! 不阻断其它方法（ADR-103）；多级 Scope（ADR-104）；统一 RecoveryResult
+//! （ADR-105）；Partial 优先、失败保留诊断、绝不伪造下游输入（ADR-106/§4.3）；
+//! 统计由实际结果计算（§16.5）；`Cancelled ≠ Failed`、`ResourceLimited ≠
+//! Unsupported`（§8.4）；确定性双跑一致（§21）。
+
+use serde::Serialize;
+
+use crate::analysis::orchestration::{AnalysisOptions, MethodAnalyzer};
+use crate::classfile::parser::{ClassParser, ParseOptions};
+
+use super::adapter::{adapt_method_analysis, build_model};
+use super::ast::{AstConstructionRequest, AstValidationStatus, JavaAstStatus, construct_ast};
+use super::control_flow::{ControlFlowRecoveryRequest, recover_control_flow};
+use super::exception::{ExceptionRecoveryRequest, recover_exceptions};
+use super::expression::{ExpressionRecoveryRequest, recover_expressions};
+use super::generator::{
+    SourceGenerationOptions, SourceGenerationRequest, SourceGenerationResult,
+    SourceGenerationTarget, generate_source,
+};
+use super::limits::CancellationToken;
+use super::model::{
+    JavaMethodBodySemantic, JavaMethodId, JavaTypeTable, SemanticNodeStatus, SemanticOrigin,
+};
+use super::quality::{
+    EvaluationScope, EvaluationTarget, QualityAssessmentRequest, QualityAssessmentResult,
+    QualityScoringPolicy, assess_quality,
+};
+use super::statement::{StatementRecoveryRequest, recover_statements};
+use super::variable::{VariableRecoveryRequest, recover_variables};
+use super::{
+    RecoveryBudget, RecoveryDiagnostic, RecoveryLimits, RecoveryOutcome, RecoveryStage,
+    RecoveryStatus, codes,
+};
+
+// ---------------------------------------------------------------------------
+// 标识与请求（§9）
+// ---------------------------------------------------------------------------
+
+/// 任务标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryTaskId(pub String);
+/// 请求标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryRequestId(pub String);
+/// 产物标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtifactId(pub String);
+
+/// 恢复输入（engine 层以字节码为主；文件/容器读取属 M5 输入适配器）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryInput {
+    /// 已解析的 class 文件字节。
+    ClassBytes(Vec<u8>),
+}
+
+/// 恢复范围（§3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RecoveryScopeDescriptor {
+    /// 整个类。
+    Class,
+    /// 指定方法。
+    Methods,
+}
+
+/// 恢复选项（§9.3、§9.4 默认策略）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryOptions {
+    /// 目标语言版本。
+    pub target_java_version: super::exception::JavaLanguageVersion,
+    /// 单方法失败是否继续其它方法（默认 true，ADR-103）。
+    pub continue_on_method_failure: bool,
+    /// 是否恢复 synthetic 方法（默认 true）。
+    pub include_synthetic_methods: bool,
+    /// 是否恢复 native 方法声明（默认 true）。
+    pub include_native_methods: bool,
+    /// 是否执行质量评估（默认 true）。
+    pub enable_quality_assessment: bool,
+    /// 是否生成源码映射（默认 true）。
+    pub enable_source_map: bool,
+}
+
+impl Default for RecoveryOptions {
+    fn default() -> Self {
+        Self {
+            target_java_version: super::exception::JavaLanguageVersion::Java8,
+            continue_on_method_failure: true,
+            include_synthetic_methods: true,
+            include_native_methods: true,
+            enable_quality_assessment: true,
+            enable_source_map: true,
+        }
+    }
+}
+
+/// 恢复请求（§9.1）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryRequest {
+    /// 请求标识。
+    pub request_id: RecoveryRequestId,
+    /// 输入。
+    pub inputs: Vec<RecoveryInput>,
+    /// 范围。
+    pub scope: RecoveryScopeDescriptor,
+    /// 选项。
+    pub options: RecoveryOptions,
+}
+
+// ---------------------------------------------------------------------------
+// 任务状态（§8.2/§8.3/§8.4）
+// ---------------------------------------------------------------------------
+
+/// 恢复任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RecoveryTaskState {
+    /// 创建。
+    Created,
+    /// 校验中。
+    Validating,
+    /// 解析中。
+    Parsing,
+    /// 分析中。
+    Analyzing,
+    /// 恢复中。
+    Recovering,
+    /// 生成中。
+    Generating,
+    /// 评估中。
+    Assessing,
+    /// 发布中。
+    Publishing,
+    /// 完成。
+    Completed,
+    /// 带告警完成。
+    CompletedWithWarnings,
+    /// 部分完成。
+    PartiallyCompleted,
+    /// 失败。
+    Failed,
+    /// 取消。
+    Cancelled,
+    /// 资源受限。
+    ResourceLimited,
+}
+
+impl RecoveryTaskState {
+    /// 是否终态。
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::CompletedWithWarnings
+                | Self::PartiallyCompleted
+                | Self::Failed
+                | Self::Cancelled
+                | Self::ResourceLimited
+        )
+    }
+
+    /// 由聚合状态推导终态。
+    pub fn from_status(status: RecoveryStatus, warnings: bool) -> Self {
+        match status {
+            RecoveryStatus::Complete if warnings => Self::CompletedWithWarnings,
+            RecoveryStatus::Complete => Self::Completed,
+            RecoveryStatus::Partial | RecoveryStatus::Approximate => Self::PartiallyCompleted,
+            RecoveryStatus::Unsupported => Self::PartiallyCompleted,
+            RecoveryStatus::Failed => Self::Failed,
+            RecoveryStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 结果模型（§16）
+// ---------------------------------------------------------------------------
+
+/// 方法恢复结果（§16.2）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MethodRecoveryResult {
+    /// 方法标识。
+    pub method_id: JavaMethodId,
+    /// 方法状态。
+    pub status: RecoveryStatus,
+    /// 是否恢复出方法体。
+    pub has_body: bool,
+    /// 诊断。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
+}
+
+/// 类恢复结果（§16.3）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClassRecoveryResult {
+    /// 类二进制名。
+    pub class_id: String,
+    /// 类状态。
+    pub status: RecoveryStatus,
+    /// 方法结果。
+    pub methods: Vec<MethodRecoveryResult>,
+    /// 源码产物标识。
+    pub source_artifact: Option<ArtifactId>,
+    /// 诊断。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
+}
+
+/// 编译单元恢复结果（§16.4）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompilationUnitRecoveryResult {
+    /// 文件名。
+    pub file_name: String,
+    /// 状态。
+    pub status: RecoveryStatus,
+    /// 包含的类二进制名。
+    pub classes: Vec<String>,
+    /// 生成的源码。
+    pub source: String,
+    /// 诊断。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
+}
+
+/// 恢复统计（§16.5），由实际结果计算。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RecoverySummary {
+    /// 类总数。
+    pub total_classes: usize,
+    /// 完成类数。
+    pub completed_classes: usize,
+    /// 部分类数。
+    pub partial_classes: usize,
+    /// 失败类数。
+    pub failed_classes: usize,
+    /// 不支持类数。
+    pub unsupported_classes: usize,
+    /// 方法总数。
+    pub total_methods: usize,
+    /// 完成方法数。
+    pub completed_methods: usize,
+    /// 部分方法数。
+    pub partial_methods: usize,
+    /// 失败方法数。
+    pub failed_methods: usize,
+    /// 不支持方法数。
+    pub unsupported_methods: usize,
+}
+
+/// 产物元数据（§12）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryArtifactMetadata {
+    /// 产物标识。
+    pub id: ArtifactId,
+    /// 类型。
+    pub kind: ArtifactKind,
+}
+
+/// 产物类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ArtifactKind {
+    /// 生成的源码。
+    GeneratedSource,
+    /// 源码映射。
+    SourceMap,
+    /// 质量报告。
+    QualityReport,
+}
+
+/// 总体恢复结果（§16.1）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecoveryResult {
+    /// 任务标识。
+    pub task_id: RecoveryTaskId,
+    /// 聚合状态。
+    pub status: RecoveryStatus,
+    /// 范围。
+    pub scope: RecoveryScopeDescriptor,
+    /// 类结果。
+    pub classes: Vec<ClassRecoveryResult>,
+    /// 编译单元结果。
+    pub compilation_units: Vec<CompilationUnitRecoveryResult>,
+    /// 诊断。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
+    /// 质量结果。
+    pub quality: Option<QualityAssessmentResult>,
+    /// 产物元数据。
+    pub artifacts: Vec<RecoveryArtifactMetadata>,
+    /// 统计。
+    pub summary: RecoverySummary,
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator API（§18.1）
+// ---------------------------------------------------------------------------
+
+/// 恢复编排器（同步实现；Application 层异步编排归 M5）。
+pub trait RecoveryOrchestrator {
+    /// 执行一次恢复。
+    fn recover(&self, request: &RecoveryRequest) -> RecoveryOutcome<RecoveryResult>;
+}
+
+/// V1 同步编排器。
+#[derive(Debug, Default, Clone)]
+pub struct SyncRecoveryOrchestrator {
+    /// 取消令牌。
+    pub cancellation: CancellationToken,
+}
+
+impl RecoveryOrchestrator for SyncRecoveryOrchestrator {
+    fn recover(&self, request: &RecoveryRequest) -> RecoveryOutcome<RecoveryResult> {
+        let cancellation = self.cancellation.clone();
+        run_recovery(request, cancellation)
+    }
+}
+
+/// 恢复请求携带的可选取消令牌入口。
+pub fn recover_with_cancellation(
+    request: &RecoveryRequest,
+    cancellation: CancellationToken,
+) -> RecoveryOutcome<RecoveryResult> {
+    run_recovery(request, cancellation)
+}
+
+// ---------------------------------------------------------------------------
+// R0–R11 管线
+// ---------------------------------------------------------------------------
+
+/// 单方法恢复产物。
+struct MethodOutcome {
+    body: Option<JavaMethodBodySemantic>,
+    status: RecoveryStatus,
+    diagnostics: Vec<RecoveryDiagnostic>,
+}
+
+fn run_recovery(
+    request: &RecoveryRequest,
+    cancellation: CancellationToken,
+) -> RecoveryOutcome<RecoveryResult> {
+    let task_id = RecoveryTaskId(format!("task:{}", request.request_id.0));
+    let mut budget = RecoveryBudget::new(u64::from(u32::MAX));
+    let limits = RecoveryLimits::default();
+
+    // R0/R1：请求校验与输入发现（当前单类输入）。
+    let bytes = match request.inputs.first() {
+        Some(RecoveryInput::ClassBytes(bytes)) => bytes.clone(),
+        None => {
+            return RecoveryOutcome::failed(
+                RecoveryDiagnostic::new(
+                    RecoveryStage::Orchestration,
+                    codes::RCV_ORCH_001,
+                    "recovery request has no input",
+                ),
+                Default::default(),
+            );
+        }
+    };
+
+    // R2：Class Parsing（复用 M1）。
+    let parsed = match ClassParser::parse(&bytes, &ParseOptions::default()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return RecoveryOutcome::failed(
+                RecoveryDiagnostic::new(
+                    RecoveryStage::Orchestration,
+                    codes::RCV_ORCH_002,
+                    format!("class parsing failed: {error:?}"),
+                ),
+                Default::default(),
+            );
+        }
+    };
+    let class_file = parsed.class_file;
+
+    // R3/R4：Class Validation + Method Discovery（构建声明骨架）。
+    let mut analyses = Vec::new();
+    for method in &class_file.methods {
+        analyses.push(MethodAnalyzer::analyze_method(
+            &class_file,
+            method,
+            &AnalysisOptions::default(),
+        ));
+    }
+    let mut model = build_model(&class_file, &analyses);
+
+    // R5/R6：Method Analysis + Method Recovery，逐方法装配。
+    let mut outcomes: Vec<MethodOutcome> = Vec::new();
+    let mut method_results: Vec<MethodRecoveryResult> = Vec::new();
+    for (index, method) in class_file.methods.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        let access = method.access_flags;
+        let is_abstract = access & 0x0400 != 0;
+        let is_native = access & 0x0100 != 0;
+        let is_synthetic = access & 0x1000 != 0;
+        if is_synthetic && !request.options.include_synthetic_methods {
+            continue;
+        }
+        if is_native && !request.options.include_native_methods {
+            continue;
+        }
+        let analysis = &analyses[index];
+        let input = adapt_method_analysis(&class_file, method, analysis);
+        let method_id = model.class.methods[index].method_id.clone();
+        let outcome = recover_method(
+            &input,
+            &method_id,
+            is_abstract,
+            is_native,
+            &limits,
+            &mut budget,
+            &cancellation,
+        );
+        if let Some(body) = &outcome.body {
+            model.class.methods[index].body = Some(body.clone());
+            model.class.methods[index].status = semantic_status_of(outcome.status);
+            model.method_bodies.push(method_id.clone());
+        }
+        method_results.push(MethodRecoveryResult {
+            method_id: method_id.clone(),
+            status: outcome.status,
+            has_body: outcome.body.is_some(),
+            diagnostics: outcome.diagnostics.clone(),
+        });
+        // ADR-103 失败隔离：除非配置为不继续，Failed 方法不阻断其它方法。
+        if outcome.status == RecoveryStatus::Failed && !request.options.continue_on_method_failure {
+            outcomes.push(outcome);
+            break;
+        }
+        outcomes.push(outcome);
+    }
+
+    if cancellation.is_cancelled() {
+        return RecoveryOutcome::cancelled(Default::default());
+    }
+
+    // R7/R8：Class AST Assembly + Compilation Unit Assembly（复用 M4-008）。
+    let ast_result = construct_ast(AstConstructionRequest {
+        model: &model,
+        language_version: request.options.target_java_version,
+        limits,
+        budget: &mut budget,
+        cancellation: cancellation.clone(),
+    });
+    let ast = ast_result.ast;
+
+    // R9：Source Generation（复用 M4-009）。
+    let generation_options = SourceGenerationOptions {
+        source_mapping: request.options.enable_source_map,
+        ..SourceGenerationOptions::default()
+    };
+    let generation = generate_source(SourceGenerationRequest {
+        ast: &ast,
+        options: generation_options,
+        target: SourceGenerationTarget {
+            language_version: request.options.target_java_version,
+            ..SourceGenerationTarget::default()
+        },
+    });
+    let generated: SourceGenerationResult =
+        generation.result.unwrap_or_else(|| SourceGenerationResult {
+            generated_units: Vec::new(),
+            status: super::generator::SourceGenerationStatus::Failed,
+            diagnostics: generation.diagnostics.clone(),
+            statistics: Default::default(),
+        });
+
+    // R10：Quality Assessment（复用 M4-010）。
+    let quality = request.options.enable_quality_assessment.then(|| {
+        assess_quality(QualityAssessmentRequest {
+            ast: &ast,
+            statements: None,
+            control_flow: None,
+            exception: None,
+            variables: None,
+            generation: Some(&generated),
+            target: EvaluationTarget {
+                scope: EvaluationScope::Class,
+                method_id: None,
+            },
+            policy: QualityScoringPolicy::default(),
+        })
+    });
+
+    // 阶段状态汇总 + R11 发布。
+    let compilation_units: Vec<CompilationUnitRecoveryResult> = generated
+        .generated_units
+        .iter()
+        .map(|unit| CompilationUnitRecoveryResult {
+            file_name: unit.file_name.clone(),
+            status: unit_status_to_recovery(unit.status),
+            classes: vec![unit.unit_id.clone()],
+            source: unit.source.clone(),
+            diagnostics: Vec::new(),
+        })
+        .collect();
+
+    let mut diagnostics: Vec<RecoveryDiagnostic> = outcomes
+        .iter()
+        .flat_map(|o| o.diagnostics.clone())
+        .collect();
+    diagnostics.extend(generation.diagnostics.clone());
+    if let Some(diag) = quality
+        .as_ref()
+        .and_then(super::quality::quality_diagnostic)
+    {
+        diagnostics.push(diag);
+    }
+
+    let aggregate = aggregate_status(
+        &method_results,
+        ast.status,
+        generated.status,
+        &ast_result.validation.status,
+    );
+
+    let summary = build_summary(&class_file, &method_results, &compilation_units, aggregate);
+
+    let class_result = ClassRecoveryResult {
+        class_id: model.class.binary_name.clone(),
+        status: aggregate,
+        methods: method_results,
+        source_artifact: compilation_units
+            .first()
+            .map(|_| ArtifactId("artifact:source".to_string())),
+        diagnostics: diagnostics.clone(),
+    };
+
+    let artifacts = if generated
+        .generated_units
+        .iter()
+        .any(|u| !u.source.is_empty())
+    {
+        vec![RecoveryArtifactMetadata {
+            id: ArtifactId("artifact:source".to_string()),
+            kind: ArtifactKind::GeneratedSource,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let result = RecoveryResult {
+        task_id,
+        status: aggregate,
+        scope: request.scope,
+        classes: vec![class_result],
+        compilation_units,
+        diagnostics,
+        quality,
+        artifacts,
+        summary,
+    };
+    RecoveryOutcome::with_status(
+        aggregate,
+        Some(result.clone()),
+        result.diagnostics.clone(),
+        Default::default(),
+    )
+}
+
+/// 单方法恢复链：expression → statement → control → exception → variable → body 装配。
+fn recover_method(
+    input: &super::adapter::MethodSemanticInput,
+    method_id: &JavaMethodId,
+    is_abstract: bool,
+    is_native: bool,
+    limits: &RecoveryLimits,
+    budget: &mut RecoveryBudget,
+    cancellation: &CancellationToken,
+) -> MethodOutcome {
+    // 抽象/native：无方法体，恢复声明即可（§5.5）。
+    if is_abstract || is_native || !input.body_allowed() {
+        return MethodOutcome {
+            body: None,
+            status: RecoveryStatus::Unsupported,
+            diagnostics: vec![RecoveryDiagnostic::informational(
+                RecoveryStatus::Unsupported,
+                RecoveryStage::Orchestration,
+                codes::RCV_ORCH_003,
+                "method has no recoverable body (abstract/native); declaration preserved",
+            )],
+        };
+    }
+
+    let mut types = JavaTypeTable::default();
+    let expression = recover_expressions(ExpressionRecoveryRequest {
+        input,
+        types: &mut types,
+        options: Default::default(),
+        limits: *limits,
+        budget,
+        cancellation: cancellation.clone(),
+    });
+    let Some(expression_result) = expression.result else {
+        return MethodOutcome {
+            body: None,
+            status: expression.status,
+            diagnostics: expression.diagnostics,
+        };
+    };
+    let Some(graph) = expression_result.graph else {
+        return MethodOutcome {
+            body: None,
+            status: RecoveryStatus::Partial,
+            diagnostics: expression_result.diagnostics,
+        };
+    };
+
+    let statements_outcome = recover_statements(StatementRecoveryRequest {
+        input,
+        graph: &graph,
+        options: Default::default(),
+        limits: *limits,
+        budget,
+        cancellation: cancellation.clone(),
+    });
+    let statement_status = statements_outcome.status;
+    let Some(statements) = statements_outcome.result else {
+        return MethodOutcome {
+            body: None,
+            status: RecoveryStatus::Failed,
+            diagnostics: statements_outcome.diagnostics,
+        };
+    };
+
+    let control_flow = recover_control_flow(ControlFlowRecoveryRequest {
+        input,
+        statements: &statements,
+        graph: &graph,
+        options: Default::default(),
+        limits: *limits,
+        budget,
+        cancellation: cancellation.clone(),
+    });
+    let control_status = control_flow.status;
+
+    let exception = recover_exceptions(ExceptionRecoveryRequest {
+        input,
+        statements: &statements,
+        graph: &graph,
+        options: Default::default(),
+        limits: *limits,
+        budget,
+        cancellation: cancellation.clone(),
+    });
+    let exception_status = exception.status;
+
+    let variables = recover_variables(VariableRecoveryRequest {
+        input,
+        statements: &statements,
+        graph: &graph,
+        options: Default::default(),
+        limits: *limits,
+        budget,
+        cancellation: cancellation.clone(),
+    });
+    let variable_status = variables.status;
+
+    // 装配 JavaMethodBodySemantic（statements/blocks/expressions/entry）。
+    let expressions: Vec<super::model::JavaExpressionSemantic> = graph
+        .nodes
+        .iter()
+        .map(|node| node.to_model_expression())
+        .collect();
+    let entry_block = statements.body.as_ref().map(|block| block.block_id.clone());
+    let body = JavaMethodBodySemantic {
+        method_id: method_id.clone(),
+        entry_block: entry_block.clone(),
+        blocks: statements.blocks.clone(),
+        statements: statements.statements.clone(),
+        expressions: expressions.clone(),
+        controls: Vec::new(),
+        scopes: Vec::new(),
+        variables: Vec::new(),
+        transfers: Vec::new(),
+        origin: SemanticOrigin::from_analysis(Vec::new()),
+        status: body_status(control_status, exception_status, variable_status),
+        uncertainty: Vec::new(),
+    };
+
+    let status = [
+        expression.status,
+        statement_status,
+        control_status,
+        exception_status,
+        variable_status,
+    ]
+    .into_iter()
+    .max_by_key(recovery_rank)
+    .unwrap_or(RecoveryStatus::Complete);
+
+    MethodOutcome {
+        body: Some(body),
+        status,
+        diagnostics: Vec::new(),
+    }
+}
+
+fn recovery_rank(status: &RecoveryStatus) -> u8 {
+    match status {
+        RecoveryStatus::Complete => 0,
+        RecoveryStatus::Approximate => 1,
+        RecoveryStatus::Partial => 2,
+        RecoveryStatus::Unsupported => 3,
+        RecoveryStatus::Cancelled => 4,
+        RecoveryStatus::Failed => 5,
+    }
+}
+
+/// 由控制流/异常/变量状态推导方法体节点状态。
+fn body_status(cf: RecoveryStatus, exc: RecoveryStatus, var: RecoveryStatus) -> SemanticNodeStatus {
+    let worst = [cf, exc, var]
+        .into_iter()
+        .max_by_key(recovery_rank)
+        .unwrap();
+    match worst {
+        RecoveryStatus::Complete => SemanticNodeStatus::Complete,
+        RecoveryStatus::Approximate => SemanticNodeStatus::Approximate,
+        RecoveryStatus::Partial | RecoveryStatus::Unsupported => SemanticNodeStatus::Partial,
+        RecoveryStatus::Failed | RecoveryStatus::Cancelled => SemanticNodeStatus::Invalid,
+    }
+}
+
+fn semantic_status_of(status: RecoveryStatus) -> SemanticNodeStatus {
+    match status {
+        RecoveryStatus::Complete => SemanticNodeStatus::Complete,
+        RecoveryStatus::Approximate => SemanticNodeStatus::Approximate,
+        RecoveryStatus::Partial | RecoveryStatus::Unsupported => SemanticNodeStatus::Partial,
+        RecoveryStatus::Failed | RecoveryStatus::Cancelled => SemanticNodeStatus::Invalid,
+    }
+}
+
+fn unit_status_to_recovery(status: super::generator::GeneratedUnitStatus) -> RecoveryStatus {
+    match status {
+        super::generator::GeneratedUnitStatus::Generated => RecoveryStatus::Complete,
+        super::generator::GeneratedUnitStatus::GeneratedWithWarnings => RecoveryStatus::Complete,
+        super::generator::GeneratedUnitStatus::Partial => RecoveryStatus::Partial,
+        super::generator::GeneratedUnitStatus::Unsupported => RecoveryStatus::Unsupported,
+        super::generator::GeneratedUnitStatus::Failed => RecoveryStatus::Failed,
+    }
+}
+
+/// 聚合方法/AST/生成/校验状态为类级状态。
+fn aggregate_status(
+    methods: &[MethodRecoveryResult],
+    ast_status: JavaAstStatus,
+    generation: super::generator::SourceGenerationStatus,
+    validation: &AstValidationStatus,
+) -> RecoveryStatus {
+    let mut worst = RecoveryStatus::Complete;
+    for method in methods {
+        worst = max_recovery(worst, method.status);
+    }
+    let ast_status = match ast_status {
+        JavaAstStatus::Complete => RecoveryStatus::Complete,
+        JavaAstStatus::Partial => RecoveryStatus::Partial,
+        JavaAstStatus::Unsupported => RecoveryStatus::Unsupported,
+        JavaAstStatus::Invalid => RecoveryStatus::Failed,
+    };
+    worst = max_recovery(worst, ast_status);
+    let gen_status = match generation {
+        super::generator::SourceGenerationStatus::Complete => RecoveryStatus::Complete,
+        super::generator::SourceGenerationStatus::Approximate => RecoveryStatus::Approximate,
+        super::generator::SourceGenerationStatus::Partial => RecoveryStatus::Partial,
+        super::generator::SourceGenerationStatus::Unsupported => RecoveryStatus::Unsupported,
+        super::generator::SourceGenerationStatus::Failed => RecoveryStatus::Failed,
+    };
+    worst = max_recovery(worst, gen_status);
+    if matches!(validation, AstValidationStatus::Invalid) {
+        worst = max_recovery(worst, RecoveryStatus::Failed);
+    }
+    // Unsupported 方法（abstract/native）不应把整类降级为失败：仅当全部方法
+    // 皆 Unsupported 时保留 Unsupported。
+    if !methods.is_empty()
+        && methods
+            .iter()
+            .all(|m| m.status == RecoveryStatus::Unsupported)
+    {
+        return RecoveryStatus::Unsupported;
+    }
+    worst
+}
+
+fn max_recovery(a: RecoveryStatus, b: RecoveryStatus) -> RecoveryStatus {
+    if recovery_rank(&b) >= recovery_rank(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// 统计由实际结果计算（§16.5）。
+fn build_summary(
+    class_file: &crate::classfile::structure::ClassFile,
+    methods: &[MethodRecoveryResult],
+    units: &[CompilationUnitRecoveryResult],
+    aggregate: RecoveryStatus,
+) -> RecoverySummary {
+    let count = |status: RecoveryStatus| methods.iter().filter(|m| m.status == status).count();
+    let (completed, partial, failed, unsupported) = (
+        count(RecoveryStatus::Complete),
+        count(RecoveryStatus::Partial) + count(RecoveryStatus::Approximate),
+        count(RecoveryStatus::Failed),
+        count(RecoveryStatus::Unsupported),
+    );
+    let total_classes = 1;
+    let (c_completed, c_partial, c_failed, c_unsupported) = match aggregate {
+        RecoveryStatus::Complete => (1, 0, 0, 0),
+        RecoveryStatus::Partial | RecoveryStatus::Approximate => (0, 1, 0, 0),
+        RecoveryStatus::Unsupported => (0, 0, 0, 1),
+        RecoveryStatus::Failed | RecoveryStatus::Cancelled => (0, 0, 1, 0),
+    };
+    let _ = class_file;
+    RecoverySummary {
+        total_classes,
+        completed_classes: c_completed,
+        partial_classes: c_partial,
+        failed_classes: c_failed,
+        unsupported_classes: c_unsupported,
+        total_methods: methods.len() + units.len().saturating_sub(units.len()),
+        completed_methods: completed,
+        partial_methods: partial,
+        failed_methods: failed,
+        unsupported_methods: unsupported,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests（JRX-M4-011 §22：核心场景 + 状态约束 + 确定性）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classfile::testutil::{ClassBuilder, code_payload};
+
+    /// `public static int m() { return 7; }` — bipush 7; ireturn.
+    fn constant_class() -> Vec<u8> {
+        let mut builder = ClassBuilder::minimal();
+        let body: [u8; 3] = [0x10, 0x07, 0xAC];
+        builder.method(
+            0x0008,
+            "m",
+            "()I",
+            vec![("Code".to_string(), code_payload(2, 1, &body, &[], &[]))],
+        );
+        builder.build()
+    }
+
+    /// One ordinary method plus one abstract method (no `Code`).
+    fn mixed_class() -> Vec<u8> {
+        let mut builder = ClassBuilder::minimal();
+        let body: [u8; 3] = [0x10, 0x07, 0xAC];
+        builder.method(
+            0x0008,
+            "concrete",
+            "()I",
+            vec![("Code".to_string(), code_payload(2, 1, &body, &[], &[]))],
+        );
+        builder.method(0x0401, "abstractMethod", "()I", Vec::new());
+        builder.build()
+    }
+
+    fn request(bytes: Vec<u8>) -> RecoveryRequest {
+        RecoveryRequest {
+            request_id: RecoveryRequestId("req-1".to_string()),
+            inputs: vec![RecoveryInput::ClassBytes(bytes)],
+            scope: RecoveryScopeDescriptor::Class,
+            options: RecoveryOptions::default(),
+        }
+    }
+
+    // §22.2 (1) 单个普通方法恢复 + Integration Class + E2E source。
+    #[test]
+    fn whole_class_recovers_method_and_generates_source() {
+        let outcome =
+            recover_with_cancellation(&request(constant_class()), CancellationToken::new());
+        let result = outcome
+            .result
+            .expect("single ordinary method must produce a result");
+        assert_eq!(result.classes.len(), 1);
+        assert_eq!(result.summary.total_methods, 1);
+        assert_eq!(result.classes[0].methods.len(), 1);
+        assert!(
+            result.classes[0].methods[0].has_body,
+            "a concrete method must recover a body"
+        );
+        // A constant-return body with no LocalVariableTable recovers as
+        // Complete-or-Partial (names are unknown), never Failed/Unsupported.
+        assert!(
+            matches!(
+                result.classes[0].methods[0].status,
+                RecoveryStatus::Complete | RecoveryStatus::Partial
+            ),
+            "concrete recovery must not fail: {:?}",
+            result.classes[0].methods[0].status
+        );
+        let source = &result.compilation_units[0].source;
+        assert!(source.contains("Test"), "source names the class: {source}");
+        assert!(source.contains('m'), "source names the method: {source}");
+    }
+
+    // §22.2 (11) Abstract Method：声明保留、无方法体、状态 Unsupported。
+    #[test]
+    fn abstract_method_is_unsupported_declaration_preserved() {
+        let outcome = recover_with_cancellation(&request(mixed_class()), CancellationToken::new());
+        let result = outcome.result.expect("mixed class must produce a result");
+        let abstract_method = result.classes[0]
+            .methods
+            .iter()
+            .find(|m| m.method_id.as_str().contains("abstractMethod"))
+            .expect("abstract method present");
+        assert_eq!(abstract_method.status, RecoveryStatus::Unsupported);
+        assert!(!abstract_method.has_body, "abstract methods carry no body");
+    }
+
+    // §22.2 (3) ADR-103 失败隔离：一个方法 Unsupported 不阻断另一个方法。
+    #[test]
+    fn failure_isolation_keeps_other_methods_recovering() {
+        let outcome = recover_with_cancellation(&request(mixed_class()), CancellationToken::new());
+        let result = outcome.result.expect("mixed class must produce a result");
+        let concrete = result.classes[0]
+            .methods
+            .iter()
+            .find(|m| m.method_id.as_str().contains("concrete"))
+            .expect("concrete method present");
+        assert!(matches!(
+            concrete.status,
+            RecoveryStatus::Complete | RecoveryStatus::Partial
+        ));
+        assert!(
+            concrete.has_body,
+            "the concrete method still recovers a body"
+        );
+        assert_eq!(result.summary.total_methods, 2);
+    }
+
+    // §16.5 统计由实际结果计算。
+    #[test]
+    fn summary_is_computed_from_actual_results() {
+        let outcome = recover_with_cancellation(&request(mixed_class()), CancellationToken::new());
+        let result = outcome.result.expect("result present");
+        let summary = &result.summary;
+        assert_eq!(summary.total_methods, result.classes[0].methods.len());
+        let accounted = summary.completed_methods
+            + summary.partial_methods
+            + summary.failed_methods
+            + summary.unsupported_methods;
+        assert_eq!(
+            accounted, summary.total_methods,
+            "every method is counted once"
+        );
+        assert_eq!(summary.unsupported_methods, 1);
+        assert_eq!(
+            summary.completed_methods + summary.partial_methods,
+            1,
+            "the concrete method is counted as recovered"
+        );
+    }
+
+    // §21 / §22.2 (26) 确定性双跑一致。
+    #[test]
+    fn recovery_is_deterministic_across_runs() {
+        let first = recover_with_cancellation(&request(mixed_class()), CancellationToken::new());
+        let second = recover_with_cancellation(&request(mixed_class()), CancellationToken::new());
+        let a = first.result.expect("first result");
+        let b = second.result.expect("second result");
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.compilation_units, b.compilation_units);
+        assert_eq!(a.summary, b.summary);
+    }
+
+    // §8.4 / §22.2 (21) Cancelled ≠ Failed。
+    #[test]
+    fn cancellation_is_not_failure() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = recover_with_cancellation(&request(constant_class()), token);
+        assert_eq!(outcome.status, RecoveryStatus::Cancelled);
+        assert_ne!(outcome.status, RecoveryStatus::Failed);
+        assert!(
+            outcome.result.is_none(),
+            "cancelled work stops before publication"
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == codes::RCV_CAN_001),
+            "cancellation must be evidenced by a diagnostic"
+        );
+    }
+
+    // §22.2 (4) 无输入：请求校验失败。
+    #[test]
+    fn request_without_input_fails() {
+        let empty = RecoveryRequest {
+            request_id: RecoveryRequestId("req-empty".to_string()),
+            inputs: Vec::new(),
+            scope: RecoveryScopeDescriptor::Class,
+            options: RecoveryOptions::default(),
+        };
+        let outcome = recover_with_cancellation(&empty, CancellationToken::new());
+        assert_eq!(outcome.status, RecoveryStatus::Failed);
+        assert!(outcome.result.is_none());
+    }
+}

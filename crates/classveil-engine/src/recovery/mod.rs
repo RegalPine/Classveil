@@ -39,6 +39,7 @@ pub mod expression;
 pub mod generator;
 pub mod limits;
 pub mod model;
+pub mod orchestration;
 pub mod quality;
 pub mod statement;
 pub mod variable;
