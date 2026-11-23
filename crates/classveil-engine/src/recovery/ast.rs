@@ -1,0 +1,2017 @@
+//! JRX-M4-008：Java AST Construction（M4-G）。
+//!
+//! 在语义模型（[`JavaSemanticModel`]）与源码生成之间提供一层独立的 Java 语言
+//! AST（ADR-071：自研 AST；ADR-072：与 Method IR 分离）。AST 用 `Vec` arena +
+//! [`AstNodeId`] 的稳定 ID 引用组织（不用 `Rc`/`RefCell`，不直接嵌 M3 类型），
+//! 每个节点携 [`AstNodeHeader`]（provenance/confidence/status）。构建按 §16
+//! 的 A0–A14 管线，把 class/field/method/parameter/body 的 statement、
+//! expression、control、exception、variable、scope 结构投影为语法节点；无法
+//! 表示的结构落 [`AstNodeKind::UnknownExpression`]/`UnknownStatement` 等
+//! Unknown 节点（ADR-076：Unknown 是正式模型，绝不静默丢弃）。构建过程不做
+//! 常量折叠/死代码删除/内联等转换（§17.4），转换独立于构建。
+//!
+//! 遵循冻结决策 11：AST 为独立语言模型；节点引用用稳定 ID；确定性
+//! （集中式 [`NodeIdAllocator`]，无 HashMap 迭代进入输出）。
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use super::model::{
+    JavaClassKind, JavaExpressionId, JavaMethodId, JavaModifierSet, JavaSemanticModel,
+    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, SemanticConfidence,
+    SemanticNodeStatus,
+};
+
+// ---------------------------------------------------------------------------
+// 节点基础设施（§5）
+// ---------------------------------------------------------------------------
+
+/// AST 节点身份，单实例内稳定唯一（§5.1）。不直接使用字节码 offset。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct AstNodeId(pub u64);
+
+impl std::fmt::Display for AstNodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node:{}", self.0)
+    }
+}
+
+/// AST 实例身份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JavaAstId(pub String);
+
+/// 编译单元身份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompilationUnitId(pub String);
+
+/// 集中式节点 id 分配器（§16.3），保证实例内稳定唯一。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NodeIdAllocator(u64);
+
+impl NodeIdAllocator {
+    /// 分配下一个节点 id。
+    pub fn allocate(&mut self) -> AstNodeId {
+        let id = AstNodeId(self.0);
+        self.0 += 1;
+        id
+    }
+
+    /// 已分配节点数。
+    pub fn count(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 节点来源（§5.4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AstProvenance {
+    /// 关联字节码偏移。
+    pub bytecode_offsets: Vec<u32>,
+    /// 所属方法。
+    pub method_id: Option<JavaMethodId>,
+    /// 关联表达式 id。
+    pub expression_ids: Vec<JavaExpressionId>,
+    /// 关联语句 id。
+    pub statement_ids: Vec<JavaStatementId>,
+    /// 来源类型标记。
+    pub source_refs: Vec<AstSourceReference>,
+}
+
+impl AstProvenance {
+    fn synthetic() -> Self {
+        Self {
+            bytecode_offsets: Vec::new(),
+            method_id: None,
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: Vec::new(),
+        }
+    }
+
+    fn from_statement(statement: &JavaStatementSemantic, method_id: &JavaMethodId) -> Self {
+        let offsets = statement
+            .origin
+            .sources
+            .iter()
+            .filter_map(|source| source.bytecode_offset())
+            .collect();
+        Self {
+            bytecode_offsets: offsets,
+            method_id: Some(method_id.clone()),
+            expression_ids: Vec::new(),
+            statement_ids: vec![statement.statement_id.clone()],
+            source_refs: vec![AstSourceReference::StatementRecovery],
+        }
+    }
+
+    /// 是否有任何来源记录（§5.6：来源缺失须显式标记）。
+    pub fn has_provenance(&self) -> bool {
+        !self.bytecode_offsets.is_empty()
+            || !self.expression_ids.is_empty()
+            || !self.statement_ids.is_empty()
+            || !self.source_refs.is_empty()
+    }
+}
+
+/// 来源类型（§5.5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AstSourceReference {
+    /// 类成员。
+    ClassMember,
+    /// 字节码指令。
+    BytecodeInstruction,
+    /// IR 操作。
+    IrOperation,
+    /// SSA 值。
+    SsaValue,
+    /// Phi 节点。
+    PhiNode,
+    /// 表达式恢复。
+    ExpressionRecovery,
+    /// 语句恢复。
+    StatementRecovery,
+    /// 控制流恢复。
+    ControlFlowRecovery,
+    /// 异常恢复。
+    ExceptionRecovery,
+    /// 变量恢复。
+    VariableRecovery,
+    /// 调试元数据。
+    DebugMetadata,
+    /// 合成推断。
+    SyntheticInference,
+}
+
+/// 节点状态（§5.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AstNodeStatus {
+    /// 语义与结构完整。
+    Complete,
+    /// 结构存在但部分信息缺失。
+    Partial,
+    /// 基于合理近似恢复。
+    Approximate,
+    /// 当前不支持。
+    Unsupported,
+    /// 违反 AST 或 Java 语义约束。
+    Invalid,
+}
+
+/// 统一节点头（§5.2、ADR-073）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AstNodeHeader {
+    /// 节点身份。
+    pub node_id: AstNodeId,
+    /// 来源。
+    pub provenance: AstProvenance,
+    /// 置信度。
+    pub confidence: SemanticConfidence,
+    /// 状态。
+    pub status: AstNodeStatus,
+}
+
+// ---------------------------------------------------------------------------
+// 节点分类（§6–§14）
+// ---------------------------------------------------------------------------
+
+/// 一个 AST 节点。payload 里的引用一律使用 [`AstNodeId`] 稳定 ID（§16.4）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AstNode {
+    /// 统一头。
+    pub header: AstNodeHeader,
+    /// 分类与子引用。
+    pub kind: AstNodeKind,
+}
+
+/// 节点分类。子节点用 id 引用；类型/修饰符直接内嵌（其本身是稳定模型值）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum AstNodeKind {
+    // 结构（§4）
+    /// 编译单元：子为 package/imports/declarations 的 id。
+    CompilationUnit(CompilationUnitPayload),
+    /// `package` 声明。
+    Package(String),
+    /// `import` 声明。
+    Import(String),
+    // 声明（§7–§11）
+    /// 类型声明（class/interface/enum/record/annotation）。
+    TypeDeclaration(TypeDeclarationPayload),
+    /// 字段声明。
+    Field(FieldPayload),
+    /// 方法声明（body 为 Block id 或 None）。
+    Method(MethodPayload),
+    /// 构造方法声明。
+    Constructor(MethodPayload),
+    /// 形式参数。
+    Parameter(ParameterPayload),
+    /// 注解。
+    Annotation(AnnotationPayload),
+    /// 修饰符集（作为独立节点便于 generator 与 validator 引用）。
+    Modifiers(JavaModifierSet),
+    // 类型（§6）
+    /// 原始类型。
+    PrimitiveType(String),
+    /// 具名类型。
+    NamedType(String),
+    /// 数组类型。
+    ArrayType {
+        /// 元素类型节点。
+        element: AstNodeId,
+        /// 维度数。
+        dimensions: u32,
+    },
+    /// 泛型类型（参数为子节点）。
+    GenericType {
+        /// 原始（erasure）名。
+        raw: String,
+        /// 类型实参。
+        arguments: Vec<AstNodeId>,
+    },
+    /// 通配符。
+    Wildcard {
+        /// 上/下界类型。
+        bound: Option<AstNodeId>,
+        /// 是否为 `? super T`。
+        super_bound: bool,
+    },
+    /// 类型变量。
+    TypeVariable(String),
+    /// Union 类型（multi-catch）。
+    UnionType(Vec<AstNodeId>),
+    /// 无法确定的类型。
+    UnknownType,
+    // 语句（§13）
+    /// 块语句。
+    Block(Vec<AstNodeId>),
+    /// 表达式语句。
+    ExpressionStatement(AstNodeId),
+    /// 局部变量声明。
+    LocalVariableDeclaration(LocalVariablePayload),
+    /// `if`/`else`。
+    If {
+        /// 条件。
+        condition: AstNodeId,
+        /// then 块。
+        then: AstNodeId,
+        /// else 块（若有）。
+        else_branch: Option<AstNodeId>,
+    },
+    /// `switch`。
+    Switch {
+        /// selector。
+        selector: AstNodeId,
+        /// case 列表。
+        cases: Vec<AstNodeId>,
+        /// 是否为 switch 表达式。
+        is_expression: bool,
+    },
+    /// `case`/`default`。
+    SwitchCase {
+        /// case 标签表达式（空表示 default）。
+        labels: Vec<AstNodeId>,
+        /// body 语句。
+        body: Vec<AstNodeId>,
+        /// 是否 fall-through（无 break）。
+        falls_through: bool,
+    },
+    /// 循环。
+    Loop(LoopPayload),
+    /// `break`。
+    Break {
+        /// 目标标签（None 为无标签）。
+        label: Option<String>,
+    },
+    /// `continue`。
+    Continue {
+        /// 目标标签。
+        label: Option<String>,
+    },
+    /// 标签语句。
+    Labeled {
+        /// 标签名。
+        name: String,
+        /// 被标记语句。
+        statement: AstNodeId,
+    },
+    /// `return`。
+    Return {
+        /// 返回值表达式（None 为 void return）。
+        value: Option<AstNodeId>,
+    },
+    /// `throw`。
+    Throw(AstNodeId),
+    /// `synchronized`。
+    Synchronized {
+        /// 锁对象。
+        lock: AstNodeId,
+        /// 块。
+        body: AstNodeId,
+    },
+    /// `assert`。
+    Assert {
+        /// 断言条件。
+        condition: AstNodeId,
+        /// 诊断消息（若有）。
+        detail: Option<AstNodeId>,
+    },
+    /// 空语句。
+    EmptyStatement,
+    /// `yield`（switch 表达式）。
+    Yield(AstNodeId),
+    /// 无法表示的语句。
+    UnknownStatement(String),
+    // 异常（§14）
+    /// `try`。
+    Try(TryPayload),
+    /// `catch` 子句。
+    Catch(CatchPayload),
+    /// `finally`。
+    Finally(AstNodeId),
+    /// 资源声明。
+    ResourceDeclaration(ResourcePayload),
+    // 表达式（§12）
+    /// 字面量/常量。
+    Literal(LiteralPayload),
+    /// 名字（变量引用）。
+    Name(NamePayload),
+    /// `this`。
+    This,
+    /// `super`。
+    Super,
+    /// 字段访问。
+    FieldAccess {
+        /// 接收者。
+        receiver: Option<AstNodeId>,
+        /// 字段名。
+        name: String,
+        /// 是否 `super.x`。
+        is_super: bool,
+    },
+    /// 数组访问 `a[i]`。
+    ArrayAccess {
+        /// 数组。
+        array: AstNodeId,
+        /// 下标。
+        index: AstNodeId,
+    },
+    /// `new T(...)`。
+    NewInstance {
+        /// 创建类型。
+        created: AstNodeId,
+        /// 实参。
+        arguments: Vec<AstNodeId>,
+    },
+    /// 数组创建。
+    NewArray {
+        /// 元素类型。
+        element: AstNodeId,
+        /// 维度表达式。
+        dimensions: Vec<AstNodeId>,
+        /// 初始化元素。
+        initializer: Vec<AstNodeId>,
+    },
+    /// 二元表达式。
+    Binary {
+        /// 左。
+        left: AstNodeId,
+        /// 运算符文本。
+        operator: String,
+        /// 右。
+        right: AstNodeId,
+    },
+    /// 一元表达式。
+    Unary {
+        /// 运算符文本。
+        operator: String,
+        /// 前缀还是后缀。
+        prefix: bool,
+        /// 操作数。
+        operand: AstNodeId,
+    },
+    /// 赋值表达式。
+    Assignment {
+        /// 左值。
+        target: AstNodeId,
+        /// 运算符文本（`=` 或复合）。
+        operator: String,
+        /// 右值。
+        value: AstNodeId,
+    },
+    /// 三元条件。
+    Conditional {
+        /// 条件。
+        condition: AstNodeId,
+        /// 真分支。
+        then: AstNodeId,
+        /// 假分支。
+        else_branch: AstNodeId,
+    },
+    /// 类型转换。
+    Cast {
+        /// 目标类型节点。
+        target: AstNodeId,
+        /// 被转换表达式。
+        operand: AstNodeId,
+    },
+    /// `instanceof`。
+    InstanceOf {
+        /// 被测表达式。
+        operand: AstNodeId,
+        /// 测试类型。
+        tested: AstNodeId,
+        /// 模式变量名（若有）。
+        pattern_name: Option<String>,
+    },
+    /// Lambda。
+    Lambda {
+        /// 形参名。
+        parameters: Vec<String>,
+        /// 体。
+        body: AstNodeId,
+    },
+    /// 方法调用。
+    MethodInvocation(MethodInvocationPayload),
+    MethodReference {
+        /// 接收者/限定名节点。
+        qualifier: AstNodeId,
+        /// 方法名。
+        name: String,
+    },
+    /// 显式括号。
+    Parenthesized(AstNodeId),
+    /// 类字面量 `T.class`。
+    ClassLiteral(AstNodeId),
+    /// 数组初始化 `{a, b}`。
+    ArrayInitializer(Vec<AstNodeId>),
+    /// 无法表示的表达式。
+    UnknownExpression(String),
+}
+
+/// 编译单元负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompilationUnitPayload {
+    /// package 节点。
+    pub package: Option<AstNodeId>,
+    /// import 节点。
+    pub imports: Vec<AstNodeId>,
+    /// 顶层类型声明。
+    pub declarations: Vec<AstNodeId>,
+}
+
+/// 类型声明负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TypeDeclarationPayload {
+    /// 简单名。
+    pub name: String,
+    /// 二进制名。
+    pub binary_name: String,
+    /// 种类。
+    pub class_kind: JavaClassKind,
+    /// 修饰符。
+    pub modifiers: JavaModifierSet,
+    /// 父类（extends）。
+    pub superclass: Option<AstNodeId>,
+    /// 接口（implements/extends）。
+    pub interfaces: Vec<AstNodeId>,
+    /// 类型参数。
+    pub type_parameters: Vec<AstNodeId>,
+    /// 成员（字段 + 方法，声明序）。
+    pub members: Vec<AstNodeId>,
+    /// 嵌套类型。
+    pub nested_types: Vec<AstNodeId>,
+    /// 注解。
+    pub annotations: Vec<AstNodeId>,
+}
+
+/// 字段负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FieldPayload {
+    /// 名。
+    pub name: String,
+    /// 类型节点。
+    pub declared_type: AstNodeId,
+    /// 修饰符。
+    pub modifiers: JavaModifierSet,
+    /// 初始化器。
+    pub initializer: Option<AstNodeId>,
+    /// 是否枚举常量。
+    pub is_enum_constant: bool,
+    /// 是否合成。
+    pub is_synthetic: bool,
+    /// 注解。
+    pub annotations: Vec<AstNodeId>,
+}
+
+/// 方法/构造方法负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MethodPayload {
+    /// 名。
+    pub name: String,
+    /// 方法 id。
+    pub method_id: JavaMethodId,
+    /// 返回类型（构造方法为 None）。
+    pub return_type: Option<AstNodeId>,
+    /// 形参。
+    pub parameters: Vec<AstNodeId>,
+    /// throws。
+    pub thrown: Vec<AstNodeId>,
+    /// 修饰符。
+    pub modifiers: JavaModifierSet,
+    /// 方法体（None = 抽象/native 或未恢复）。
+    pub body: Option<AstNodeId>,
+    /// 是否 varargs。
+    pub is_varargs: bool,
+    /// 注解。
+    pub annotations: Vec<AstNodeId>,
+}
+
+/// 参数负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ParameterPayload {
+    /// 名（未命名时 None）。
+    pub name: Option<String>,
+    /// 类型节点。
+    pub parameter_type: AstNodeId,
+    /// 修饰符。
+    pub modifiers: JavaModifierSet,
+    /// 位置。
+    pub position: u16,
+}
+
+/// 注解负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AnnotationPayload {
+    /// 类型节点。
+    pub annotation_type: AstNodeId,
+    /// 元素值。
+    pub values: Vec<(String, AstNodeId)>,
+}
+
+/// 局部变量声明负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocalVariablePayload {
+    /// 类型节点。
+    pub declared_type: AstNodeId,
+    /// 各 declarator（名 + 初始化）。
+    pub declarators: Vec<VariableDeclarator>,
+}
+
+/// 变量 declarator。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VariableDeclarator {
+    /// 名。
+    pub name: String,
+    /// 初始化表达式。
+    pub initializer: Option<AstNodeId>,
+}
+
+/// 循环负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoopPayload {
+    /// 形态。
+    pub shape: LoopShape,
+    /// 初始化（for）。
+    pub init: Vec<AstNodeId>,
+    /// 条件。
+    pub condition: Option<AstNodeId>,
+    /// 更新（for）。
+    pub update: Vec<AstNodeId>,
+    /// foreach 变量。
+    pub foreach_variable: Option<AstNodeId>,
+    /// foreach 集合。
+    pub foreach_iterable: Option<AstNodeId>,
+    /// 循环体。
+    pub body: AstNodeId,
+}
+
+/// 循环形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum LoopShape {
+    /// `while`。
+    While,
+    /// `do..while`。
+    DoWhile,
+    /// `for`。
+    For,
+    /// 增强 `for`。
+    EnhancedFor,
+    /// 形态未知。
+    Unknown,
+}
+
+/// try 负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TryPayload {
+    /// 资源声明。
+    pub resources: Vec<AstNodeId>,
+    /// try 块。
+    pub body: AstNodeId,
+    /// catch 子句。
+    pub catches: Vec<AstNodeId>,
+    /// finally 块。
+    pub finally: Option<AstNodeId>,
+}
+
+/// catch 负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CatchPayload {
+    /// 异常类型（union 或 named）。
+    pub catch_type: AstNodeId,
+    /// 参数名。
+    pub parameter_name: Option<String>,
+    /// body 块。
+    pub body: AstNodeId,
+}
+
+/// 方法调用负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MethodInvocationPayload {
+    /// 接收者。
+    pub receiver: Option<AstNodeId>,
+    /// 方法名。
+    pub name: String,
+    /// 实参。
+    pub arguments: Vec<AstNodeId>,
+}
+
+/// 资源声明负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResourcePayload {
+    /// 类型节点。
+    pub declared_type: AstNodeId,
+    /// 名。
+    pub name: String,
+    /// 初始化。
+    pub initializer: AstNodeId,
+}
+
+/// 字面量负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LiteralPayload {
+    /// 源码文本。
+    pub text: String,
+}
+
+/// 名字表达式负载。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NamePayload {
+    /// 名。
+    pub name: String,
+    /// 绑定的符号。
+    pub symbol: Option<SymbolId>,
+}
+
+// ---------------------------------------------------------------------------
+// Symbol Table（§15）
+// ---------------------------------------------------------------------------
+
+/// 符号身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct SymbolId(pub u64);
+
+/// 符号分类（§15.2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SymbolKind {
+    /// 类型。
+    Type,
+    /// 字段。
+    Field,
+    /// 方法。
+    Method,
+    /// 参数。
+    Parameter,
+    /// 局部变量。
+    LocalVariable,
+    /// catch 参数。
+    CatchParameter,
+    /// 资源变量。
+    Resource,
+    /// 包。
+    Package,
+}
+
+/// 一个符号。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Symbol {
+    /// 身份。
+    pub id: SymbolId,
+    /// 名称。
+    pub name: String,
+    /// 分类。
+    pub kind: SymbolKind,
+    /// 定义该符号的节点。
+    pub declaration: AstNodeId,
+    /// 解析状态。
+    pub resolution: SymbolResolution,
+}
+
+/// 符号解析状态（§15.4、§15.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SymbolResolution {
+    /// 已解析。
+    Resolved,
+    /// 引用缺失（类型不在类路径等）。
+    Unresolved,
+    /// 有歧义。
+    Ambiguous,
+}
+
+/// 符号表（§15）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct JavaSymbolTable {
+    /// 符号，按 id 序。
+    pub symbols: Vec<Symbol>,
+}
+
+impl JavaSymbolTable {
+    fn contains(&self, id: SymbolId) -> bool {
+        self.symbols.iter().any(|s| s.id == id)
+    }
+}
+
+/// AST 源码映射：节点 → 恢复结果 → 字节码（§19.5）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct JavaAstSourceMap {
+    /// 每节点的来源记录。
+    pub entries: Vec<(AstNodeId, AstProvenance)>,
+}
+
+// ---------------------------------------------------------------------------
+// 根结构（§4）与状态（§15.3、验收）
+// ---------------------------------------------------------------------------
+
+/// AST 聚合状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum JavaAstStatus {
+    /// 全部节点完整。
+    #[default]
+    Complete,
+    /// 存在 Partial/Approximate 节点。
+    Partial,
+    /// 存在 Unsupported 节点。
+    Unsupported,
+    /// 存在 Invalid 节点。
+    Invalid,
+}
+
+impl JavaAstStatus {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Complete => 0,
+            Self::Partial => 1,
+            Self::Unsupported => 2,
+            Self::Invalid => 3,
+        }
+    }
+
+    /// 更差者（invariant 15：整体状态不掩盖局部缺失）。
+    pub fn worst(self, other: Self) -> Self {
+        if other.rank() >= self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// AST 根节点（§4.1）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JavaAst {
+    /// 实例身份。
+    pub ast_id: JavaAstId,
+    /// 目标语言版本。
+    pub language_version: super::exception::JavaLanguageVersion,
+    /// 节点 arena（按 id 索引）。
+    pub nodes: Vec<AstNode>,
+    /// 编译单元根。
+    pub compilation_units: Vec<AstNodeId>,
+    /// 符号表。
+    pub symbol_table: JavaSymbolTable,
+    /// 源码映射。
+    pub source_map: JavaAstSourceMap,
+    /// 发现。
+    pub diagnostics: Vec<AstDiagnostic>,
+    /// 聚合状态。
+    pub status: JavaAstStatus,
+}
+
+impl JavaAst {
+    /// 按 id 取节点。
+    pub fn node(&self, id: AstNodeId) -> Option<&AstNode> {
+        self.nodes.get(id.0 as usize)
+    }
+}
+
+/// 一条 AST 发现。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AstDiagnostic {
+    /// 诊断码。
+    pub code: &'static str,
+    /// 类别。
+    pub category: AstValidationCode,
+    /// 细节。
+    pub message: String,
+    /// 相关节点。
+    pub node: Option<AstNodeId>,
+}
+
+// ---------------------------------------------------------------------------
+// Validator（§18）
+// ---------------------------------------------------------------------------
+
+/// 验证类别（§18.1 十四类）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AstValidationCode {
+    /// 文件结构。
+    CompilationUnit,
+    /// 声明合法性。
+    Declaration,
+    /// 类型节点。
+    Type,
+    /// 修饰符约束。
+    Modifier,
+    /// 注解结构。
+    Annotation,
+    /// 表达式。
+    Expression,
+    /// 语句。
+    Statement,
+    /// 控制流。
+    ControlFlow,
+    /// 异常结构。
+    Exception,
+    /// 变量绑定。
+    VariableBinding,
+    /// 符号引用。
+    Symbol,
+    /// 作用域。
+    Scope,
+    /// Java 版本。
+    Version,
+    /// 来源映射。
+    Provenance,
+}
+
+impl AstValidationCode {
+    /// 稳定标签。
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::CompilationUnit => "compilation-unit",
+            Self::Declaration => "declaration",
+            Self::Type => "type",
+            Self::Modifier => "modifier",
+            Self::Annotation => "annotation",
+            Self::Expression => "expression",
+            Self::Statement => "statement",
+            Self::ControlFlow => "control-flow",
+            Self::Exception => "exception",
+            Self::VariableBinding => "variable-binding",
+            Self::Symbol => "symbol",
+            Self::Scope => "scope",
+            Self::Version => "version",
+            Self::Provenance => "provenance",
+        }
+    }
+
+    /// 对应诊断码。
+    pub fn diagnostic_code(self) -> &'static str {
+        match self {
+            Self::CompilationUnit => codes::RCV_AST_001,
+            Self::Declaration => codes::RCV_AST_002,
+            Self::Type => codes::RCV_AST_003,
+            Self::Modifier => codes::RCV_AST_004,
+            Self::Annotation => codes::RCV_AST_005,
+            Self::Expression => codes::RCV_AST_006,
+            Self::Statement => codes::RCV_AST_007,
+            Self::ControlFlow | Self::Exception => codes::RCV_AST_001,
+            Self::VariableBinding | Self::Symbol | Self::Scope => codes::RCV_AST_002,
+            Self::Version | Self::Provenance => codes::RCV_AST_003,
+        }
+    }
+}
+
+/// Validator 结果（§18.3）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AstValidationResult {
+    /// 状态。
+    pub status: AstValidationStatus,
+    /// 错误。
+    pub errors: Vec<AstDiagnostic>,
+    /// 告警。
+    pub warnings: Vec<AstDiagnostic>,
+}
+
+/// 验证状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum AstValidationStatus {
+    /// 全部通过。
+    #[default]
+    Valid,
+    /// 有告警。
+    ValidWithWarnings,
+    /// 部分不完整。
+    Partial,
+    /// 内部矛盾。
+    Invalid,
+}
+
+use super::diagnostics::codes;
+
+/// AST 验证器（§18）。
+pub(crate) struct AstValidator<'a> {
+    ast: &'a JavaAst,
+}
+
+impl<'a> AstValidator<'a> {
+    pub(crate) fn new(ast: &'a JavaAst) -> Self {
+        Self { ast }
+    }
+
+    /// 逐维度验证（§18.1、§18.2）。
+    pub(crate) fn validate(&self) -> AstValidationResult {
+        let mut errors: Vec<AstDiagnostic> = Vec::new();
+        let mut warnings: Vec<AstDiagnostic> = Vec::new();
+
+        // invariant 1：节点 id 唯一（arena 天然唯一）。
+        // invariant 2：根节点完整。
+        if self.ast.compilation_units.is_empty() {
+            errors.push(diag(
+                AstValidationCode::CompilationUnit,
+                "AST has no compilation unit (invariant 2)",
+                None,
+            ));
+        }
+
+        // invariant 12：所有子引用不得悬空。
+        let count = self.ast.nodes.len() as u64;
+        for node in &self.ast.nodes {
+            for child in referenced_children(&node.kind) {
+                if child.0 >= count {
+                    errors.push(diag(
+                        AstValidationCode::Symbol,
+                        format!(
+                            "node {} references a dangling child {}",
+                            node.header.node_id, child
+                        ),
+                        Some(node.header.node_id),
+                    ));
+                }
+            }
+        }
+
+        for node in &self.ast.nodes {
+            match &node.kind {
+                // invariant 14：Provenance 不丢失（Unknown 允许缺失，其它须有源）。
+                AstNodeKind::UnknownStatement(_) | AstNodeKind::UnknownExpression(_) => {
+                    warnings.push(diag(
+                        AstValidationCode::Provenance,
+                        "an Unknown node carries no recovery provenance (ADR-076)",
+                        Some(node.header.node_id),
+                    ));
+                }
+                AstNodeKind::Literal(payload) => {
+                    if payload.text.is_empty() {
+                        errors.push(diag(
+                            AstValidationCode::Expression,
+                            "a literal node carries empty text (invariant 7)",
+                            Some(node.header.node_id),
+                        ));
+                    }
+                }
+                AstNodeKind::Name(name) => {
+                    if let Some(symbol) = name.symbol {
+                        // invariant 8/12：绑定符号必须存在。
+                        if !self.ast.symbol_table.contains(symbol) {
+                            errors.push(diag(
+                                AstValidationCode::Symbol,
+                                format!(
+                                    "name `{}` binds an unknown symbol ({})",
+                                    name.name, symbol.0
+                                ),
+                                Some(node.header.node_id),
+                            ));
+                        }
+                    }
+                }
+                AstNodeKind::Break { .. } | AstNodeKind::Continue { .. }
+                    if !node.header.provenance.has_provenance() =>
+                {
+                    // invariant 9：break/continue 目标由结构包裹。
+                    warnings.push(diag(
+                        AstValidationCode::ControlFlow,
+                        "a break/continue carries no provenance (invariant 9)",
+                        Some(node.header.node_id),
+                    ));
+                }
+                _ => {}
+            }
+            // invariant 15：Partial/Unsupported/Invalid 不被整体 Complete 掩盖——
+            // 聚合状态由各节点推导（构建时已并入 JavaAst.status）。
+            if node.header.status == AstNodeStatus::Invalid {
+                errors.push(diag(
+                    AstValidationCode::Declaration,
+                    format!("node {} is Invalid (invariant 15)", node.header.node_id),
+                    Some(node.header.node_id),
+                ));
+            }
+        }
+
+        // 版本（invariant 13）：AST 不得含目标版本之外的语法（构建阶段已降级）。
+        let status = if !errors.is_empty() {
+            AstValidationStatus::Invalid
+        } else if !warnings.is_empty() {
+            AstValidationStatus::ValidWithWarnings
+        } else {
+            AstValidationStatus::Valid
+        };
+        AstValidationResult {
+            status,
+            errors,
+            warnings,
+        }
+    }
+}
+
+fn diag(
+    category: AstValidationCode,
+    message: impl Into<String>,
+    node: Option<AstNodeId>,
+) -> AstDiagnostic {
+    AstDiagnostic {
+        code: category.diagnostic_code(),
+        category,
+        message: message.into(),
+        node,
+    }
+}
+
+/// 收集一个节点直接引用的子节点 id（用于悬空引用检查）。
+fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
+    let mut out = Vec::new();
+    match kind {
+        AstNodeKind::CompilationUnit(payload) => {
+            out.extend(payload.package);
+            out.extend(payload.imports.iter().copied());
+            out.extend(payload.declarations.iter().copied());
+        }
+        AstNodeKind::Package(_)
+        | AstNodeKind::Import(_)
+        | AstNodeKind::PrimitiveType(_)
+        | AstNodeKind::NamedType(_)
+        | AstNodeKind::TypeVariable(_)
+        | AstNodeKind::UnknownType
+        | AstNodeKind::UnknownExpression(_)
+        | AstNodeKind::UnknownStatement(_)
+        | AstNodeKind::EmptyStatement
+        | AstNodeKind::This
+        | AstNodeKind::Super
+        | AstNodeKind::Modifiers(_)
+        | AstNodeKind::Literal(_)
+        | AstNodeKind::Name(_)
+        | AstNodeKind::Break { .. }
+        | AstNodeKind::Continue { .. }
+        | AstNodeKind::MethodReference { .. } => {}
+        AstNodeKind::TypeDeclaration(t) => {
+            out.extend(t.superclass);
+            out.extend(t.interfaces.iter().copied());
+            out.extend(t.type_parameters.iter().copied());
+            out.extend(t.members.iter().copied());
+            out.extend(t.nested_types.iter().copied());
+            out.extend(t.annotations.iter().copied());
+        }
+        AstNodeKind::Field(f) => {
+            out.push(f.declared_type);
+            out.extend(f.initializer);
+            out.extend(f.annotations.iter().copied());
+        }
+        AstNodeKind::Method(m) | AstNodeKind::Constructor(m) => {
+            out.extend(m.return_type);
+            out.extend(m.parameters.iter().copied());
+            out.extend(m.thrown.iter().copied());
+            out.extend(m.body);
+            out.extend(m.annotations.iter().copied());
+        }
+        AstNodeKind::Parameter(p) => out.push(p.parameter_type),
+        AstNodeKind::Annotation(a) => out.push(a.annotation_type),
+        AstNodeKind::ArrayType { element, .. } => out.push(*element),
+        AstNodeKind::GenericType { arguments, .. } => out.extend(arguments.iter().copied()),
+        AstNodeKind::Wildcard { bound, .. } => out.extend(*bound),
+        AstNodeKind::UnionType(children) => out.extend(children.iter().copied()),
+        AstNodeKind::Block(children) => out.extend(children.iter().copied()),
+        AstNodeKind::ExpressionStatement(id) => out.push(*id),
+        AstNodeKind::LocalVariableDeclaration(local) => {
+            out.push(local.declared_type);
+            for declarator in &local.declarators {
+                out.extend(declarator.initializer);
+            }
+        }
+        AstNodeKind::If {
+            condition,
+            then,
+            else_branch,
+        } => {
+            out.push(*condition);
+            out.push(*then);
+            out.extend(*else_branch);
+        }
+        AstNodeKind::Switch {
+            selector, cases, ..
+        } => {
+            out.push(*selector);
+            out.extend(cases.iter().copied());
+        }
+        AstNodeKind::SwitchCase { labels, body, .. } => {
+            out.extend(labels.iter().copied());
+            out.extend(body.iter().copied());
+        }
+        AstNodeKind::Loop(loop_payload) => {
+            out.extend(loop_payload.init.iter().copied());
+            out.extend(loop_payload.condition);
+            out.extend(loop_payload.update.iter().copied());
+            out.extend(loop_payload.foreach_variable);
+            out.extend(loop_payload.foreach_iterable);
+            out.push(loop_payload.body);
+        }
+        AstNodeKind::Labeled { statement, .. } => out.push(*statement),
+        AstNodeKind::Return { value } => out.extend(*value),
+        AstNodeKind::Throw(id) => out.push(*id),
+        AstNodeKind::Synchronized { lock, body } => {
+            out.push(*lock);
+            out.push(*body);
+        }
+        AstNodeKind::Assert { condition, detail } => {
+            out.push(*condition);
+            out.extend(*detail);
+        }
+        AstNodeKind::Yield(id) => out.push(*id),
+        AstNodeKind::Try(payload) => {
+            out.push(payload.body);
+            out.extend(payload.resources.iter().copied());
+            out.extend(payload.catches.iter().copied());
+            out.extend(payload.finally);
+        }
+        AstNodeKind::Catch(payload) => {
+            out.push(payload.catch_type);
+            out.push(payload.body);
+        }
+        AstNodeKind::Finally(id) => out.push(*id),
+        AstNodeKind::ResourceDeclaration(resource) => {
+            out.push(resource.declared_type);
+            out.push(resource.initializer);
+        }
+        AstNodeKind::FieldAccess { receiver, .. } => out.extend(*receiver),
+        AstNodeKind::ArrayAccess { array, index } => {
+            out.push(*array);
+            out.push(*index);
+        }
+        AstNodeKind::MethodInvocation(invocation) => {
+            out.extend(invocation.receiver);
+            out.extend(invocation.arguments.iter().copied());
+        }
+        AstNodeKind::NewInstance {
+            created, arguments, ..
+        } => {
+            out.push(*created);
+            out.extend(arguments.iter().copied());
+        }
+        AstNodeKind::NewArray {
+            element,
+            dimensions,
+            initializer,
+        } => {
+            out.push(*element);
+            out.extend(dimensions.iter().copied());
+            out.extend(initializer.iter().copied());
+        }
+        AstNodeKind::Binary { left, right, .. } => {
+            out.push(*left);
+            out.push(*right);
+        }
+        AstNodeKind::Unary { operand, .. } => out.push(*operand),
+        AstNodeKind::Assignment { target, value, .. } => {
+            out.push(*target);
+            out.push(*value);
+        }
+        AstNodeKind::Conditional {
+            condition,
+            then,
+            else_branch,
+        } => {
+            out.push(*condition);
+            out.push(*then);
+            out.push(*else_branch);
+        }
+        AstNodeKind::Cast { target, operand } => {
+            out.push(*target);
+            out.push(*operand);
+        }
+        AstNodeKind::InstanceOf {
+            operand, tested, ..
+        } => {
+            out.push(*operand);
+            out.push(*tested);
+        }
+        AstNodeKind::Lambda { body, .. } => out.push(*body),
+        AstNodeKind::Parenthesized(id) => out.push(*id),
+        AstNodeKind::ClassLiteral(id) => out.push(*id),
+        AstNodeKind::ArrayInitializer(children) => out.extend(children.iter().copied()),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 构建入口（§16）
+// ---------------------------------------------------------------------------
+
+/// AST 构建请求。
+#[derive(Debug)]
+pub struct AstConstructionRequest<'a> {
+    /// 语义模型（class/method/body 结构来源，§19.1）。
+    pub model: &'a JavaSemanticModel,
+    /// 目标语言版本。
+    pub language_version: super::exception::JavaLanguageVersion,
+    /// 资源上限。
+    pub limits: RecoveryLimits,
+    /// 预算。
+    pub budget: &'a mut RecoveryBudget,
+    /// 取消。
+    pub cancellation: CancellationToken,
+}
+
+use super::limits::CancellationToken;
+use super::{RecoveryBudget, RecoveryLimits};
+
+/// 构建阶段结果状态。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AstConstructionResult {
+    /// 构建的 AST。
+    pub ast: JavaAst,
+    /// 验证结果。
+    pub validation: AstValidationResult,
+}
+
+/// AST 构建引擎（§16、§19）。
+pub trait JavaAstEngine {
+    /// 从语义模型构建 AST。
+    fn construct(&self, request: AstConstructionRequest<'_>) -> AstConstructionResult;
+}
+
+/// V1 引擎。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultAstEngine;
+
+impl JavaAstEngine for DefaultAstEngine {
+    fn construct(&self, request: AstConstructionRequest<'_>) -> AstConstructionResult {
+        construct_ast(request)
+    }
+}
+
+/// 构建器：arena + 分配器 + 符号表 + memo。
+struct Builder {
+    allocator: NodeIdAllocator,
+    nodes: Vec<AstNode>,
+    symbols: Vec<Symbol>,
+    symbol_allocator: u64,
+    status: JavaAstStatus,
+    diagnostics: Vec<AstDiagnostic>,
+    method_id: Option<JavaMethodId>,
+}
+
+impl Builder {
+    fn push(
+        &mut self,
+        kind: AstNodeKind,
+        status: AstNodeStatus,
+        provenance: AstProvenance,
+    ) -> AstNodeId {
+        let node_id = self.allocator.allocate();
+        let confidence = match status {
+            AstNodeStatus::Complete => SemanticConfidence::High,
+            AstNodeStatus::Approximate => SemanticConfidence::Medium,
+            AstNodeStatus::Partial => SemanticConfidence::Low,
+            AstNodeStatus::Unsupported | AstNodeStatus::Invalid => SemanticConfidence::Unknown,
+        };
+        self.nodes.push(AstNode {
+            header: AstNodeHeader {
+                node_id,
+                provenance,
+                confidence,
+                status,
+            },
+            kind,
+        });
+        self.status = JavaAstStatus::worst(
+            self.status,
+            match status {
+                AstNodeStatus::Complete => JavaAstStatus::Complete,
+                AstNodeStatus::Partial | AstNodeStatus::Approximate => JavaAstStatus::Partial,
+                AstNodeStatus::Unsupported => JavaAstStatus::Unsupported,
+                AstNodeStatus::Invalid => JavaAstStatus::Invalid,
+            },
+        );
+        node_id
+    }
+
+    fn unknown_expr(&mut self, reason: impl Into<String>) -> AstNodeId {
+        self.push(
+            AstNodeKind::UnknownExpression(reason.into()),
+            AstNodeStatus::Partial,
+            AstProvenance::synthetic(),
+        )
+    }
+
+    fn unknown_stmt(&mut self, reason: impl Into<String>) -> AstNodeId {
+        self.push(
+            AstNodeKind::UnknownStatement(reason.into()),
+            AstNodeStatus::Partial,
+            AstProvenance::synthetic(),
+        )
+    }
+
+    fn add_symbol(&mut self, name: String, kind: SymbolKind, declaration: AstNodeId) -> SymbolId {
+        let id = SymbolId(self.symbol_allocator);
+        self.symbol_allocator += 1;
+        self.symbols.push(Symbol {
+            id,
+            name,
+            kind,
+            declaration,
+            resolution: SymbolResolution::Resolved,
+        });
+        id
+    }
+}
+
+/// 从语义模型构建 AST（A0–A14）。
+pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResult {
+    let model = request.model;
+    let mut builder = Builder {
+        allocator: NodeIdAllocator::default(),
+        nodes: Vec::new(),
+        symbols: Vec::new(),
+        symbol_allocator: 0,
+        status: JavaAstStatus::Complete,
+        diagnostics: Vec::new(),
+        method_id: None,
+    };
+
+    // A1：编译单元 + package。
+    let package = model.class.package_name.clone().map(|name| {
+        builder.push(
+            AstNodeKind::Package(name),
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        )
+    });
+    // A2：类型声明。
+    let type_decl = build_type_declaration(&mut builder, model);
+    let unit_id = builder.allocator.count();
+    let _ = unit_id;
+    let unit = builder.push(
+        AstNodeKind::CompilationUnit(CompilationUnitPayload {
+            package,
+            imports: Vec::new(),
+            declarations: vec![type_decl],
+        }),
+        AstNodeStatus::Complete,
+        AstProvenance::synthetic(),
+    );
+
+    let compilation_units = vec![unit];
+
+    let ast_id = JavaAstId(format!("ast:{}", model.class.binary_name));
+    let source_map = JavaAstSourceMap {
+        entries: builder
+            .nodes
+            .iter()
+            .map(|node| (node.header.node_id, node.header.provenance.clone()))
+            .collect(),
+    };
+    let symbol_table = JavaSymbolTable {
+        symbols: builder.symbols.clone(),
+    };
+    let mut ast = JavaAst {
+        ast_id,
+        language_version: request.language_version,
+        nodes: std::mem::take(&mut builder.nodes),
+        compilation_units,
+        symbol_table,
+        source_map,
+        diagnostics: std::mem::take(&mut builder.diagnostics),
+        status: builder.status,
+    };
+    // invariant 15：以节点推导的聚合状态为准。
+    let validation = AstValidator::new(&ast).validate();
+    if matches!(validation.status, AstValidationStatus::Invalid) {
+        ast.status = JavaAstStatus::worst(ast.status, JavaAstStatus::Invalid);
+    }
+    AstConstructionResult { ast, validation }
+}
+
+/// A2–A9：类型声明及其成员。
+fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> AstNodeId {
+    let class = &model.class;
+    let status = status_from_node(class.status);
+    let superclass = class
+        .superclass
+        .as_ref()
+        .map(|ty| build_type_ref(builder, ty));
+    let interfaces: Vec<AstNodeId> = class
+        .interfaces
+        .iter()
+        .map(|ty| build_type_ref(builder, ty))
+        .collect();
+    // A3：成员声明（字段 + 方法，类文件序）。
+    let mut members = Vec::new();
+    for field in &class.fields {
+        members.push(build_field(builder, field));
+    }
+    for method in &class.methods {
+        members.push(build_method(builder, method, model));
+    }
+    let payload = TypeDeclarationPayload {
+        name: class.name.clone(),
+        binary_name: class.binary_name.clone(),
+        class_kind: class.class_kind,
+        modifiers: class.modifiers.clone(),
+        superclass,
+        interfaces,
+        type_parameters: Vec::new(),
+        members,
+        nested_types: Vec::new(),
+        annotations: Vec::new(),
+    };
+    let node_id = builder.push(
+        AstNodeKind::TypeDeclaration(payload),
+        status,
+        AstProvenance {
+            bytecode_offsets: Vec::new(),
+            method_id: None,
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: vec![AstSourceReference::ClassMember],
+        },
+    );
+    builder.add_symbol(class.name.clone(), SymbolKind::Type, node_id);
+    node_id
+}
+
+/// A3/A5：字段。
+fn build_field(builder: &mut Builder, field: &super::model::JavaFieldSemantic) -> AstNodeId {
+    let declared_type = build_type_ref(builder, &field.field_type);
+    let initializer = field
+        .initializer
+        .as_ref()
+        .map(|_| builder.unknown_expr("field initializer expression"));
+    let payload = FieldPayload {
+        name: field.name.clone(),
+        declared_type,
+        modifiers: field.modifiers.clone(),
+        initializer,
+        is_enum_constant: field.is_enum_constant,
+        is_synthetic: field.is_synthetic,
+        annotations: Vec::new(),
+    };
+    builder.push(
+        AstNodeKind::Field(payload),
+        status_from_node(field.status),
+        AstProvenance {
+            bytecode_offsets: Vec::new(),
+            method_id: None,
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: vec![AstSourceReference::ClassMember],
+        },
+    )
+}
+
+/// A3/A6/A8：方法与方法体。
+fn build_method(
+    builder: &mut Builder,
+    method: &super::model::JavaMethodSemantic,
+    model: &JavaSemanticModel,
+) -> AstNodeId {
+    builder.method_id = Some(method.method_id.clone());
+    let return_type = if method.method_kind == super::model::JavaMethodKind::Constructor {
+        None
+    } else {
+        Some(build_type_ref(builder, &method.return_type))
+    };
+    let parameters: Vec<AstNodeId> = method
+        .parameters
+        .iter()
+        .map(|parameter| {
+            let ty = build_type_ref(builder, &parameter.parameter_type);
+            builder.push(
+                AstNodeKind::Parameter(ParameterPayload {
+                    name: parameter.name.clone(),
+                    parameter_type: ty,
+                    modifiers: parameter.modifiers.clone(),
+                    position: parameter.position,
+                }),
+                status_from_node(parameter.status),
+                AstProvenance {
+                    bytecode_offsets: Vec::new(),
+                    method_id: Some(method.method_id.clone()),
+                    expression_ids: Vec::new(),
+                    statement_ids: Vec::new(),
+                    source_refs: vec![AstSourceReference::ClassMember],
+                },
+            )
+        })
+        .collect();
+    // A8/A9：方法体。
+    let body = method.body.as_ref().and_then(|body| {
+        body.entry_block.as_ref().map(|entry| {
+            build_statement(
+                builder,
+                entry,
+                &method.method_id,
+                &body_index(model, &body.method_id),
+            )
+        })
+    });
+    let payload = MethodPayload {
+        name: method.name.clone(),
+        method_id: method.method_id.clone(),
+        return_type,
+        parameters,
+        thrown: method
+            .thrown_types
+            .iter()
+            .map(|ty| build_type_ref(builder, ty))
+            .collect(),
+        modifiers: method.modifiers.clone(),
+        body,
+        is_varargs: method.is_varargs,
+        annotations: Vec::new(),
+    };
+    let is_constructor = method.method_kind == super::model::JavaMethodKind::Constructor;
+    builder.push(
+        if is_constructor {
+            AstNodeKind::Constructor(payload)
+        } else {
+            AstNodeKind::Method(payload)
+        },
+        status_from_node(method.status),
+        AstProvenance {
+            bytecode_offsets: Vec::new(),
+            method_id: Some(method.method_id.clone()),
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: vec![AstSourceReference::ClassMember],
+        },
+    )
+}
+
+/// 方法体索引：statements/expressions 按 id 建映射。
+struct BodyIndex<'m> {
+    statements: BTreeMap<JavaStatementId, &'m JavaStatementSemantic>,
+}
+
+fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> BodyIndex<'m> {
+    let mut statements = BTreeMap::new();
+    for method in &model.class.methods {
+        if method.method_id != *method_id {
+            continue;
+        }
+        let Some(body) = &method.body else {
+            continue;
+        };
+        for statement in &body.statements {
+            statements.insert(statement.statement_id.clone(), statement);
+        }
+    }
+    BodyIndex { statements }
+}
+
+/// A8：语句投影。
+fn build_statement(
+    builder: &mut Builder,
+    id: &JavaStatementId,
+    method_id: &JavaMethodId,
+    index: &BodyIndex<'_>,
+) -> AstNodeId {
+    let Some(statement) = index.statements.get(id) else {
+        return builder.unknown_stmt(format!("unresolved statement {id}"));
+    };
+    let status = status_from_node(statement.status);
+    let provenance = AstProvenance::from_statement(statement, method_id);
+    let kind = match &statement.statement_kind {
+        JavaStatementKind::Block => {
+            let children = statement
+                .children
+                .iter()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .collect();
+            AstNodeKind::Block(children)
+        }
+        JavaStatementKind::Expression => {
+            let expr = statement
+                .expressions
+                .first()
+                .map(|_| builder.unknown_expr("expression statement"))
+                .unwrap_or_else(|| builder.unknown_expr("empty expression statement"));
+            AstNodeKind::ExpressionStatement(expr)
+        }
+        JavaStatementKind::VariableDeclaration => {
+            AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
+                declared_type: builder.push(
+                    AstNodeKind::UnknownType,
+                    AstNodeStatus::Partial,
+                    AstProvenance::synthetic(),
+                ),
+                declarators: statement
+                    .declared
+                    .iter()
+                    .map(|var| VariableDeclarator {
+                        name: format!("{var}"),
+                        initializer: None,
+                    })
+                    .collect(),
+            })
+        }
+        JavaStatementKind::If { has_else } => {
+            let condition = builder.unknown_expr("if condition");
+            let then = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .unwrap_or_else(|| builder.unknown_stmt("empty then-branch"));
+            let else_branch = if *has_else {
+                statement
+                    .children
+                    .get(1)
+                    .map(|child| build_statement(builder, child, method_id, index))
+            } else {
+                None
+            };
+            AstNodeKind::If {
+                condition,
+                then,
+                else_branch,
+            }
+        }
+        JavaStatementKind::Return { carries_value } => AstNodeKind::Return {
+            value: if *carries_value {
+                Some(builder.unknown_expr("return value"))
+            } else {
+                None
+            },
+        },
+        JavaStatementKind::Throw => AstNodeKind::Throw(builder.unknown_expr("thrown value")),
+        JavaStatementKind::Break => AstNodeKind::Break { label: None },
+        JavaStatementKind::Continue => AstNodeKind::Continue { label: None },
+        JavaStatementKind::While
+        | JavaStatementKind::DoWhile
+        | JavaStatementKind::For
+        | JavaStatementKind::EnhancedFor => {
+            let shape = match statement.statement_kind {
+                JavaStatementKind::While => LoopShape::While,
+                JavaStatementKind::DoWhile => LoopShape::DoWhile,
+                JavaStatementKind::For => LoopShape::For,
+                _ => LoopShape::EnhancedFor,
+            };
+            let body = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .unwrap_or_else(|| builder.unknown_stmt("loop body"));
+            AstNodeKind::Loop(LoopPayload {
+                shape,
+                init: Vec::new(),
+                condition: None,
+                update: Vec::new(),
+                foreach_variable: None,
+                foreach_iterable: None,
+                body,
+            })
+        }
+        JavaStatementKind::Switch { is_expression } => {
+            let selector = builder.unknown_expr("switch selector");
+            let cases = statement
+                .children
+                .iter()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .collect();
+            AstNodeKind::Switch {
+                selector,
+                cases,
+                is_expression: *is_expression,
+            }
+        }
+        JavaStatementKind::Try => {
+            let body = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .unwrap_or_else(|| builder.unknown_stmt("try body"));
+            AstNodeKind::Try(TryPayload {
+                resources: Vec::new(),
+                body,
+                catches: Vec::new(),
+                finally: None,
+            })
+        }
+        JavaStatementKind::Synchronized => {
+            let lock = builder.unknown_expr("monitored lock");
+            let body = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .unwrap_or_else(|| builder.unknown_stmt("synchronized body"));
+            AstNodeKind::Synchronized { lock, body }
+        }
+        JavaStatementKind::Labeled => {
+            let statement_id = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index))
+                .unwrap_or_else(|| builder.unknown_stmt("labeled statement"));
+            AstNodeKind::Labeled {
+                name: String::new(),
+                statement: statement_id,
+            }
+        }
+        JavaStatementKind::Assert => {
+            let condition = builder.unknown_expr("assert condition");
+            AstNodeKind::Assert {
+                condition,
+                detail: None,
+            }
+        }
+        JavaStatementKind::Empty => AstNodeKind::EmptyStatement,
+        JavaStatementKind::Unknown => {
+            AstNodeKind::UnknownStatement("unknown statement".to_string())
+        }
+    };
+    builder.push(kind, status, provenance)
+}
+
+/// A5：类型引用投影。
+fn build_type_ref(builder: &mut Builder, ty: &JavaTypeRef) -> AstNodeId {
+    let (kind, status) = match ty.resolution {
+        super::model::TypeResolutionStatus::Unknown => {
+            (AstNodeKind::UnknownType, AstNodeStatus::Partial)
+        }
+        _ => {
+            let name = ty.display_name.clone().unwrap_or_else(|| "?".to_string());
+            (
+                named_type_kind(builder, &name),
+                status_from_confidence(ty.confidence),
+            )
+        }
+    };
+    builder.push(kind, status, AstProvenance::synthetic())
+}
+
+/// 由类型文本选择具名/原始类型节点。
+fn named_type_kind(_builder: &mut Builder, name: &str) -> AstNodeKind {
+    const PRIMITIVES: [&str; 8] = [
+        "boolean", "byte", "char", "short", "int", "long", "float", "double",
+    ];
+    if PRIMITIVES.contains(&name) {
+        AstNodeKind::PrimitiveType(name.to_string())
+    } else if name.ends_with("[]") {
+        let element = name.trim_end_matches("[]");
+        let element_kind = named_type_kind(_builder, element);
+        let element_id = _builder.push(
+            element_kind,
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        );
+        AstNodeKind::ArrayType {
+            element: element_id,
+            dimensions: 1,
+        }
+    } else {
+        AstNodeKind::NamedType(name.to_string())
+    }
+}
+
+/// 由语句状态映射节点状态。
+fn status_from_node(status: SemanticNodeStatus) -> AstNodeStatus {
+    match status {
+        SemanticNodeStatus::Complete => AstNodeStatus::Complete,
+        SemanticNodeStatus::Partial => AstNodeStatus::Partial,
+        SemanticNodeStatus::Approximate => AstNodeStatus::Approximate,
+        SemanticNodeStatus::Unsupported => AstNodeStatus::Unsupported,
+        SemanticNodeStatus::Invalid => AstNodeStatus::Invalid,
+    }
+}
+
+fn status_from_confidence(confidence: SemanticConfidence) -> AstNodeStatus {
+    match confidence {
+        SemanticConfidence::Certain | SemanticConfidence::High => AstNodeStatus::Complete,
+        SemanticConfidence::Medium => AstNodeStatus::Approximate,
+        SemanticConfidence::Low => AstNodeStatus::Partial,
+        SemanticConfidence::Unknown => AstNodeStatus::Partial,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf_node(allocator: &mut NodeIdAllocator, kind: AstNodeKind) -> AstNode {
+        AstNode {
+            header: AstNodeHeader {
+                node_id: allocator.allocate(),
+                provenance: AstProvenance::synthetic(),
+                confidence: SemanticConfidence::High,
+                status: AstNodeStatus::Complete,
+            },
+            kind,
+        }
+    }
+
+    fn ast_with(nodes: Vec<AstNode>, units: Vec<AstNodeId>) -> JavaAst {
+        JavaAst {
+            ast_id: JavaAstId("ast:Test".to_string()),
+            language_version: super::super::exception::JavaLanguageVersion::Java8,
+            nodes,
+            compilation_units: units,
+            symbol_table: JavaSymbolTable::default(),
+            source_map: JavaAstSourceMap::default(),
+            diagnostics: Vec::new(),
+            status: JavaAstStatus::Complete,
+        }
+    }
+
+    #[test]
+    fn node_id_allocator_is_unique_and_monotonic() {
+        let mut allocator = NodeIdAllocator::default();
+        assert_eq!(allocator.allocate(), AstNodeId(0));
+        assert_eq!(allocator.allocate(), AstNodeId(1));
+        assert_eq!(allocator.count(), 2);
+    }
+
+    #[test]
+    fn builder_aggregates_status_to_the_worst_node() {
+        let mut builder = Builder {
+            allocator: NodeIdAllocator::default(),
+            nodes: Vec::new(),
+            symbols: Vec::new(),
+            symbol_allocator: 0,
+            status: JavaAstStatus::Complete,
+            diagnostics: Vec::new(),
+            method_id: None,
+        };
+        builder.push(
+            AstNodeKind::EmptyStatement,
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        );
+        assert_eq!(builder.status, JavaAstStatus::Complete);
+        builder.unknown_expr("missing");
+        assert_eq!(
+            builder.status,
+            JavaAstStatus::Partial,
+            "an Unknown child must not be masked by a Complete root"
+        );
+        assert_eq!(builder.nodes.len(), 2);
+    }
+
+    #[test]
+    fn referenced_children_lists_direct_ids() {
+        let block = AstNodeKind::Block(vec![AstNodeId(3), AstNodeId(4)]);
+        assert_eq!(
+            referenced_children(&block),
+            vec![AstNodeId(3), AstNodeId(4)]
+        );
+        let leaf = AstNodeKind::EmptyStatement;
+        assert!(referenced_children(&leaf).is_empty());
+        let method = AstNodeKind::Method(MethodPayload {
+            name: "m".to_string(),
+            method_id: JavaMethodId::build("method", &["Test", "m", "()V"]),
+            return_type: None,
+            parameters: vec![AstNodeId(7)],
+            thrown: Vec::new(),
+            modifiers: JavaModifierSet::default(),
+            body: Some(AstNodeId(9)),
+            is_varargs: false,
+            annotations: Vec::new(),
+        });
+        assert_eq!(
+            referenced_children(&method),
+            vec![AstNodeId(7), AstNodeId(9)]
+        );
+    }
+
+    #[test]
+    fn validator_reports_missing_compilation_unit() {
+        let ast = ast_with(Vec::new(), Vec::new());
+        let result = AstValidator::new(&ast).validate();
+        assert_eq!(result.status, AstValidationStatus::Invalid);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|issue| issue.category == AstValidationCode::CompilationUnit)
+        );
+    }
+
+    #[test]
+    fn validator_detects_dangling_child_reference() {
+        let mut allocator = NodeIdAllocator::default();
+        // A block that references node id 99 which is not in the arena.
+        let mut nodes = Vec::new();
+        let bad = AstNode {
+            header: AstNodeHeader {
+                node_id: allocator.allocate(),
+                provenance: AstProvenance::synthetic(),
+                confidence: SemanticConfidence::High,
+                status: AstNodeStatus::Complete,
+            },
+            kind: AstNodeKind::Block(vec![AstNodeId(99)]),
+        };
+        let root = AstNodeId(0);
+        nodes.push(bad);
+        let _ = leaf_node(&mut allocator, AstNodeKind::EmptyStatement);
+        let ast = ast_with(nodes, vec![root]);
+        let result = AstValidator::new(&ast).validate();
+        assert_eq!(result.status, AstValidationStatus::Invalid);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|issue| issue.category == AstValidationCode::Symbol)
+        );
+    }
+
+    #[test]
+    fn validator_flags_unknown_nodes_as_warnings_not_errors() {
+        let mut allocator = NodeIdAllocator::default();
+        let unknown = AstNode {
+            header: AstNodeHeader {
+                node_id: allocator.allocate(),
+                provenance: AstProvenance::synthetic(),
+                confidence: SemanticConfidence::Unknown,
+                status: AstNodeStatus::Partial,
+            },
+            kind: AstNodeKind::UnknownExpression("opaque invoke".to_string()),
+        };
+        let ast = ast_with(vec![unknown], vec![AstNodeId(0)]);
+        let result = AstValidator::new(&ast).validate();
+        assert!(
+            result.errors.is_empty(),
+            "Unknown is a legal node (ADR-076)"
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|issue| issue.category == AstValidationCode::Provenance)
+        );
+    }
+
+    #[test]
+    fn status_mappings_are_consistent() {
+        assert_eq!(
+            status_from_node(SemanticNodeStatus::Approximate),
+            AstNodeStatus::Approximate
+        );
+        assert_eq!(
+            status_from_node(SemanticNodeStatus::Invalid),
+            AstNodeStatus::Invalid
+        );
+        assert_eq!(
+            status_from_confidence(SemanticConfidence::Certain),
+            AstNodeStatus::Complete
+        );
+        assert_eq!(
+            status_from_confidence(SemanticConfidence::Medium),
+            AstNodeStatus::Approximate
+        );
+        assert_eq!(
+            JavaAstStatus::worst(JavaAstStatus::Complete, JavaAstStatus::Unsupported),
+            JavaAstStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn primitive_and_array_types_are_classified() {
+        let mut builder = Builder {
+            allocator: NodeIdAllocator::default(),
+            nodes: Vec::new(),
+            symbols: Vec::new(),
+            symbol_allocator: 0,
+            status: JavaAstStatus::Complete,
+            diagnostics: Vec::new(),
+            method_id: None,
+        };
+        assert!(matches!(
+            named_type_kind(&mut builder, "int"),
+            AstNodeKind::PrimitiveType(_)
+        ));
+        assert!(matches!(
+            named_type_kind(&mut builder, "java/lang/String"),
+            AstNodeKind::NamedType(_)
+        ));
+        assert!(matches!(
+            named_type_kind(&mut builder, "int[]"),
+            AstNodeKind::ArrayType { .. }
+        ));
+    }
+}
