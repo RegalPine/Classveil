@@ -12,13 +12,17 @@
 //! Unsupported`（§8.4）；确定性双跑一致（§21）。
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 use crate::analysis::orchestration::{AnalysisOptions, MethodAnalyzer};
 use crate::classfile::parser::{ClassParser, ParseOptions};
 
 use super::adapter::{adapt_method_analysis, build_model};
 use super::ast::{AstConstructionRequest, AstValidationStatus, JavaAstStatus, construct_ast};
-use super::control_flow::{ControlFlowRecoveryRequest, recover_control_flow};
+use super::control_flow::{
+    ControlFlowRecoveryRequest, RegionId, RegionKind, RegionStatus, StructuredRegion,
+    recover_control_flow,
+};
 use super::exception::{ExceptionRecoveryRequest, recover_exceptions};
 use super::expression::{ExpressionRecoveryRequest, recover_expressions};
 use super::generator::{
@@ -27,7 +31,8 @@ use super::generator::{
 };
 use super::limits::CancellationToken;
 use super::model::{
-    JavaMethodBodySemantic, JavaMethodId, JavaTypeTable, SemanticNodeStatus, SemanticOrigin,
+    JavaMethodBodySemantic, JavaMethodId, JavaStatementId, JavaStatementKind,
+    JavaStatementSemantic, JavaTypeTable, SemanticNodeStatus, SemanticOrigin,
 };
 use super::quality::{
     EvaluationScope, EvaluationTarget, QualityAssessmentRequest, QualityAssessmentResult,
@@ -636,6 +641,11 @@ fn recover_method(
         cancellation: cancellation.clone(),
     });
     let control_status = control_flow.status;
+    let control_diagnostics = control_flow.diagnostics.clone();
+    let structure = control_flow
+        .result
+        .as_ref()
+        .and_then(|result| result.structure.clone());
 
     let exception = recover_exceptions(ExceptionRecoveryRequest {
         input,
@@ -647,6 +657,7 @@ fn recover_method(
         cancellation: cancellation.clone(),
     });
     let exception_status = exception.status;
+    let exception_diagnostics = exception.diagnostics.clone();
 
     let variables = recover_variables(VariableRecoveryRequest {
         input,
@@ -658,20 +669,58 @@ fn recover_method(
         cancellation: cancellation.clone(),
     });
     let variable_status = variables.status;
+    let variable_diagnostics = variables.diagnostics.clone();
 
-    // 装配 JavaMethodBodySemantic（statements/blocks/expressions/entry）。
+    // Expressions recovered by the SSA pass feed the expression pool.
     let expressions: Vec<super::model::JavaExpressionSemantic> = graph
         .nodes
         .iter()
         .map(|node| node.to_model_expression())
         .collect();
-    let entry_block = statements.body.as_ref().map(|block| block.block_id.clone());
+
+    // Materialize the structured control flow into a nested statement tree so
+    // the AST projector renders if/loop/try instead of a flat sequence
+    // (JRX-M4-011 §5.1: Method AST Construction consumes the region tree).
+    let mut structural: Vec<JavaStatementSemantic> = Vec::new();
+    let entry_block = match &structure {
+        Some(structured) => {
+            let forest: BTreeMap<RegionId, &StructuredRegion> = structured
+                .regions
+                .iter()
+                .map(|region| (region.region_id.clone(), region))
+                .collect();
+            Some(materialize_region(
+                &forest,
+                &structured.root,
+                &mut structural,
+            ))
+        }
+        None => statements.body.as_ref().map(|block| {
+            let id = JavaStatementId::from(format!("stmt-region:{}:body", method_id.as_str()));
+            let mut statement = JavaStatementSemantic::new(
+                id.clone(),
+                JavaStatementKind::Block,
+                SemanticOrigin::from_analysis(Vec::new()),
+                SemanticNodeStatus::Partial,
+            );
+            statement.children = block.statements.clone();
+            structural.push(statement);
+            id
+        }),
+    };
+
+    let mut all_statements = statements.statements.clone();
+    if let Some(structured) = &structure {
+        all_statements.extend(structured.structure_statements.iter().cloned());
+    }
+    all_statements.extend(structural);
+
     let body = JavaMethodBodySemantic {
         method_id: method_id.clone(),
-        entry_block: entry_block.clone(),
+        entry_block,
         blocks: statements.blocks.clone(),
-        statements: statements.statements.clone(),
-        expressions: expressions.clone(),
+        statements: all_statements,
+        expressions,
         controls: Vec::new(),
         scopes: Vec::new(),
         variables: Vec::new(),
@@ -681,7 +730,7 @@ fn recover_method(
         uncertainty: Vec::new(),
     };
 
-    let status = [
+    let raw_status = [
         expression.status,
         statement_status,
         control_status,
@@ -692,10 +741,24 @@ fn recover_method(
     .max_by_key(recovery_rank)
     .unwrap_or(RecoveryStatus::Complete);
 
+    // A produced body means expression + statement succeeded; a localized
+    // control/exception/variable failure degrades to Partial, never Failed
+    // (JRX-M4-011 §11 Partial 优先; ADR-106 失败保留诊断、绝不伪造).
+    let status = if raw_status == RecoveryStatus::Failed {
+        RecoveryStatus::Partial
+    } else {
+        raw_status
+    };
+
+    let mut diagnostics = Vec::new();
+    diagnostics.extend(control_diagnostics);
+    diagnostics.extend(exception_diagnostics);
+    diagnostics.extend(variable_diagnostics);
+
     MethodOutcome {
         body: Some(body),
         status,
-        diagnostics: Vec::new(),
+        diagnostics,
     }
 }
 
@@ -789,6 +852,146 @@ fn max_recovery(a: RecoveryStatus, b: RecoveryStatus) -> RecoveryStatus {
         b
     } else {
         a
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control-flow region materialization（§5.1 Method AST Construction 前置）
+// ---------------------------------------------------------------------------
+
+/// Bytecode offset embedded in a `@<offset>` id suffix (statements and regions
+/// both carry it), used to interleave a region's own statements with its child
+/// regions deterministically.
+fn id_bytecode_offset(id: &str) -> u64 {
+    match id.rfind('@') {
+        Some(at) => id[at + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(u64::MAX),
+        None => u64::MAX,
+    }
+}
+
+fn region_node_status(status: RegionStatus) -> SemanticNodeStatus {
+    match status {
+        RegionStatus::Valid => SemanticNodeStatus::Complete,
+        RegionStatus::Invalid => SemanticNodeStatus::Approximate,
+        _ => SemanticNodeStatus::Partial,
+    }
+}
+
+fn push_statement(
+    id: JavaStatementId,
+    kind: JavaStatementKind,
+    children: Vec<JavaStatementId>,
+    status: SemanticNodeStatus,
+    out: &mut Vec<JavaStatementSemantic>,
+) -> JavaStatementId {
+    let mut statement = JavaStatementSemantic::new(
+        id.clone(),
+        kind,
+        SemanticOrigin::from_analysis(Vec::new()),
+        status,
+    );
+    statement.children = children;
+    out.push(statement);
+    id
+}
+
+/// Wraps ordered items as a single `Block` unless there is exactly one (which
+/// is reused directly, avoiding a redundant brace layer for loop/if bodies).
+fn block_body(
+    items: &[JavaStatementId],
+    region_id: &RegionId,
+    status: SemanticNodeStatus,
+    out: &mut Vec<JavaStatementSemantic>,
+) -> JavaStatementId {
+    if items.len() == 1 {
+        return items[0].clone();
+    }
+    let id = JavaStatementId::from(format!("stmt-region:{region_id}:body"));
+    push_statement(id, JavaStatementKind::Block, items.to_vec(), status, out)
+}
+
+/// Orders a region's own statements and its materialized child regions by
+/// bytecode offset, preserving enumeration order on ties.
+fn ordered_items(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region: &StructuredRegion,
+    out: &mut Vec<JavaStatementSemantic>,
+) -> Vec<JavaStatementId> {
+    let mut keyed: Vec<(u64, usize, JavaStatementId)> = Vec::new();
+    for (index, statement) in region.statements.iter().enumerate() {
+        keyed.push((
+            id_bytecode_offset(statement.as_str()),
+            index,
+            statement.clone(),
+        ));
+    }
+    let base = region.statements.len();
+    for (index, child) in region.children.iter().enumerate() {
+        let id = materialize_region(forest, child, out);
+        keyed.push((id_bytecode_offset(child.as_str()), base + index, id));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, id)| id).collect()
+}
+
+/// Recursively turns one region (and its subtree) into a structural statement.
+fn materialize_region(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region_id: &RegionId,
+    out: &mut Vec<JavaStatementSemantic>,
+) -> JavaStatementId {
+    let Some(region) = forest.get(region_id) else {
+        return JavaStatementId::from(format!("stmt-region-missing:{region_id}"));
+    };
+    let items = ordered_items(forest, region, out);
+    let status = region_node_status(region.status);
+    let id = JavaStatementId::from(format!("stmt-region:{region_id}"));
+    match region.kind {
+        RegionKind::Loop => {
+            let body = block_body(&items, region_id, status, out);
+            push_statement(id, JavaStatementKind::While, vec![body], status, out)
+        }
+        RegionKind::Conditional => {
+            let body = block_body(&items, region_id, status, out);
+            push_statement(
+                id,
+                JavaStatementKind::If { has_else: false },
+                vec![body],
+                status,
+                out,
+            )
+        }
+        RegionKind::IfElse => push_statement(
+            id,
+            JavaStatementKind::If {
+                has_else: items.len() >= 2,
+            },
+            items,
+            status,
+            out,
+        ),
+        RegionKind::Switch => push_statement(
+            id,
+            JavaStatementKind::Switch {
+                is_expression: false,
+            },
+            items,
+            status,
+            out,
+        ),
+        RegionKind::Exception => {
+            let body = block_body(&items, region_id, status, out);
+            push_statement(id, JavaStatementKind::Try, vec![body], status, out)
+        }
+        RegionKind::Sequence
+        | RegionKind::Irreducible
+        | RegionKind::Unstructured
+        | RegionKind::Unknown => push_statement(id, JavaStatementKind::Block, items, status, out),
     }
 }
 
