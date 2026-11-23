@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use classveil_application::bootstrap::ArtifactStoragePort;
 use classveil_application::error::ApplicationError;
+use classveil_application::repo::ArtifactStorageReader;
 use classveil_platform::ensure_directory;
 use thiserror::Error;
 
@@ -62,6 +63,23 @@ impl ArtifactStoragePort for FileArtifactStorage {
             })?;
         }
         Ok(())
+    }
+}
+
+impl ArtifactStorageReader for FileArtifactStorage {
+    fn read(&self, storage_key: &str) -> Result<Vec<u8>, ApplicationError> {
+        // Path safety (§10.5): a storage key is relative and must never escape
+        // the artifact root via `..` or an absolute path.
+        let key = std::path::Path::new(storage_key);
+        if key.is_absolute() || storage_key.split('/').any(|part| part == "..") {
+            return Err(ApplicationError::Validation {
+                reason: "artifact storage key escapes the artifact root".into(),
+            });
+        }
+        std::fs::read(self.root.join(key)).map_err(|source| ApplicationError::Storage {
+            operation: "artifact.read".into(),
+            source: Box::new(source),
+        })
     }
 }
 

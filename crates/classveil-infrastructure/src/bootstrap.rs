@@ -10,12 +10,20 @@
 
 use std::sync::Arc;
 
+use classveil_application::assembly::{ApplicationServices, ServiceDependencies};
 use classveil_application::bootstrap::{
     ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths,
     ArtifactStoragePort, BootstrapOptions, ConfigError, DatabasePort, PathError,
     PipelineRuntimePort, ShutdownPolicy, TaskRuntimePort,
 };
+use classveil_application::common::IdGenerator;
 use classveil_application::error::ApplicationError;
+use classveil_application::memory::{
+    MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
+    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
+};
+use classveil_application::ports::{SystemClock, TaskQueuePort};
+use classveil_application::repo::ArtifactStorageReader;
 use classveil_platform::{
     ApplicationDirectories, PlatformError, PlatformInfo, SystemDirectories, current_platform,
     ensure_directory,
@@ -25,7 +33,7 @@ use thiserror::Error;
 use crate::artifact::FileArtifactStorage;
 use crate::database::{DatabaseError, SqliteDatabase};
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
-use crate::runtime::{PipelineRuntime, TaskRuntime};
+use crate::runtime::{PendingPipeline, PipelineRuntime, TaskRuntime};
 
 /// Application startup failures at the composition boundary (§12.1).
 #[derive(Debug, Error)]
@@ -71,13 +79,6 @@ impl BootstrapError {
         }
     }
 }
-
-/// The eight Application services (WF-102 assembles the concrete adapters).
-///
-/// WF-101 ships an empty placeholder so the context shape is stable; the
-/// service trait objects are added by WF-102 without changing callers.
-#[derive(Debug, Default)]
-pub struct ApplicationServices;
 
 /// Assembled application dependencies owned by the entry point for the whole
 /// process lifetime (§8.2).
@@ -227,8 +228,27 @@ impl ApplicationBootstrap {
         task_runtime.start().map_err(BootstrapError::Runtime)?;
         let pipeline_runtime = Arc::new(PipelineRuntime::new(options.enable_recovery));
 
-        // 8. Assemble services and reach Ready (§8.3, §9.3).
-        let services = Arc::new(ApplicationServices);
+        // 8. Assemble services and reach Ready (§8.3, §9.3, WF-102 §16).
+        //    WF-102 wires in-memory repositories; WF-105/106/107 replace the
+        //    task/result/artifact stores with SQLite-backed adapters and WF-104
+        //    replaces PendingPipeline with the engine-backed M1–M4 execution.
+        //    The concrete adapters are coerced to their port trait objects.
+        let artifact_storage: Arc<dyn ArtifactStorageReader> = artifacts.clone();
+        let queue: Arc<dyn TaskQueuePort> = task_runtime.clone();
+        let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
+            projects: Arc::new(MemoryProjectRepository::default()),
+            inputs: Arc::new(MemoryInputRepository::default()),
+            tasks: Arc::new(MemoryTaskRepository::default()),
+            results: Arc::new(MemoryResultRepository::default()),
+            artifacts: Arc::new(MemoryArtifactRepository::default()),
+            diagnostics: Arc::new(MemoryDiagnosticRepository::default()),
+            configuration: Arc::new(MemoryConfigurationRepository::new(config.clone())),
+            artifact_storage,
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(IdGenerator::new()),
+            queue,
+            pipeline: Arc::new(PendingPipeline),
+        }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {
             task_runtime

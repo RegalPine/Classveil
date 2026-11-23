@@ -1,0 +1,557 @@
+//! Application Services integration tests (JRX-M5-WF-102 §17, APP-SVC-001…015).
+//!
+//! The eight services are assembled from in-memory repositories plus
+//! configurable fakes for the clock, id generator, task queue and pipeline, so
+//! submission/execution/cancellation are exercised deterministically without a
+//! real engine (WF-104) or SQLite (WF-105/107).
+
+use std::sync::{Arc, Mutex};
+
+use classveil_application::assembly::{ApplicationServices, ServiceDependencies};
+use classveil_application::bootstrap::ApplicationConfig;
+use classveil_application::common::{
+    ArtifactId, ArtifactKind, DiagnosticId, DiagnosticSeverity, IdGenerator, InputId, PageRequest,
+    ProjectId, ResultId, TaskId, TaskStatus, Timestamp,
+};
+use classveil_application::dto::{
+    CreateProjectRequest, DecompileOptions, DecompileRequest, InputOptions, InputSource,
+    RegisterInputRequest,
+};
+use classveil_application::error::ApplicationError;
+use classveil_application::memory::{
+    MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
+    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
+};
+use classveil_application::ports::{
+    FixedClock, PipelineExecutionPort, PipelineJob, PipelineOutcome, QueuedJob, TaskQueuePort,
+};
+use classveil_application::repo::{
+    ArtifactRecord, ArtifactRepository, ArtifactStorageReader, DiagnosticQuery, DiagnosticRecord,
+    DiagnosticRepository,
+};
+use classveil_application::{InputStatus, ResultStatus};
+
+// --- Fakes -----------------------------------------------------------------
+
+/// A queue fake selectable per test.
+#[derive(Clone)]
+enum QueueMode {
+    /// Run the job synchronously on enqueue.
+    RunNow,
+    /// Accept but never run (task stays Queued).
+    NeverRun,
+    /// Reject enqueue (runtime unavailable).
+    Fail,
+}
+
+struct FakeQueue {
+    mode: QueueMode,
+    cancelled: Arc<Mutex<Vec<TaskId>>>,
+}
+
+impl TaskQueuePort for FakeQueue {
+    fn enqueue(&self, job: QueuedJob) -> Result<(), ApplicationError> {
+        match self.mode {
+            QueueMode::RunNow => {
+                job();
+                Ok(())
+            }
+            QueueMode::NeverRun => Ok(()),
+            QueueMode::Fail => Err(ApplicationError::Runtime {
+                reason: "queue full".into(),
+            }),
+        }
+    }
+    fn cancel(&self, task_id: &TaskId) -> Result<(), ApplicationError> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(task_id.clone());
+        Ok(())
+    }
+}
+
+struct FakePipeline {
+    fail: bool,
+}
+
+impl PipelineExecutionPort for FakePipeline {
+    fn execute(&self, _job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
+        if self.fail {
+            Err(ApplicationError::Internal {
+                reason: "engine boom".into(),
+            })
+        } else {
+            Ok(PipelineOutcome {
+                status: TaskStatus::Completed,
+                completed_units: Some(3),
+                total_units: Some(3),
+            })
+        }
+    }
+}
+
+struct FakeStorage {
+    content: Vec<u8>,
+}
+
+impl ArtifactStorageReader for FakeStorage {
+    fn read(&self, _storage_key: &str) -> Result<Vec<u8>, ApplicationError> {
+        Ok(self.content.clone())
+    }
+}
+
+// --- Harness ---------------------------------------------------------------
+
+struct Harness {
+    services: Arc<ApplicationServices>,
+    artifacts: Arc<MemoryArtifactRepository>,
+    diagnostics: Arc<MemoryDiagnosticRepository>,
+    cancelled: Arc<Mutex<Vec<TaskId>>>,
+}
+
+fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
+    let artifacts = Arc::new(MemoryArtifactRepository::default());
+    let diagnostics = Arc::new(MemoryDiagnosticRepository::default());
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
+        projects: Arc::new(MemoryProjectRepository::default()),
+        inputs: Arc::new(MemoryInputRepository::default()),
+        tasks: Arc::new(MemoryTaskRepository::default()),
+        results: Arc::new(MemoryResultRepository::default()),
+        artifacts: artifacts.clone(),
+        diagnostics: diagnostics.clone(),
+        configuration: Arc::new(MemoryConfigurationRepository::new(
+            ApplicationConfig::default(),
+        )),
+        artifact_storage: Arc::new(FakeStorage {
+            content: b"class Foo {}".to_vec(),
+        }),
+        clock: Arc::new(FixedClock::new(Timestamp::from_unix_millis(
+            1_700_000_000_000,
+        ))),
+        ids: Arc::new(IdGenerator::with_nonce(0xabcd)),
+        queue: Arc::new(FakeQueue {
+            mode: queue_mode,
+            cancelled: Arc::clone(&cancelled),
+        }),
+        pipeline: Arc::new(FakePipeline {
+            fail: pipeline_fail,
+        }),
+    }));
+    Harness {
+        services,
+        artifacts,
+        diagnostics,
+        cancelled,
+    }
+}
+
+/// Creates a project and a validated (Ready) class-file input backed by a real
+/// temporary file, returning their ids.
+fn ready_input(
+    services: &ApplicationServices,
+    temp: &std::path::Path,
+) -> (ProjectId, InputId, tempfile::TempDir) {
+    let project = services
+        .project
+        .create_project(CreateProjectRequest {
+            name: "Demo".into(),
+            description: None,
+            workspace_path: None,
+        })
+        .expect("create project");
+
+    let class_dir = tempfile::tempdir().expect("temp");
+    let class_path = class_dir.path().join("A.class");
+    std::fs::write(&class_path, b"\xCA\xFE\xBA\xBE").expect("write class");
+    let _ = temp; // caller-owned temp kept alive by the returned TempDir
+
+    let input = services
+        .input
+        .register_input(RegisterInputRequest {
+            project_id: project.id.clone(),
+            source: InputSource::ClassFile(class_path),
+            options: InputOptions::default(),
+        })
+        .expect("register input");
+    let validated = services.input.validate_input(&input.id).expect("validate");
+    assert_eq!(validated.status, InputStatus::Ready);
+    (project.id, input.id, class_dir)
+}
+
+fn decompile_request(project_id: &ProjectId, input_id: &InputId) -> DecompileRequest {
+    DecompileRequest {
+        project_id: project_id.clone(),
+        input_id: input_id.clone(),
+        options: DecompileOptions::default(),
+    }
+}
+
+// --- APP-SVC-001…003: project + input registration -------------------------
+
+#[test]
+fn app_svc_001_create_project() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let project = harness
+        .services
+        .project
+        .create_project(CreateProjectRequest {
+            name: "Demo".into(),
+            description: Some("d".into()),
+            workspace_path: None,
+        })
+        .expect("create");
+    assert!(project.id.as_str().starts_with("prj-"));
+    let fetched = harness
+        .services
+        .project
+        .get_project(&project.id)
+        .expect("get");
+    assert_eq!(fetched.name, "Demo");
+}
+
+#[test]
+fn app_svc_002_003_register_class_and_archive_input() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let input = harness.services.input.get_input(&input_id).expect("get");
+    assert_eq!(input.project_id, project_id);
+    assert_eq!(input.status, InputStatus::Ready);
+
+    // An archive input registers under the Archive kind.
+    let archive = temp.path().join("app.jar");
+    std::fs::write(&archive, b"PK").expect("write jar");
+    let registered = harness
+        .services
+        .input
+        .register_input(RegisterInputRequest {
+            project_id: project_id.clone(),
+            source: InputSource::Archive(archive),
+            options: InputOptions::default(),
+        })
+        .expect("register archive");
+    assert_eq!(
+        registered.source_kind,
+        classveil_application::InputSourceKind::Archive
+    );
+}
+
+// --- APP-SVC-004/005/007: submit, query, result ----------------------------
+
+#[test]
+fn app_svc_004_005_007_submit_query_result() {
+    let harness = harness(QueueMode::RunNow, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+
+    let submission = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit");
+    assert!(submission.task_id.as_str().starts_with("task-"));
+    assert_eq!(submission.status, TaskStatus::Queued);
+
+    // The synchronous fake ran the pipeline, so the task is now terminal.
+    let task = harness
+        .services
+        .task
+        .get_task(&submission.task_id)
+        .expect("get task");
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(task.progress.percentage, Some(100.0));
+    assert!(task.started_at.is_some() && task.completed_at.is_some());
+
+    let result = harness
+        .services
+        .result
+        .get_result_for_task(&submission.task_id)
+        .expect("result")
+        .expect("published");
+    assert_eq!(result.status, ResultStatus::Complete);
+}
+
+// --- APP-SVC-006/013: cancel and idempotent re-cancel ----------------------
+
+#[test]
+fn app_svc_006_013_cancel_is_idempotent() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let submission = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit");
+
+    // Queued task cancels outright.
+    let cancelled = harness
+        .services
+        .task
+        .cancel_task(&submission.task_id)
+        .expect("cancel");
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    // Re-cancel is idempotent (terminal task returned unchanged).
+    let again = harness
+        .services
+        .task
+        .cancel_task(&submission.task_id)
+        .expect("re-cancel");
+    assert_eq!(again.status, TaskStatus::Cancelled);
+    assert_eq!(
+        harness.cancelled.lock().unwrap().len(),
+        1,
+        "the runtime is notified once; a terminal task is not re-signalled"
+    );
+}
+
+// --- APP-SVC-008: artifact read through the storage port -------------------
+
+#[test]
+fn app_svc_008_read_artifact() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let artifact_id = ArtifactId::from("art-1");
+    harness
+        .artifacts
+        .create(ArtifactRecord {
+            id: artifact_id.clone(),
+            result_id: ResultId::from("res-1"),
+            kind: ArtifactKind::JavaSource,
+            media_type: "text/x-java".into(),
+            size: 12,
+            content_hash: "deadbeef".into(),
+            created_at: Timestamp::from_unix_millis(0),
+            storage_key: "tasks/res-1/A.java".into(),
+        })
+        .expect("seed artifact");
+
+    let dto = harness
+        .services
+        .artifact
+        .get_artifact(&artifact_id)
+        .expect("get");
+    assert_eq!(dto.content_hash, "deadbeef");
+    let content = harness
+        .services
+        .artifact
+        .read_artifact(&artifact_id)
+        .expect("read");
+    assert_eq!(content, b"class Foo {}");
+}
+
+// --- APP-SVC-009: diagnostics pagination -----------------------------------
+
+#[test]
+fn app_svc_009_diagnostics_pagination() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let records: Vec<DiagnosticRecord> = (0..5)
+        .map(|index| DiagnosticRecord {
+            id: DiagnosticId::from(format!("diag-{index}")),
+            task_id: Some(TaskId::from("task-1")),
+            class_id: None,
+            method_id: None,
+            stage: "parse".into(),
+            code: "CV-ENG-PAR-001".into(),
+            severity: if index == 0 {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Info
+            },
+            message: format!("m{index}"),
+        })
+        .collect();
+    harness.diagnostics.append(records).expect("seed");
+
+    let page = harness
+        .services
+        .diagnostics
+        .list_diagnostics(DiagnosticQuery {
+            task_id: Some(TaskId::from("task-1")),
+            page: PageRequest {
+                offset: 0,
+                limit: 2,
+            },
+            ..Default::default()
+        })
+        .expect("list");
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.total, 5);
+    assert!(page.has_more);
+
+    let summary = harness
+        .services
+        .diagnostics
+        .get_diagnostic_summary(Some(TaskId::from("task-1")))
+        .expect("summary");
+    assert_eq!(summary.error_count, 1);
+    assert_eq!(summary.info_count, 4);
+    assert_eq!(summary.highest_severity, Some(DiagnosticSeverity::Error));
+}
+
+// --- APP-SVC-010: configuration update is validated ------------------------
+
+#[test]
+fn app_svc_010_update_configuration_validates() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let mut config = harness
+        .services
+        .configuration
+        .get_configuration()
+        .expect("get");
+    config.runtime.max_concurrent_tasks = 16;
+    harness
+        .services
+        .configuration
+        .update_configuration(config.clone())
+        .expect("update");
+    assert_eq!(
+        harness
+            .services
+            .configuration
+            .get_configuration()
+            .expect("get")
+            .runtime
+            .max_concurrent_tasks,
+        16
+    );
+
+    // An invalid configuration is rejected and not persisted (§12.3).
+    let mut bad = config;
+    bad.runtime.max_concurrent_tasks = 0;
+    let error = harness
+        .services
+        .configuration
+        .update_configuration(bad)
+        .expect_err("must reject");
+    assert!(matches!(error, ApplicationError::Validation { .. }));
+    assert_eq!(
+        harness
+            .services
+            .configuration
+            .get_configuration()
+            .expect("get")
+            .runtime
+            .max_concurrent_tasks,
+        16
+    );
+}
+
+// --- APP-SVC-011: runtime unavailable yields a clear error -----------------
+
+#[test]
+fn app_svc_011_runtime_unavailable_is_reported() {
+    let harness = harness(QueueMode::Fail, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let error = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect_err("enqueue fails");
+    assert!(matches!(error, ApplicationError::Runtime { .. }));
+    assert_eq!(error.code(), "CV-APP-RUN-001");
+}
+
+// --- APP-SVC-012: a pipeline failure never reports success -----------------
+
+#[test]
+fn app_svc_012_pipeline_failure_is_not_false_success() {
+    let harness = harness(QueueMode::RunNow, true);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let submission = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit accepted");
+    let task = harness
+        .services
+        .task
+        .get_task(&submission.task_id)
+        .expect("get");
+    assert_eq!(task.status, TaskStatus::Failed, "pipeline failure surfaces");
+    let result = harness
+        .services
+        .result
+        .get_result_for_task(&submission.task_id)
+        .expect("result")
+        .expect("published");
+    assert_eq!(result.status, ResultStatus::Failed);
+}
+
+// --- APP-SVC-014: submitting twice creates two distinct tasks --------------
+
+#[test]
+fn app_svc_014_repeat_submission_creates_distinct_tasks() {
+    let harness = harness(QueueMode::NeverRun, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let first = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("first");
+    let second = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("second");
+    // No idempotency key: two user submissions are two tasks (§14.4).
+    assert_ne!(first.task_id, second.task_id);
+}
+
+// --- Validation and not-found boundaries -----------------------------------
+
+#[test]
+fn submit_rejects_unvalidated_input_and_unknown_entities() {
+    let harness = harness(QueueMode::NeverRun, false);
+    // Unknown input.
+    let error = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(
+            &ProjectId::from("prj-x"),
+            &InputId::from("in-x"),
+        ))
+        .expect_err("unknown input");
+    assert!(matches!(error, ApplicationError::NotFound { .. }));
+
+    // Empty project name is rejected.
+    let error = harness
+        .services
+        .project
+        .create_project(CreateProjectRequest {
+            name: "  ".into(),
+            description: None,
+            workspace_path: None,
+        })
+        .expect_err("empty name");
+    assert!(matches!(error, ApplicationError::Validation { .. }));
+}
+
+// --- APP-SVC-015: one shared service instance across entries ---------------
+
+#[test]
+fn app_svc_015_shared_services_are_consistent() {
+    // CLI and Desktop receive the same assembled ApplicationServices; the same
+    // submission through either handle yields identical state. Full binary-level
+    // CLI/Desktop comparison runs in WF-112.
+    let harness = harness(QueueMode::RunNow, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+    let cli_view: Arc<ApplicationServices> = Arc::clone(&harness.services);
+    let desktop_view: Arc<ApplicationServices> = Arc::clone(&harness.services);
+
+    let submission = cli_view
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit");
+    let via_desktop = desktop_view
+        .task
+        .get_task(&submission.task_id)
+        .expect("get");
+    assert_eq!(via_desktop.status, TaskStatus::Completed);
+    assert_eq!(via_desktop.id, submission.task_id);
+}

@@ -1,0 +1,122 @@
+//! Application service assembly (JRX-M5-WF-102 §16, SVC-T015).
+//!
+//! `ApplicationServices` bundles the eight services as trait objects so CLI and
+//! Desktop share one instance built at bootstrap. All dependencies are passed
+//! explicitly; there is no global service locator and no circular construction
+//! (§16.2).
+
+use std::sync::Arc;
+
+use crate::ports::{ClockPort, IdGeneratorPort, PipelineExecutionPort, TaskQueuePort};
+use crate::repo::{
+    ArtifactRepository, ArtifactStorageReader, ConfigurationRepository, DiagnosticRepository,
+    InputRepository, ProjectRepository, ResultRepository, TaskRepository,
+};
+use crate::services::{
+    ArtifactService, ArtifactServiceImpl, ConfigurationService, ConfigurationServiceImpl,
+    DecompileService, DecompileServiceImpl, DiagnosticsService, DiagnosticsServiceImpl,
+    InputService, InputServiceImpl, ProjectService, ProjectServiceImpl, ResultService,
+    ResultServiceImpl, TaskService, TaskServiceImpl,
+};
+
+/// The eight Application services (§8.3, §16.1).
+pub struct ApplicationServices {
+    /// Project lifecycle.
+    pub project: Arc<dyn ProjectService>,
+    /// Input registration/validation.
+    pub input: Arc<dyn InputService>,
+    /// Decompile submission.
+    pub decompile: Arc<dyn DecompileService>,
+    /// Task lifecycle.
+    pub task: Arc<dyn TaskService>,
+    /// Result queries.
+    pub result: Arc<dyn ResultService>,
+    /// Artifact queries/reads.
+    pub artifact: Arc<dyn ArtifactService>,
+    /// Diagnostic queries.
+    pub diagnostics: Arc<dyn DiagnosticsService>,
+    /// Configuration queries/updates.
+    pub configuration: Arc<dyn ConfigurationService>,
+}
+
+/// Every port the services need, supplied by the composition root (§16.2).
+pub struct ServiceDependencies {
+    /// Project persistence.
+    pub projects: Arc<dyn ProjectRepository>,
+    /// Input persistence.
+    pub inputs: Arc<dyn InputRepository>,
+    /// Task persistence.
+    pub tasks: Arc<dyn TaskRepository>,
+    /// Result persistence.
+    pub results: Arc<dyn ResultRepository>,
+    /// Artifact persistence.
+    pub artifacts: Arc<dyn ArtifactRepository>,
+    /// Diagnostic persistence.
+    pub diagnostics: Arc<dyn DiagnosticRepository>,
+    /// Configuration persistence.
+    pub configuration: Arc<dyn ConfigurationRepository>,
+    /// Artifact content reader.
+    pub artifact_storage: Arc<dyn ArtifactStorageReader>,
+    /// Time source.
+    pub clock: Arc<dyn ClockPort>,
+    /// Identifier source.
+    pub ids: Arc<dyn IdGeneratorPort>,
+    /// Task queue submission.
+    pub queue: Arc<dyn TaskQueuePort>,
+    /// Pipeline execution.
+    pub pipeline: Arc<dyn PipelineExecutionPort>,
+}
+
+impl ApplicationServices {
+    /// Assembles all eight services from explicit dependencies (§16.1).
+    pub fn assemble(dependencies: ServiceDependencies) -> Self {
+        let project: Arc<dyn ProjectService> = Arc::new(ProjectServiceImpl::new(
+            Arc::clone(&dependencies.projects),
+            Arc::clone(&dependencies.tasks),
+            Arc::clone(&dependencies.clock),
+            Arc::clone(&dependencies.ids),
+        ));
+        let input: Arc<dyn InputService> = Arc::new(InputServiceImpl::new(
+            Arc::clone(&dependencies.inputs),
+            Arc::clone(&dependencies.projects),
+            Arc::clone(&dependencies.ids),
+        ));
+        let decompile: Arc<dyn DecompileService> = Arc::new(DecompileServiceImpl::new(
+            Arc::clone(&dependencies.inputs),
+            Arc::clone(&dependencies.tasks),
+            Arc::clone(&dependencies.results),
+            Arc::clone(&dependencies.queue),
+            Arc::clone(&dependencies.pipeline),
+            Arc::clone(&dependencies.clock),
+            Arc::clone(&dependencies.ids),
+        ));
+        let task: Arc<dyn TaskService> = Arc::new(TaskServiceImpl::new(
+            Arc::clone(&dependencies.tasks),
+            Arc::clone(&dependencies.queue),
+            Arc::clone(&dependencies.clock),
+        ));
+        let result: Arc<dyn ResultService> =
+            Arc::new(ResultServiceImpl::new(Arc::clone(&dependencies.results)));
+        let artifact: Arc<dyn ArtifactService> = Arc::new(ArtifactServiceImpl::new(
+            Arc::clone(&dependencies.artifacts),
+            Arc::clone(&dependencies.artifact_storage),
+        ));
+        let diagnostics: Arc<dyn DiagnosticsService> = Arc::new(DiagnosticsServiceImpl::new(
+            Arc::clone(&dependencies.diagnostics),
+        ));
+        let configuration: Arc<dyn ConfigurationService> = Arc::new(ConfigurationServiceImpl::new(
+            Arc::clone(&dependencies.configuration),
+        ));
+
+        Self {
+            project,
+            input,
+            decompile,
+            task,
+            result,
+            artifact,
+            diagnostics,
+            configuration,
+        }
+    }
+}

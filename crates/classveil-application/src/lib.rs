@@ -6,10 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assembly;
 pub mod bootstrap;
 pub mod common;
+pub mod dto;
 pub mod error;
+pub mod memory;
+pub mod ports;
+pub mod repo;
+pub mod services;
 
+pub use assembly::{ApplicationServices, ServiceDependencies};
 pub use bootstrap::{
     ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths, ApplicationState,
     BootstrapOptions, ConfigError, LogLevel, PathError, ShutdownPolicy,
@@ -20,3 +27,7 @@ pub use common::{
     ResultStatus, TaskId, TaskStatus, Timestamp,
 };
 pub use error::{ApplicationError, ErrorContext, UserFacingError};
+pub use services::{
+    ArtifactService, ConfigurationService, DecompileService, DiagnosticsService, InputService,
+    ProjectService, ResultService, TaskService,
+};

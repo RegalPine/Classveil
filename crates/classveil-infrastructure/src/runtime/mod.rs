@@ -12,7 +12,11 @@ use std::thread::JoinHandle;
 
 use classveil_application::bootstrap::ShutdownPolicy;
 use classveil_application::bootstrap::{PipelineRuntimePort, TaskRuntimePort};
+use classveil_application::common::TaskId;
 use classveil_application::error::ApplicationError;
+use classveil_application::ports::{
+    PipelineExecutionPort, PipelineJob, PipelineOutcome, QueuedJob, TaskQueuePort,
+};
 
 /// A unit of background work.
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -64,6 +68,19 @@ impl TaskRuntime {
             operation: "task.submit".into(),
             source: Box::new(RuntimeError::NotRunning),
         })
+    }
+}
+
+impl TaskQueuePort for TaskRuntime {
+    fn enqueue(&self, job: QueuedJob) -> Result<(), ApplicationError> {
+        self.submit(job)
+    }
+
+    fn cancel(&self, _task_id: &TaskId) -> Result<(), ApplicationError> {
+        // WF-102: the queue holds opaque jobs without a per-task registry, so
+        // cancellation is recorded by the Task service on the task record.
+        // WF-105 wires a cancellation token registry for in-flight pipelines.
+        Ok(())
     }
 }
 
@@ -142,6 +159,20 @@ impl PipelineRuntimePort for PipelineRuntime {
         // The pipeline holds no independent OS resources in WF-101; the task
         // runtime owns the worker threads. Nothing to release here.
         Ok(())
+    }
+}
+
+/// WF-102 placeholder pipeline: the real M1–M4 engine execution is wired by
+/// WF-104. Submitting work before then fails cleanly rather than reporting a
+/// false success (JRX-M5-WF-102 §7.6, JRX-M4-012 §3.7 No False Pass).
+#[derive(Debug, Default)]
+pub struct PendingPipeline;
+
+impl PipelineExecutionPort for PendingPipeline {
+    fn execute(&self, _job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
+        Err(ApplicationError::Internal {
+            reason: "pipeline execution is wired in WF-104".into(),
+        })
     }
 }
 

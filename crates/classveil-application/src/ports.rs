@@ -1,0 +1,110 @@
+//! Application runtime ports (JRX-M5-WF-102 §13.1): clock, id generation and
+//! pipeline execution. Repository ports live in [`crate::repo`]; the bootstrap
+//! lifecycle ports live in [`crate::bootstrap::ports`].
+
+use crate::common::{IdGenerator, InputId, ProjectId, ResultId, TaskId, Timestamp};
+use crate::dto::DecompileOptions;
+use crate::error::ApplicationError;
+
+/// Time source (§13.1 ClockPort); injectable for deterministic tests.
+pub trait ClockPort: Send + Sync {
+    /// The current UTC instant.
+    fn now(&self) -> Timestamp;
+}
+
+/// Identifier source (§13.1 IdGeneratorPort); one mechanism for all entries.
+pub trait IdGeneratorPort: Send + Sync {
+    /// Next project id.
+    fn project_id(&self) -> ProjectId;
+    /// Next input id.
+    fn input_id(&self) -> InputId;
+    /// Next task id.
+    fn task_id(&self) -> TaskId;
+    /// Next result id.
+    fn result_id(&self) -> ResultId;
+}
+
+/// A pipeline execution request handed to the engine host (WF-104 fills the
+/// real M1–M4 orchestration; WF-102 fixes the contract only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineJob {
+    /// Task being executed.
+    pub task_id: TaskId,
+    /// Input path resolved by the Input service.
+    pub input_path: std::path::PathBuf,
+    /// Options snapshot fixed at submission.
+    pub options: DecompileOptions,
+}
+
+/// The outcome of one pipeline execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineOutcome {
+    /// Task status produced by the pipeline.
+    pub status: crate::common::TaskStatus,
+    /// Completed units, when known.
+    pub completed_units: Option<u64>,
+    /// Total units, when known.
+    pub total_units: Option<u64>,
+}
+
+/// Core pipeline execution (§13.1 PipelineExecutionPort).
+pub trait PipelineExecutionPort: Send + Sync {
+    /// Runs the M1–M4 pipeline for one job synchronously on a worker thread.
+    fn execute(&self, job: PipelineJob) -> Result<PipelineOutcome, ApplicationError>;
+}
+
+/// A unit of enqueued background work.
+pub type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Task queue submission (§13.1 TaskRuntimePort submission half).
+///
+/// Separated from the bootstrap lifecycle port so services can enqueue work
+/// without depending on Infrastructure's runtime type.
+pub trait TaskQueuePort: Send + Sync {
+    /// Enqueues a job; rejected when the runtime is not accepting work.
+    fn enqueue(&self, job: QueuedJob) -> Result<(), ApplicationError>;
+    /// Requests cancellation of a running/queued task (idempotent, §8.4).
+    fn cancel(&self, task_id: &TaskId) -> Result<(), ApplicationError>;
+}
+
+/// The default wall-clock time source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl ClockPort for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+/// A fixed clock for deterministic tests.
+#[derive(Debug, Clone, Copy)]
+pub struct FixedClock(Timestamp);
+
+impl FixedClock {
+    /// A clock always returning `timestamp`.
+    pub const fn new(timestamp: Timestamp) -> Self {
+        Self(timestamp)
+    }
+}
+
+impl ClockPort for FixedClock {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+impl IdGeneratorPort for IdGenerator {
+    fn project_id(&self) -> ProjectId {
+        IdGenerator::project_id(self)
+    }
+    fn input_id(&self) -> InputId {
+        IdGenerator::input_id(self)
+    }
+    fn task_id(&self) -> TaskId {
+        IdGenerator::task_id(self)
+    }
+    fn result_id(&self) -> ResultId {
+        IdGenerator::result_id(self)
+    }
+}
