@@ -33,6 +33,7 @@ pub mod adapter;
 pub mod control_flow;
 pub mod diagnostics;
 pub mod error;
+pub mod exception;
 pub mod expression;
 pub mod limits;
 pub mod model;
