@@ -498,15 +498,36 @@ fn run_pipeline_job(
     };
     let outcome = pipeline.execute(job);
 
-    let (status, progress) = match &outcome {
-        Ok(outcome) => (
-            outcome.status,
-            match (outcome.completed_units, outcome.total_units) {
+    let (status, progress, counts, artifact_ids) = match &outcome {
+        Ok(outcome) => {
+            let progress = match (outcome.completed_units, outcome.total_units) {
                 (Some(completed), Some(total)) => TaskProgress::with_units(completed, total),
                 _ => TaskProgress::default(),
-            },
+            };
+            // Published source artifacts become result artifact ids (§15.1).
+            let artifact_ids = outcome
+                .compilation_units
+                .iter()
+                .filter_map(|unit| {
+                    unit.artifact_key
+                        .as_ref()
+                        .map(|key| ArtifactId::from(key.as_str()))
+                })
+                .collect();
+            let counts = (
+                outcome.class_count,
+                outcome.successful_class_count,
+                outcome.partial_class_count,
+                outcome.failed_class_count,
+            );
+            (outcome.status, progress, counts, artifact_ids)
+        }
+        Err(_) => (
+            TaskStatus::Failed,
+            TaskProgress::default(),
+            (0, 0, 0, 0),
+            Vec::new(),
         ),
-        Err(_) => (TaskStatus::Failed, TaskProgress::default()),
     };
 
     if let Ok(Some(mut record)) = tasks.find(task_id) {
@@ -520,12 +541,11 @@ fn run_pipeline_job(
         id: ids.result_id(),
         task_id: task_id.clone(),
         status: result_status_from_task(status),
-        // Class-level counts are filled by the pipeline in WF-104/WF-106.
-        class_count: 0,
-        successful_class_count: 0,
-        partial_class_count: 0,
-        failed_class_count: 0,
-        artifact_ids: Vec::new(),
+        class_count: counts.0,
+        successful_class_count: counts.1,
+        partial_class_count: counts.2,
+        failed_class_count: counts.3,
+        artifact_ids,
     };
     let _ = results.create(result_record);
 }

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use classveil_application::bootstrap::ArtifactStoragePort;
 use classveil_application::error::ApplicationError;
-use classveil_application::repo::ArtifactStorageReader;
-use classveil_platform::ensure_directory;
+use classveil_application::repo::{ArtifactStorageReader, ArtifactStorageWriter};
+use classveil_platform::{ensure_directory, write_file_atomic};
 use thiserror::Error;
 
 /// Artifact storage failures.
@@ -41,6 +41,34 @@ impl FileArtifactStorage {
     /// Creates a store rooted at `root` (not yet materialized on disk).
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Publishes artifact content under a relative `storage_key` (JRX-M5-WF-104
+    /// §16.1: generated source is published as an artifact). The key is
+    /// validated against traversal and written atomically; the write is the
+    /// pipeline's publication step, so a failure must surface rather than be
+    /// reported as a false success (JRX-M4-012 §3.7).
+    pub fn publish(&self, storage_key: &str, contents: &[u8]) -> Result<(), ApplicationError> {
+        let key = Path::new(storage_key);
+        if key.is_absolute() || storage_key.split('/').any(|part| part == "..") {
+            return Err(ApplicationError::Validation {
+                reason: "artifact storage key escapes the artifact root".into(),
+            });
+        }
+        let target = self.root.join(key);
+        // `write_file_atomic` writes into an existing parent, so materialize the
+        // task/project sub-path first (the store is not required to be prepared
+        // before a publish, and create_dir_all is idempotent).
+        if let Some(parent) = target.parent() {
+            ensure_directory(parent).map_err(|source| ApplicationError::Storage {
+                operation: "artifact.write".into(),
+                source: Box::new(source),
+            })?;
+        }
+        write_file_atomic(&target, contents).map_err(|source| ApplicationError::Storage {
+            operation: "artifact.write".into(),
+            source: Box::new(source),
+        })
     }
 }
 
@@ -80,6 +108,12 @@ impl ArtifactStorageReader for FileArtifactStorage {
             operation: "artifact.read".into(),
             source: Box::new(source),
         })
+    }
+}
+
+impl ArtifactStorageWriter for FileArtifactStorage {
+    fn write(&self, storage_key: &str, contents: &[u8]) -> Result<(), ApplicationError> {
+        self.publish(storage_key, contents)
     }
 }
 

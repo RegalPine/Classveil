@@ -23,4 +23,4 @@ pub use database::{DatabaseError, SqliteDatabase};
 pub use error::InfrastructureError;
 pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
-pub use runtime::{PendingPipeline, PipelineRuntime, RuntimeError, TaskRuntime};
+pub use runtime::{PipelineRuntime, RuntimeError, TaskRuntime};

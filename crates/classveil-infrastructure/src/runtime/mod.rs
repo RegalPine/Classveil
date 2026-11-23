@@ -14,9 +14,7 @@ use classveil_application::bootstrap::ShutdownPolicy;
 use classveil_application::bootstrap::{PipelineRuntimePort, TaskRuntimePort};
 use classveil_application::common::TaskId;
 use classveil_application::error::ApplicationError;
-use classveil_application::ports::{
-    PipelineExecutionPort, PipelineJob, PipelineOutcome, QueuedJob, TaskQueuePort,
-};
+use classveil_application::ports::{QueuedJob, TaskQueuePort};
 
 /// A unit of background work.
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -159,20 +157,6 @@ impl PipelineRuntimePort for PipelineRuntime {
         // The pipeline holds no independent OS resources in WF-101; the task
         // runtime owns the worker threads. Nothing to release here.
         Ok(())
-    }
-}
-
-/// WF-102 placeholder pipeline: the real M1–M4 engine execution is wired by
-/// WF-104. Submitting work before then fails cleanly rather than reporting a
-/// false success (JRX-M5-WF-102 §7.6, JRX-M4-012 §3.7 No False Pass).
-#[derive(Debug, Default)]
-pub struct PendingPipeline;
-
-impl PipelineExecutionPort for PendingPipeline {
-    fn execute(&self, _job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
-        Err(ApplicationError::Internal {
-            reason: "pipeline execution is wired in WF-104".into(),
-        })
     }
 }
 

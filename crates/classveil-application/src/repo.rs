@@ -265,3 +265,12 @@ pub trait ArtifactStorageReader: Send + Sync {
     /// Reads artifact content by its opaque storage key.
     fn read(&self, storage_key: &str) -> Result<Vec<u8>, ApplicationError>;
 }
+
+/// Artifact content writer (JRX-M5-WF-104 §16.1: generated source is published
+/// as an artifact). The pipeline adapter publishes through this port; the
+/// filesystem adapter lives in Infrastructure. Content addressing, hashing and
+/// metadata rows arrive in WF-107.
+pub trait ArtifactStorageWriter: Send + Sync {
+    /// Publishes `contents` under a relative `storage_key`, atomically.
+    fn write(&self, storage_key: &str, contents: &[u8]) -> Result<(), ApplicationError>;
+}

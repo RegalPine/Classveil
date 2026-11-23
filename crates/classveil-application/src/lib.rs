@@ -13,6 +13,8 @@ pub mod dto;
 pub mod error;
 pub mod input;
 pub mod memory;
+pub mod pipeline;
+pub mod pipeline_engine;
 pub mod ports;
 pub mod repo;
 pub mod services;
@@ -28,6 +30,14 @@ pub use common::{
     ResultStatus, TaskId, TaskStatus, Timestamp,
 };
 pub use error::{ApplicationError, ErrorContext, UserFacingError};
+pub use pipeline::{
+    ClassPipelineResult, ClassPipelineStatus, ExecutionGroup, ExecutionScope, MethodPipelineResult,
+    PipelineDefinition, PipelineExecutionMetrics, PipelineExecutionPlan, PipelineFailurePolicy,
+    PipelinePlanner, PipelineResult, PipelineStatus, PlanError, PlannedStage, StageDefinition,
+    StageId, StageKind, StageStatus, decompile_pipeline_definition, roll_up_class_status,
+    roll_up_pipeline_status,
+};
+pub use pipeline_engine::EnginePipeline;
 pub use services::{
     ArtifactService, ConfigurationService, DecompileService, DiagnosticsService, InputService,
     ProjectService, ResultService, TaskService,

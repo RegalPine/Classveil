@@ -18,12 +18,14 @@ use classveil_application::bootstrap::{
 };
 use classveil_application::common::IdGenerator;
 use classveil_application::error::ApplicationError;
+use classveil_application::input::{InputContentProviderPort, InputScannerPort};
 use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
     MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
 };
-use classveil_application::ports::{SystemClock, TaskQueuePort};
-use classveil_application::repo::ArtifactStorageReader;
+use classveil_application::pipeline_engine::EnginePipeline;
+use classveil_application::ports::{PipelineExecutionPort, SystemClock, TaskQueuePort};
+use classveil_application::repo::{ArtifactStorageReader, ArtifactStorageWriter};
 use classveil_platform::{
     ApplicationDirectories, PlatformError, PlatformInfo, SystemDirectories, current_platform,
     ensure_directory,
@@ -34,7 +36,7 @@ use crate::artifact::FileArtifactStorage;
 use crate::database::{DatabaseError, SqliteDatabase};
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
-use crate::runtime::{PendingPipeline, PipelineRuntime, TaskRuntime};
+use crate::runtime::{PipelineRuntime, TaskRuntime};
 
 /// Application startup failures at the composition boundary (§12.1).
 #[derive(Debug, Error)]
@@ -231,11 +233,22 @@ impl ApplicationBootstrap {
 
         // 8. Assemble services and reach Ready (§8.3, §9.3, WF-102 §16).
         //    WF-102 wires in-memory repositories; WF-105/106/107 replace the
-        //    task/result/artifact stores with SQLite-backed adapters and WF-104
-        //    replaces PendingPipeline with the engine-backed M1–M4 execution.
+        //    task/result/artifact stores with SQLite-backed adapters. WF-104
+        //    replaces the placeholder with the engine-backed M1–M4 pipeline:
+        //    the local input adapter is both the scanner and the content
+        //    provider, and the artifact store publishes generated source.
         //    The concrete adapters are coerced to their port trait objects.
         let artifact_storage: Arc<dyn ArtifactStorageReader> = artifacts.clone();
+        let artifact_writer: Arc<dyn ArtifactStorageWriter> = artifacts.clone();
         let queue: Arc<dyn TaskQueuePort> = task_runtime.clone();
+        let input_adapter = Arc::new(LocalInputAdapter::new());
+        let scanner: Arc<dyn InputScannerPort> = input_adapter.clone();
+        let content: Arc<dyn InputContentProviderPort> = input_adapter.clone();
+        let pipeline: Arc<dyn PipelineExecutionPort> = Arc::new(EnginePipeline::new(
+            scanner.clone(),
+            content,
+            artifact_writer,
+        ));
         let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
             projects: Arc::new(MemoryProjectRepository::default()),
             inputs: Arc::new(MemoryInputRepository::default()),
@@ -248,8 +261,8 @@ impl ApplicationBootstrap {
             clock: Arc::new(SystemClock),
             ids: Arc::new(IdGenerator::new()),
             queue,
-            pipeline: Arc::new(PendingPipeline),
-            scanner: Arc::new(LocalInputAdapter::new()),
+            pipeline,
+            scanner,
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {

@@ -27,7 +27,8 @@ use classveil_application::memory::{
     MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
 };
 use classveil_application::ports::{
-    FixedClock, PipelineExecutionPort, PipelineJob, PipelineOutcome, QueuedJob, TaskQueuePort,
+    FixedClock, PipelineCompilationUnit, PipelineExecutionPort, PipelineJob, PipelineOutcome,
+    QueuedJob, TaskQueuePort,
 };
 use classveil_application::repo::{
     ArtifactRecord, ArtifactRepository, ArtifactStorageReader, DiagnosticQuery, DiagnosticRecord,
@@ -90,6 +91,17 @@ impl PipelineExecutionPort for FakePipeline {
                 status: TaskStatus::Completed,
                 completed_units: Some(3),
                 total_units: Some(3),
+                class_count: 3,
+                successful_class_count: 3,
+                partial_class_count: 0,
+                failed_class_count: 0,
+                compilation_units: vec![PipelineCompilationUnit {
+                    file_name: "Foo.java".into(),
+                    status: TaskStatus::Completed,
+                    source: "class Foo {}".into(),
+                    artifact_key: Some("tasks/t/Foo.java".into()),
+                }],
+                metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
             })
         }
     }

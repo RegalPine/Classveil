@@ -36,6 +36,21 @@ pub struct PipelineJob {
     pub options: DecompileOptions,
 }
 
+/// One generated compilation unit produced by the pipeline (JRX-M5-WF-104 §15,
+/// §16.1). Carries the recovered Java source and, once published by the
+/// adapter, the opaque artifact storage key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineCompilationUnit {
+    /// Suggested file name (e.g. `Foo.java`).
+    pub file_name: String,
+    /// Per-unit status.
+    pub status: crate::common::TaskStatus,
+    /// Generated Java source text.
+    pub source: String,
+    /// Artifact storage key, set once the source has been published.
+    pub artifact_key: Option<String>,
+}
+
 /// The outcome of one pipeline execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOutcome {
@@ -45,6 +60,35 @@ pub struct PipelineOutcome {
     pub completed_units: Option<u64>,
     /// Total units, when known.
     pub total_units: Option<u64>,
+    /// Total classes processed (§15.4 independent counting).
+    pub class_count: u64,
+    /// Completely recovered classes.
+    pub successful_class_count: u64,
+    /// Partially recovered classes.
+    pub partial_class_count: u64,
+    /// Failed classes.
+    pub failed_class_count: u64,
+    /// Generated compilation units, in deterministic order.
+    pub compilation_units: Vec<PipelineCompilationUnit>,
+    /// Execution metrics (§17.2).
+    pub metrics: crate::pipeline::PipelineExecutionMetrics,
+}
+
+impl PipelineOutcome {
+    /// A failed outcome carrying no units (used on hard pipeline errors).
+    pub fn failed() -> Self {
+        Self {
+            status: crate::common::TaskStatus::Failed,
+            completed_units: None,
+            total_units: None,
+            class_count: 0,
+            successful_class_count: 0,
+            partial_class_count: 0,
+            failed_class_count: 0,
+            compilation_units: Vec::new(),
+            metrics: crate::pipeline::PipelineExecutionMetrics::default(),
+        }
+    }
 }
 
 /// Core pipeline execution (§13.1 PipelineExecutionPort).
