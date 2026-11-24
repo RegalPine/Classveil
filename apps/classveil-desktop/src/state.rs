@@ -127,6 +127,71 @@ pub enum Theme {
     Light,
 }
 
+/// Client-side severity/code filtering for the Diagnostic Viewer (M6-WF-03,
+/// TECH-013 §5.9). Pure so the filter semantics are unit-testable without a
+/// display; the viewer applies it over the loaded page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticFilters {
+    /// Show Fatal rows.
+    pub fatal: bool,
+    /// Show Error rows.
+    pub error: bool,
+    /// Show Warning rows.
+    pub warning: bool,
+    /// Show Info rows.
+    pub info: bool,
+    /// Show Trace rows.
+    pub trace: bool,
+    /// Stable-code substring; empty matches everything.
+    pub code_query: String,
+}
+
+impl Default for DiagnosticFilters {
+    fn default() -> Self {
+        Self {
+            fatal: true,
+            error: true,
+            warning: true,
+            info: true,
+            trace: true,
+            code_query: String::new(),
+        }
+    }
+}
+
+impl DiagnosticFilters {
+    /// Whether one row survives the filter. An unknown severity passes only
+    /// when no bucket explicitly excludes it (never silently hidden).
+    #[must_use]
+    pub fn passes(&self, severity: &str, code: &str) -> bool {
+        let sev_ok = match severity {
+            "Fatal" => self.fatal,
+            "Error" => self.error,
+            "Warning" => self.warning,
+            "Info" => self.info,
+            "Trace" => self.trace,
+            _ => true,
+        };
+        sev_ok
+            && (self.code_query.is_empty()
+                || code
+                    .to_lowercase()
+                    .contains(&self.code_query.to_lowercase()))
+    }
+}
+
+/// A locate request from a diagnostic row to the source viewer (M6-WF-03).
+/// The jump is consumed once its tab content is available — never earlier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingJump {
+    /// Artifact the class's source lives in.
+    pub artifact_id: String,
+    /// Binary class id from the diagnostic context.
+    pub class_id: String,
+    /// Method id when the diagnostic is method-bound.
+    pub method_id: Option<String>,
+}
+
 /// The global, cross-page UI state (§4.3).
 #[derive(Debug, Clone)]
 pub struct DesktopState {
@@ -145,6 +210,10 @@ pub struct DesktopState {
     pub active_tab: Option<String>,
     /// Theme preference for this session (§14.1).
     pub theme: Theme,
+    /// Diagnostic Viewer filters (M6-WF-03).
+    pub diag_filters: DiagnosticFilters,
+    /// A source jump requested from diagnostics, awaiting its tab (M6-WF-03).
+    pub pending_jump: Option<PendingJump>,
 }
 
 impl Default for DesktopState {
@@ -157,6 +226,8 @@ impl Default for DesktopState {
             tabs: Vec::new(),
             active_tab: None,
             theme: Theme::default(),
+            diag_filters: DiagnosticFilters::default(),
+            pending_jump: None,
         }
     }
 }
@@ -295,5 +366,29 @@ mod tests {
         state.open_tab("a-1", "Foo.java");
         state.select_tab("missing");
         assert_eq!(state.active_tab.as_deref(), Some("a-1"));
+    }
+
+    #[test]
+    fn severity_filters_are_permissive_by_default_and_exact_after_edit() {
+        let f = DiagnosticFilters::default();
+        assert!(f.passes("Error", "CV-APP-X-1"));
+        assert!(f.passes("Weird", "anything"));
+        let warning_only = DiagnosticFilters {
+            fatal: false,
+            error: false,
+            warning: true,
+            info: false,
+            trace: false,
+            code_query: String::new(),
+        };
+        assert!(warning_only.passes("Warning", "CV-APP-M4-2"));
+        assert!(!warning_only.passes("Error", "CV-APP-M4-2"));
+        // Code substring filter is case-insensitive.
+        let by_code = DiagnosticFilters {
+            code_query: "m4-".into(),
+            ..Default::default()
+        };
+        assert!(by_code.passes("Error", "CV-APP-M4-002"));
+        assert!(!by_code.passes("Error", "CV-INF-DB-001"));
     }
 }

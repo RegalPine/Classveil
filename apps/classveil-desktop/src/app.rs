@@ -21,7 +21,7 @@ use crate::highlight::{self, Span, TokenKind};
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
-use crate::state::{DesktopState, Page, Theme, ViewState};
+use crate::state::{DesktopState, Page, PendingJump, Theme, ViewState};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
     IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
@@ -282,6 +282,9 @@ impl ClassveilApp {
                 self.tab_markers.insert(artifact_id.clone(), markers);
                 self.tab_outlines.insert(artifact_id.clone(), outlines);
                 self.tab_content.insert(artifact_id, ViewState::Ready(src));
+                // A locate requested before the tab loaded lands now
+                // (M6-WF-03).
+                self.consume_pending_jump();
             }
             Loaded::Source(artifact_id, Err(e)) => {
                 self.tab_content
@@ -411,6 +414,77 @@ impl ClassveilApp {
         self.search_hits.get(self.search_pos).copied()
     }
 
+    /// Requests a source-location jump from a diagnostic row (M6-WF-03):
+    /// resolves the class's artifact through the index, opens/focuses its tab
+    /// and lands on the method/type line once content exists.
+    fn locate_diagnostic(&mut self, d: &DiagnosticItem) {
+        let Some(class_id) = d.class_id.clone() else {
+            self.notice = Some("diagnostic has no class context to locate".into());
+            return;
+        };
+        let target = match &self.artifact_index {
+            ViewState::Ready(list) => list
+                .iter()
+                .find(|(_, name)| view::source_matches_class(name, &class_id))
+                .map(|(id, name)| (id.to_string(), name.clone())),
+            _ => None,
+        };
+        let Some((artifact_id, name)) = target else {
+            self.notice = Some(format!("no source artifact indexed for {class_id}"));
+            return;
+        };
+        self.state.pending_jump = Some(PendingJump {
+            artifact_id: artifact_id.clone(),
+            class_id,
+            method_id: d.method_id.clone(),
+        });
+        self.open_source_tab(&artifact_id, &name);
+        self.consume_pending_jump();
+    }
+
+    /// Lands a pending locate once its outline is available; an unresolvable
+    /// anchor is reported, never guessed at (M6-WF-03).
+    fn consume_pending_jump(&mut self) {
+        let Some(jump) = self.state.pending_jump.clone() else {
+            return;
+        };
+        let Some(rows) = self.tab_outlines.get(&jump.artifact_id) else {
+            return;
+        };
+        let line = jump
+            .method_id
+            .as_ref()
+            .and_then(|m| {
+                rows.iter().find_map(|c| {
+                    c.methods
+                        .iter()
+                        .find(|e| m.contains(&e.name) || e.name.contains(m.as_str()))
+                        .map(|e| e.line)
+                })
+            })
+            .or_else(|| {
+                let simple = jump.class_id.rsplit('.').next().unwrap_or(&jump.class_id);
+                rows.iter()
+                    .find(|c| c.name == simple || simple.contains(&c.name))
+                    .map(|c| c.line)
+            });
+        match line {
+            Some(line) => {
+                self.first_row = line.saturating_sub(76);
+                self.state.pending_jump = None;
+                self.notice = Some(format!("located line {line}"));
+            }
+            None => {
+                self.state.pending_jump = None;
+                self.notice = Some(format!(
+                    "no source position for {} ({}); see the Diagnostics list",
+                    jump.class_id,
+                    jump.method_id.unwrap_or_else(|| "class-level".into())
+                ));
+            }
+        }
+    }
+
     fn reload_inputs(&mut self) {
         self.inputs = ViewState::Loading;
         let services = Arc::clone(&self.services);
@@ -504,6 +578,8 @@ impl ClassveilApp {
         };
         self.diagnostics = ViewState::Loading;
         self.counts = ViewState::Loading;
+        // The locate flow needs the class → source index too (M6-WF-03).
+        self.load_artifact_index();
         let services = Arc::clone(&self.services);
         let counts_task = task_id.clone();
         self.spawn(move || {
@@ -1059,29 +1135,82 @@ impl ClassveilApp {
                 }
             }
             Page::Diagnostics => {
-                if ui.button("Reload").clicked() {
-                    self.load_diagnostics();
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Reload").clicked() {
+                        self.load_diagnostics();
+                    }
+                    ui.separator();
+                    let f = &mut self.state.diag_filters;
+                    ui.checkbox(&mut f.fatal, "Fatal");
+                    ui.checkbox(&mut f.error, "Error");
+                    ui.checkbox(&mut f.warning, "Warning");
+                    ui.checkbox(&mut f.info, "Info");
+                    ui.checkbox(&mut f.trace, "Trace");
+                    ui.label("code~");
+                    ui.text_edit_singleline(&mut f.code_query);
+                });
                 let snapshot = self.diagnostics.clone();
+                let mut locate: Option<DiagnosticItem> = None;
                 match snapshot {
                     ViewState::Ready(items) => {
-                        for d in items {
-                            ui.label(format!("[{}] {} {}", d.severity, d.code, d.message));
+                        let filters = self.state.diag_filters.clone();
+                        let shown = items
+                            .iter()
+                            .filter(|d| filters.passes(&d.severity, &d.code))
+                            .count();
+                        for d in items
+                            .iter()
+                            .filter(|d| filters.passes(&d.severity, &d.code))
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:>6}", d.severity))
+                                        .color(marker_color(&d.severity)),
+                                );
+                                ui.label(format!("{}  {}", d.code, d.message));
+                                if d.class_id.is_some() && ui.button("locate").clicked() {
+                                    locate = Some(d.clone());
+                                }
+                            });
                         }
+                        ui.label(format!("showing {shown} of {}", items.len()));
                     }
                     other => render_placeholder(ui, &other),
                 }
+                if let Some(d) = locate {
+                    self.locate_diagnostic(&d);
+                }
                 let counts_snapshot = self.counts.clone();
                 if let ViewState::Ready(counts) = counts_snapshot {
-                    ui.label(format!(
-                        "counts: total {} fatal {} error {} warning {} info {} trace {}",
-                        counts.total,
-                        counts.fatal,
-                        counts.error,
-                        counts.warning,
-                        counts.info,
-                        counts.trace
-                    ));
+                    // Severity-bucketed counts, colour-coded like the rows
+                    // (M6-WF-03 quality summary).
+                    ui.horizontal(|ui| {
+                        ui.label(format!("total {}", counts.total));
+                        if counts.fatal > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("■fatal {}", counts.fatal))
+                                    .color(marker_color("Fatal")),
+                            );
+                        }
+                        if counts.error > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("■error {}", counts.error))
+                                    .color(marker_color("Error")),
+                            );
+                        }
+                        if counts.warning > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("■warning {}", counts.warning))
+                                    .color(marker_color("Warning")),
+                            );
+                        }
+                        if counts.info > 0 {
+                            ui.label(format!("■info {}", counts.info));
+                        }
+                        if counts.trace > 0 {
+                            ui.label(format!("■trace {}", counts.trace));
+                        }
+                    });
                 }
             }
             Page::Settings => {
@@ -1185,17 +1314,34 @@ fn render_result(
         view.unsupported_classes,
         view.failed_classes
     ));
+    render_quality_bar(
+        ui,
+        view.completed_classes,
+        view.partial_classes,
+        view.unsupported_classes,
+        view.failed_classes,
+    );
     let mut open = None;
     for class in &view.classes {
         ui.indent(class.id.as_str(), |ui| {
-            ui.label(format!(
-                "{}  [{}]  methods {} (partial {}, failed {})",
-                class.class_id,
-                class.status,
-                class.method_total,
-                class.method_partial,
-                class.method_failed
-            ));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}  [{}]", class.class_id, class.status))
+                        .color(status_color(&class.status)),
+                );
+                ui.label(format!(
+                    "methods {} (partial {}, failed {})",
+                    class.method_total, class.method_partial, class.method_failed
+                ));
+                render_quality_bar(
+                    ui,
+                    class.method_total
+                        .saturating_sub(class.method_partial + class.method_failed),
+                    class.method_partial,
+                    0,
+                    class.method_failed,
+                );
+            });
             let has_source = matches!(
                 index,
                 ViewState::Ready(list)
@@ -1207,6 +1353,55 @@ fn render_result(
         });
     }
     open
+}
+
+/// Four-bucket quality bar: Complete / Partial / Unsupported / Failed stay
+/// visibly distinct — the plan's “Partial/Unsupported/Failed 状态清晰表达”
+/// (M6-WF-03; never averaged, never collapsed).
+fn render_quality_bar(
+    ui: &mut egui::Ui,
+    completed: u64,
+    partial: u64,
+    unsupported: u64,
+    failed: u64,
+) {
+    ui.horizontal(|ui| {
+        if completed > 0 {
+            ui.label(
+                egui::RichText::new(format!("■complete {completed}"))
+                    .color(egui::Color32::from_rgb(96, 180, 100)),
+            );
+        }
+        if partial > 0 {
+            ui.label(
+                egui::RichText::new(format!("■partial {partial}"))
+                    .color(egui::Color32::from_rgb(220, 170, 50)),
+            );
+        }
+        if unsupported > 0 {
+            ui.label(
+                egui::RichText::new(format!("■unsupported {unsupported}"))
+                    .color(egui::Color32::from_rgb(190, 160, 219)),
+            );
+        }
+        if failed > 0 {
+            ui.label(
+                egui::RichText::new(format!("■failed {failed}"))
+                    .color(egui::Color32::from_rgb(244, 71, 71)),
+            );
+        }
+    });
+}
+
+/// Result/quality status colour, shared by task and class badges (M6-WF-03).
+fn status_color(status: &str) -> egui::Color32 {
+    match status {
+        "Complete" | "Completed" => egui::Color32::from_rgb(96, 180, 100),
+        "Partial" => egui::Color32::from_rgb(220, 170, 50),
+        "Unsupported" => egui::Color32::from_rgb(190, 160, 219),
+        "Failed" | "Cancelled" => egui::Color32::from_rgb(244, 71, 71),
+        _ => egui::Color32::LIGHT_GRAY,
+    }
 }
 
 /// One pre-computed source row for the paged viewer (M6-WF-02).

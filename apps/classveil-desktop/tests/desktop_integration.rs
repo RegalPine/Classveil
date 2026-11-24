@@ -722,3 +722,54 @@ fn dt025_highlight_and_markers_are_lossless_on_real_source() {
         assert!(*first_kw >= 1 && *first_kw <= source.line_count);
     }
 }
+
+// --- DT-026: Diagnostics filtering + source anchoring (M6-WF-03) ---
+
+#[test]
+fn dt026_diagnostics_filter_and_anchor_flow() {
+    let session = session();
+    let (task_id, _messages) = run_decompile(
+        &session.services,
+        &session.project,
+        &corpus_class("Constants"),
+    );
+    let tid = TaskId::from(task_id.as_str());
+    let diags = view::present_diagnostics(&session.services, &tid, Vec::new(), 200)
+        .expect("diagnostics load");
+
+    // Filters are honest views over the loaded page, never silent hides: a
+    // fully-off warning bucket drops exactly the warning rows.
+    assert!(diags.len() <= 200);
+    let no_warnings = classveil_desktop::state::DiagnosticFilters {
+        warning: false,
+        ..Default::default()
+    };
+    let kept = diags
+        .iter()
+        .filter(|d| no_warnings.passes(&d.severity, &d.code))
+        .count();
+    let warnings = diags.iter().filter(|d| d.severity == "Warning").count();
+    assert_eq!(kept, diags.len() - warnings);
+
+    // Anchoring: markers land on real lines of the real artifact, and a
+    // diagnostic without context anchors nowhere.
+    let index = view::source_artifacts(&session.services, &tid).expect("index");
+    let source = view::present_source(&session.services, &index[0].0).expect("source");
+    let outlines = classveil_desktop::outline::outline_of(&source.text);
+    let marks = view::diagnostic_markers(&diags, &outlines);
+    assert!(marks.len() <= diags.len());
+    for m in &marks {
+        assert!(m.line >= 1 && m.line <= source.line_count);
+    }
+    let loose = classveil_desktop::view::DiagnosticItem {
+        id: "d-x".into(),
+        severity: "Error".into(),
+        code: "CV-APP-X-1".into(),
+        title: String::new(),
+        message: "no context".into(),
+        task_id: None,
+        class_id: None,
+        method_id: None,
+    };
+    assert!(view::diagnostic_markers(&[loose], &outlines).is_empty());
+}
