@@ -373,6 +373,17 @@ CLI 不伪造业务编码：`ApplicationError` 经 `CliError::from_app` 保留�
 
 > Exit Code 与 JSON `status` 必须一致（§15.2）：`success`↔0、`partial`↔0 或 11、`error`↔非零。
 
+### Desktop 错误呈现（JRX-M5-WF-110 §9.1，无新增业务编码）
+
+Desktop 的 `view::ViewError` 不定义新的业务编码，直接复用 `ApplicationError::to_user_facing()` 的 `code`/`message`，因此与 CLI 呈现同一份用户可读文本（DT-020）。仅进程级启动/窗口失败在 `main` 以非零 Exit Code（1）退出。涉及的既有编码语义与 CLI 一致：
+
+| 编码 | Desktop 触发点 |
+|---|---|
+| CV-APP-NOT-001 | Artifact/任务结果不存在（预览/读取缺失，DT-015） |
+| CV-APP-ART-001 | 源码/导出读取失败（`present_source`/`export_artifact`，DT-011/DT-014） |
+| CV-APP-STO-001 | 导出写入目标文件失败（DT-014） |
+| CV-APP-OPS-003 | 后台任务超时（TaskRunner 有界等待） |
+
 ## 传播与呈现规则
 
 - 传播方向：Platform → Infrastructure → Application → Presentation；Domain/Engine → Application。

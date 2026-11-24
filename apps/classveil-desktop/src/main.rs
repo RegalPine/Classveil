@@ -1,17 +1,18 @@
-//! Classveil Desktop entry point.
+//! Classveil Desktop entry point (JRX-M5-WF-110 §3, §12.1).
 //!
-//! Startup boundary (JRX-M5-WF-101 §11.1): build the shared
-//! `ApplicationContext` through the same Infrastructure bootstrap as the CLI,
-//! then hand off to the UI. egui/eframe and the product UI arrive in WF-110;
-//! this entry keeps the frozen `--version` contract and the shared context so
-//! Desktop never initializes its own database, storage or runtime (§11.3).
+//! Startup boundary: version queries are answered without bootstrapping any
+//! resource (WF-101 frozen `--version` contract), otherwise the shared
+//! [`ApplicationBootstrap`] builds the same [`ApplicationContext`] the CLI uses,
+//! and the egui/eframe event loop takes over (§11.3). Window close runs the
+//! graceful shutdown exactly once (§3.3).
 
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use classveil_application::bootstrap::{BootstrapOptions, ShutdownPolicy};
-use classveil_infrastructure::ApplicationBootstrap;
+use classveil_desktop::app::ClassveilApp;
+use classveil_desktop::bootstrap::DesktopBootstrap;
 
 fn main() -> ExitCode {
     // Version queries are answered without bootstrapping any resource.
@@ -28,9 +29,9 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // Composition root: the same bootstrap entry as the CLI.
-    let context = match ApplicationBootstrap::build(BootstrapOptions::for_desktop()) {
-        Ok(context) => context,
+    // Composition root: the same bootstrap entry the CLI uses (§3.1).
+    let startup = match DesktopBootstrap::start() {
+        Ok(startup) => startup,
         Err(error) => {
             eprintln!("classveil: startup failed ({}): {error}", error.code());
             return ExitCode::FAILURE;
@@ -43,12 +44,30 @@ fn main() -> ExitCode {
         "classveil desktop started"
     );
 
-    println!("Classveil Desktop - Java Reverse Engineering Workbench");
+    // Hand the shared context to the egui app; `run_native` blocks until the
+    // window closes, so the loop below is the process lifetime (§12.1).
+    let creator_context = Arc::clone(&startup.context);
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1024.0, 640.0]),
+        ..Default::default()
+    };
+    let run_result = eframe::run_native(
+        "Classveil",
+        native_options,
+        Box::new(move |_cc| Ok(Box::new(ClassveilApp::new(creator_context)))),
+    );
 
-    // WF-110 runs the egui/eframe event loop here; WF-101 shuts down cleanly.
-    if let Err(error) = context.shutdown(ShutdownPolicy::Graceful) {
+    // §3.3 — graceful shutdown, releasing runtimes and flushing logs.
+    if let Err(error) = startup.shutdown() {
         eprintln!("classveil: shutdown failed ({}): {error}", error.code());
         return ExitCode::FAILURE;
     }
-    ExitCode::SUCCESS
+
+    match run_result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("classveil: window error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
