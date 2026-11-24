@@ -16,6 +16,7 @@
 
 pub mod app;
 pub mod bootstrap;
+pub mod highlight;
 pub mod message;
 pub mod outline;
 pub mod runtime;

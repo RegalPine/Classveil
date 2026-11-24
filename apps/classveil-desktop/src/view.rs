@@ -26,6 +26,8 @@ use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputScanOptions, InputScanStatus, ScanInputRequest};
 use classveil_application::result::TaskResultDto;
 
+use crate::outline::ClassOutline;
+
 // --- Errors ----------------------------------------------------------------
 
 /// A user-facing presentation error. The stable code and message come from the
@@ -123,7 +125,7 @@ pub struct ArtifactItem {
 }
 
 /// One row in the Diagnostic Viewer (§5.9).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiagnosticItem {
     /// Diagnostic id text.
     pub id: String,
@@ -677,6 +679,94 @@ pub fn validate_config(services: &ApplicationServices) -> ViewResult<()> {
 
 // --- Source Map positioning (§5.7, DT-012) ---------------------------------
 
+/// A line-anchored annotation shown next to a source line (M6-WF-02/03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMarker {
+    /// 1-based source line.
+    pub line: usize,
+    /// Severity name (`warning` / `error` / `info` / `uncertain`).
+    pub severity: String,
+    /// Stable diagnostic code, or `uncertain` for fidelity placeholders.
+    pub code: String,
+    /// Short explanation rendered as the inline tooltip.
+    pub text: String,
+}
+
+/// Lines carrying M4 fidelity placeholders (`/* classveil: … */`) mark output
+/// whose semantics are uncertain; the viewer shows them as inline bands instead
+/// of hiding the doubt (M6-WF-02, “不确定语义标识”). Pure and exact.
+#[must_use]
+pub fn uncertainty_markers(text: &str) -> Vec<SourceMarker> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("/* classveil:"))
+        .map(|(idx, line)| SourceMarker {
+            line: idx + 1,
+            severity: "uncertain".into(),
+            code: "uncertain".into(),
+            text: line.split_once("/* classveil:").map_or_else(
+                || "uncertain semantics".into(),
+                |(_, rest)| rest.replace("*/", "").trim().to_string(),
+            ),
+        })
+        .collect()
+}
+
+/// Anchors diagnostics onto the outline: a method-bound diagnostic marks its
+/// declaration line, a class-bound one the type line. A diagnostic that
+/// anchors nowhere stays list-only — no fabricated positions (M6-WF-03).
+#[must_use]
+pub fn diagnostic_markers(
+    diagnostics: &[DiagnosticItem],
+    outlines: &[ClassOutline],
+) -> Vec<SourceMarker> {
+    let mut markers = Vec::new();
+    for d in diagnostics {
+        let anchored = if let Some(method_id) = &d.method_id {
+            outlines
+                .iter()
+                .find_map(|class| {
+                    class.methods.iter().find(|m| {
+                        method_id.contains(&m.name) || m.name.contains(method_id.as_str())
+                    })
+                })
+                .map(|m| (m.line, m.name.clone()))
+        } else if let Some(class_id) = &d.class_id {
+            let simple = class_id.rsplit('.').next().unwrap_or(class_id);
+            outlines
+                .iter()
+                .find(|c| c.name == simple || simple.contains(&c.name))
+                .map(|c| (c.line, c.name.clone()))
+        } else {
+            None
+        };
+        if let Some((line, target)) = anchored {
+            markers.push(SourceMarker {
+                line,
+                severity: d.severity.clone(),
+                code: d.code.clone(),
+                text: format!("{target}: {}", d.message),
+            });
+        }
+    }
+    markers
+}
+
+/// Case-insensitive line search returning 1-based line numbers (M6-WF-02).
+/// An empty query matches nothing rather than everything.
+#[must_use]
+pub fn find_matches(text: &str, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.to_lowercase();
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains(&needle))
+        .map(|(idx, _)| idx + 1)
+        .collect()
+}
+
 /// Resolves a UTF-8 byte offset within `text` to a 1-based line number.
 ///
 /// Strict boundaries (§5.7): only genuine byte offsets resolve. A negative or
@@ -750,6 +840,65 @@ mod tests {
         assert_eq!(view.classes.len(), 1);
         assert_eq!(view.classes[0].method_partial, 1);
         assert_eq!(view.classes[0].status, "Partial");
+    }
+
+    #[test]
+    fn uncertainty_and_diagnostic_markers_anchor_only_real_lines() {
+        let text = "class Foo {\n    int x; /* classveil: unresolved constant */\n}\n";
+        let um = uncertainty_markers(text);
+        assert_eq!(um.len(), 1);
+        assert_eq!(um[0].line, 2);
+        assert!(um[0].text.contains("unresolved constant"));
+
+        let outlines = vec![ClassOutline {
+            name: "Foo".into(),
+            kind: "class".into(),
+            package: String::new(),
+            line: 1,
+            methods: vec![crate::outline::OutlineEntry {
+                name: "run".into(),
+                signature: "void run()".into(),
+                line: 42,
+            }],
+            fields: vec![],
+        }];
+        let diag = DiagnosticItem {
+            id: "d-1".into(),
+            severity: "Warning".into(),
+            code: "CV-APP-M4-002".into(),
+            title: "partial".into(),
+            message: "method partially recovered".into(),
+            task_id: None,
+            class_id: Some("com.example.Foo".into()),
+            method_id: Some("run".into()),
+        };
+        let marks = diagnostic_markers(std::slice::from_ref(&diag), &outlines);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            marks[0].line, 42,
+            "method diagnostic lands on its declaration"
+        );
+        // Without a method id it anchors on the class line.
+        let class_only = DiagnosticItem {
+            method_id: None,
+            ..diag
+        };
+        let marks = diagnostic_markers(&[class_only], &outlines);
+        assert_eq!(marks[0].line, 1);
+        // An unrelated diagnostic anchors nowhere.
+        let loose = DiagnosticItem {
+            method_id: Some("ghost".into()),
+            ..Default::default()
+        };
+        assert!(diagnostic_markers(&[loose], &outlines).is_empty());
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_empty_query_matches_nothing() {
+        let text = "public void Run()\nrun again\nother";
+        assert_eq!(find_matches(text, "void run"), vec![1]);
+        assert_eq!(find_matches(text, "RUN"), vec![1, 2]);
+        assert!(find_matches(text, "").is_empty());
     }
 
     #[test]

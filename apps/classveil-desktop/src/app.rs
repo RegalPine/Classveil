@@ -17,13 +17,14 @@ use classveil_application::common::{ArtifactId, InputId, ProjectId, TaskId};
 use classveil_application::dto::DecompileOptions;
 use classveil_infrastructure::ApplicationContext;
 
+use crate::highlight::{self, Span, TokenKind};
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
 use crate::state::{DesktopState, Page, Theme, ViewState};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
-    IntegrityView, ProjectItem, ResultView, SourceView, TaskItem, ViewResult,
+    IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
 };
 
 /// The application context id used when none is selected yet (§4.3). The UI
@@ -75,6 +76,14 @@ pub struct ClassveilApp {
     /// Per-tab source content and the outline derived from it (M6-WF-01).
     tab_content: HashMap<String, ViewState<SourceView>>,
     tab_outlines: HashMap<String, Vec<ClassOutline>>,
+    /// Per-tab inline markers (M6-WF-02 uncertainty + fidelity bands).
+    tab_markers: HashMap<String, Vec<SourceMarker>>,
+    /// Paged source viewport state (M6-WF-02).
+    first_row: usize,
+    search: String,
+    search_applied: String,
+    search_hits: Vec<usize>,
+    search_pos: usize,
     artifacts: ViewState<Vec<ArtifactItem>>,
     diagnostics: ViewState<Vec<DiagnosticItem>>,
     counts: ViewState<CountsView>,
@@ -128,6 +137,12 @@ impl ClassveilApp {
             artifact_index: ViewState::Idle,
             tab_content: HashMap::new(),
             tab_outlines: HashMap::new(),
+            tab_markers: HashMap::new(),
+            first_row: 0,
+            search: String::new(),
+            search_applied: String::new(),
+            search_hits: Vec::new(),
+            search_pos: 0,
             artifacts: ViewState::Idle,
             diagnostics: ViewState::Idle,
             counts: ViewState::Idle,
@@ -262,7 +277,9 @@ impl ClassveilApp {
             }
             Loaded::ArtifactIndex(Err(e)) => self.artifact_index = ViewState::Error(e.display()),
             Loaded::Source(artifact_id, Ok(src)) => {
+                let markers = view::uncertainty_markers(&src.text);
                 let outlines = outline::outline_of(&src.text);
+                self.tab_markers.insert(artifact_id.clone(), markers);
                 self.tab_outlines.insert(artifact_id.clone(), outlines);
                 self.tab_content.insert(artifact_id, ViewState::Ready(src));
             }
@@ -338,7 +355,11 @@ impl ClassveilApp {
     /// Opens (or focuses) a source tab and makes the viewer active; loading a
     /// tab the first time runs off the UI thread (M6-WF-01, TECH-013 §13.2).
     fn open_source_tab(&mut self, artifact_id: &str, label: &str) {
+        let switched = self.state.active_tab.as_deref() != Some(artifact_id);
         let created = self.state.open_tab(artifact_id, label);
+        if switched {
+            self.reset_viewport();
+        }
         self.state.navigate(Page::SourceViewer);
         if created || !self.tab_content.contains_key(artifact_id) {
             self.ensure_tab_loaded(artifact_id);
@@ -359,6 +380,35 @@ impl ClassveilApp {
         let id = ArtifactId::from(artifact_id);
         let key = artifact_id.to_string();
         self.spawn(move || Loaded::Source(key, view::present_source(&services, &id)));
+    }
+
+    /// Resets the viewer viewport when the focused tab changes (M6-WF-02).
+    fn reset_viewport(&mut self) {
+        self.first_row = 0;
+        self.search.clear();
+        self.search_applied.clear();
+        self.search_hits.clear();
+        self.search_pos = 0;
+    }
+
+    /// Advances the in-source search, re-running it when the query changed;
+    /// returns the line to land on (M6-WF-02).
+    fn advance_search(&mut self, text: &str, forward: bool) -> Option<usize> {
+        if self.search != self.search_applied {
+            self.search_hits = view::find_matches(text, &self.search);
+            self.search_applied = self.search.clone();
+            self.search_pos = 0;
+        }
+        if self.search_hits.is_empty() {
+            return None;
+        }
+        let len = self.search_hits.len();
+        self.search_pos = if forward {
+            (self.search_pos + 1) % len
+        } else {
+            (self.search_pos + len - 1) % len
+        };
+        self.search_hits.get(self.search_pos).copied()
     }
 
     fn reload_inputs(&mut self) {
@@ -505,6 +555,164 @@ impl ClassveilApp {
             Page::Diagnostics => self.load_diagnostics(),
             Page::Dashboard | Page::Decompile => {}
         }
+    }
+
+    /// Paged, line-numbered, colorized source view with search, method
+    /// navigation and inline uncertainty markers (M6-WF-02, TECH-013 §12.3).
+    /// Only one page of galleys is built per frame; the lexer runs to the
+    /// window start so block-comment state stays exact without a full layout.
+    #[allow(clippy::too_many_lines)]
+    fn render_source_page(&mut self, ui: &mut egui::Ui, artifact_id: &str, src: &SourceView) {
+        const PAGE_ROWS: usize = 150;
+        ui.label(format!("{} ({} lines)", src.display_name, src.line_count));
+
+        // Method navigation dropdown from the WF-01 outline (locate & jump).
+        let methods: Vec<(String, usize)> = self
+            .tab_outlines
+            .get(artifact_id)
+            .map(|rows| {
+                rows.iter()
+                    .flat_map(|c| {
+                        c.methods
+                            .iter()
+                            .map(|m| (format!("{}.{}()", c.name, m.name), m.line))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut goto: Option<usize> = None;
+        if !methods.is_empty() {
+            egui::ComboBox::from_id_salt("method-jump")
+                .selected_text("goto method…")
+                .show_ui(ui, |ui| {
+                    for (label, line) in &methods {
+                        if ui.selectable_label(false, label).clicked() {
+                            goto = Some(*line);
+                        }
+                    }
+                });
+        }
+        if let Some(rows) = self.tab_outlines.get(artifact_id) {
+            render_outline(ui, rows);
+        }
+
+        // Search row: substring hits, Enter/next/prev cycling.
+        ui.horizontal(|ui| {
+            ui.label("find:");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(180.0)
+                    .hint_text("substring"),
+            );
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let next = ui.button("next").clicked();
+            let prev = ui.button("prev").clicked();
+            if (resp.lost_focus() && enter) || next {
+                goto = self.advance_search(&src.text, true).or(goto);
+            } else if prev {
+                goto = self.advance_search(&src.text, false).or(goto);
+            }
+            if !self.search_hits.is_empty() {
+                ui.label(format!(
+                    "{} of {} hits",
+                    self.search_pos + 1,
+                    self.search_hits.len()
+                ));
+            } else if !self.search.is_empty() && self.search_applied == self.search {
+                ui.label("no matches");
+            }
+        });
+        if let Some(line) = goto {
+            self.first_row = line.saturating_sub(1 + PAGE_ROWS / 2);
+        }
+
+        // Paging controls (visible-window rendering, §12.6 render budget).
+        let total = src.text.lines().count();
+        ui.horizontal(|ui| {
+            if ui.button("▲ page").clicked() {
+                self.first_row = self.first_row.saturating_sub(PAGE_ROWS);
+            }
+            if ui.button("▼ page").clicked() {
+                self.first_row = (self.first_row + PAGE_ROWS).min(total.saturating_sub(1));
+            }
+            let from = (self.first_row + 1).min(total);
+            let to = (self.first_row + PAGE_ROWS).min(total);
+            ui.label(format!("lines {from}–{to} of {total}"));
+            if ui.button("top").clicked() {
+                self.first_row = 0;
+            }
+        });
+
+        // Build the owned window before rendering so the draw closure never
+        // borrows `self`.
+        let hits = &self.search_hits;
+        let markers = &self.tab_markers;
+        let window_start = self.first_row;
+        let window_end = (self.first_row + PAGE_ROWS).min(total);
+        let mut lexer = highlight::LineState::default();
+        let mut rows: Vec<RenderedRow> = Vec::new();
+        for (idx, line) in src.text.lines().enumerate() {
+            if idx >= window_end {
+                break;
+            }
+            let spans = highlight::highlight_line(line, &mut lexer);
+            let number = idx + 1;
+            if idx >= window_start {
+                let marker = markers
+                    .get(artifact_id)
+                    .and_then(|ms| ms.iter().find(|m| m.line == number).cloned());
+                rows.push(RenderedRow {
+                    number,
+                    spans,
+                    hit: hits.contains(&number),
+                    marker,
+                });
+            }
+        }
+        let text_color = ui.visuals().text_color();
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+        egui::ScrollArea::vertical()
+            .id_salt("source-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in &rows {
+                    ui.horizontal(|ui| {
+                        let num_color = if row.hit {
+                            egui::Color32::from_rgb(86, 156, 214)
+                        } else {
+                            text_color.gamma_multiply(0.45)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{:>5}", row.number))
+                                .monospace()
+                                .color(num_color),
+                        );
+                        let mut job = egui::text::LayoutJob::default();
+                        for span in &row.spans {
+                            job.append(
+                                &span.text,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::monospace(row_height),
+                                    color: span_color(span.kind, text_color),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        ui.label(job);
+                        if let Some(marker) = &row.marker {
+                            ui.label(
+                                egui::RichText::new(format!("● {}", marker.code))
+                                    .color(marker_color(&marker.severity)),
+                            )
+                            .on_hover_text(format!(
+                                "[{}] {} — {}",
+                                marker.severity, marker.code, marker.text
+                            ));
+                        }
+                    });
+                }
+            });
     }
 
     fn status_text(&self) -> String {
@@ -758,12 +966,16 @@ impl ClassveilApp {
                 }
                 if let Some(id) = select {
                     self.state.select_tab(&id);
+                    self.reset_viewport();
                     self.ensure_tab_loaded(&id);
                 }
                 if let Some(id) = close {
                     self.tab_content.remove(&id);
                     self.tab_outlines.remove(&id);
-                    self.state.close_tab(&id);
+                    self.tab_markers.remove(&id);
+                    if self.state.close_tab(&id).is_some() {
+                        self.reset_viewport();
+                    }
                 }
                 if ui.button("Reload sources of selected task").clicked() {
                     self.load_artifact_index();
@@ -783,17 +995,7 @@ impl ClassveilApp {
                             .unwrap_or(ViewState::Idle);
                         match content {
                             ViewState::Ready(src) => {
-                                ui.label(format!(
-                                    "{} ({} lines)",
-                                    src.display_name, src.line_count
-                                ));
-                                let outlines = self.tab_outlines.get(&id);
-                                if let Some(rows) = outlines {
-                                    render_outline(ui, rows);
-                                }
-                                egui::ScrollArea::both().show(ui, |ui| {
-                                    ui.monospace(&src.text);
-                                });
+                                self.render_source_page(ui, &id, &src);
                             }
                             other => render_placeholder(ui, &other),
                         }
@@ -1005,6 +1207,36 @@ fn render_result(
         });
     }
     open
+}
+
+/// One pre-computed source row for the paged viewer (M6-WF-02).
+struct RenderedRow {
+    number: usize,
+    spans: Vec<Span>,
+    hit: bool,
+    marker: Option<SourceMarker>,
+}
+
+/// Token-kind → color mapping, tuned for both themes via alpha (M6-WF-02).
+fn span_color(kind: TokenKind, base: egui::Color32) -> egui::Color32 {
+    match kind {
+        TokenKind::Keyword => egui::Color32::from_rgb(86, 156, 214),
+        TokenKind::Type => egui::Color32::from_rgb(78, 201, 176),
+        TokenKind::Annotation => egui::Color32::from_rgb(190, 160, 219),
+        TokenKind::String | TokenKind::Char => egui::Color32::from_rgb(206, 145, 120),
+        TokenKind::Number => egui::Color32::from_rgb(181, 206, 168),
+        TokenKind::Comment => egui::Color32::from_rgb(106, 153, 85),
+        TokenKind::Normal => base,
+    }
+}
+
+fn marker_color(severity: &str) -> egui::Color32 {
+    match severity {
+        "Fatal" | "fatal" | "Error" | "error" => egui::Color32::from_rgb(244, 71, 71),
+        "Warning" | "warning" => egui::Color32::from_rgb(220, 170, 50),
+        "uncertain" => egui::Color32::from_rgb(190, 160, 219),
+        _ => egui::Color32::from_rgb(96, 160, 220),
+    }
 }
 
 /// Class/method/field outline panel above the source text (M6-WF-01, the

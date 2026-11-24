@@ -682,3 +682,43 @@ fn dt024_source_artifacts_match_classes_and_yield_outlines() {
     }
     assert!(!class.class_id.is_empty());
 }
+
+// --- DT-025: Source reading experience over a real artifact (M6-WF-02) ---
+
+#[test]
+fn dt025_highlight_and_markers_are_lossless_on_real_source() {
+    let session = session();
+    let (task_id, _messages) = run_decompile(
+        &session.services,
+        &session.project,
+        &corpus_class("Constants"),
+    );
+    let tid = TaskId::from(task_id.as_str());
+    let index = view::source_artifacts(&session.services, &tid).expect("index");
+    let source = view::present_source(&session.services, &index[0].0).expect("source");
+
+    // The colorizer never rewrites text: span rejoins equal the original line
+    // for every line, with block-comment state carried across lines.
+    let mut state = classveil_desktop::highlight::LineState::default();
+    for line in source.text.lines() {
+        let spans = classveil_desktop::highlight::highlight_line(line, &mut state);
+        let rejoined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(rejoined, line, "highlighting must be lossless: {line}");
+    }
+
+    // Uncertainty markers anchor exactly on placeholder lines, and search
+    // returns 1-based line numbers within range.
+    let markers = view::uncertainty_markers(&source.text);
+    for m in &markers {
+        assert!(
+            source
+                .text
+                .lines()
+                .nth(m.line - 1)
+                .is_some_and(|l| l.contains("/* classveil:"))
+        );
+    }
+    if let Some(first_kw) = view::find_matches(&source.text, "class").first() {
+        assert!(*first_kw >= 1 && *first_kw <= source.line_count);
+    }
+}
