@@ -1,0 +1,36 @@
+{
+  "schema_version": "1",
+  "command": "decompile.class",
+  "status": "partial",
+  "data": {
+    "task": {
+      "id": "task-18eadfb922175818-1",
+      "project_id": "prj-18eadfb92048e948-0",
+      "input_id": "in-18eadfb922175818-0",
+      "status": "Partial",
+      "progress": {
+        "completed_units": 0,
+        "total_units": 1,
+        "percentage": 0.0,
+        "current_stage": null
+      },
+      "created_at": 1795493387694,
+      "started_at": 1795493387695,
+      "completed_at": 1795493387706
+    },
+    "result": {
+      "id": "res-18eadfb922175818-4",
+      "task_id": "task-18eadfb922175818-1",
+      "status": "Partial",
+      "class_count": 1,
+      "successful_class_count": 0,
+      "partial_class_count": 1,
+      "failed_class_count": 0,
+      "artifact_ids": ["art-18eadfb922175818-2"]
+    },
+    "exported_dir": null,
+    "exported_count": 0
+  },
+  "error": null,
+  "meta": { "request_id": "req-7594-1a20bbeddad" }
+}

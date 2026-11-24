@@ -1,0 +1,63 @@
+{
+  "schema_version": "1",
+  "command": "result.inspect",
+  "status": "success",
+  "data": {
+    "id": "task-18eadfbc7ddd3250-1",
+    "task_id": "task-18eadfbc7ddd3250-1",
+    "status": "Partial",
+    "engine_version": "1.0.0",
+    "pipeline_version": "1.0.0",
+    "created_at": 1795493402123,
+    "completed_at": 1795493402123,
+    "summary": {
+      "total_classes": 1,
+      "completed_classes": 0,
+      "partial_classes": 1,
+      "unsupported_classes": 0,
+      "failed_classes": 0,
+      "skipped_classes": 0,
+      "total_methods": 2,
+      "completed_methods": 2,
+      "partial_methods": 0,
+      "unsupported_methods": 0,
+      "failed_methods": 0
+    },
+    "diagnostics": {
+      "total": 1,
+      "errors": 0,
+      "warnings": 0,
+      "infos": 0,
+      "unsupported": 0
+    },
+    "class_results": [
+      {
+        "id": "Constants",
+        "class_id": "Constants",
+        "class_name": "Constants",
+        "package_name": null,
+        "status": "Partial",
+        "method_summary": {
+          "total": 2,
+          "completed": 2,
+          "partial": 0,
+          "unsupported": 0,
+          "failed": 0,
+          "skipped": 0
+        },
+        "diagnostics": {
+          "total": 1,
+          "errors": 0,
+          "warnings": 0,
+          "infos": 0,
+          "unsupported": 0
+        },
+        "quality": null,
+        "artifacts": [],
+        "methods": []
+      }
+    ]
+  },
+  "error": null,
+  "meta": { "request_id": "req-7bb6-1a20bbf1680" }
+}
