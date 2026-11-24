@@ -6,6 +6,7 @@
 //! [`ViewState`]; this file only models *presentation* status.
 
 use std::fmt::Debug;
+use std::path::Path;
 
 /// The top-level pages reachable from the navigation rail (§4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +193,178 @@ pub struct PendingJump {
     pub method_id: Option<String>,
 }
 
+/// Which path field a dialog or drag & drop result should land in.
+///
+/// Four pages take a filesystem path the user otherwise types by hand (§5.2,
+/// §5.3, §5.4, §5.8). *Which* field receives a chosen path is a decision, not
+/// rendering, so it is modelled as pure data the egui shell can only project
+/// (§15.2). The file and folder variants stay separate because a class/jar
+/// input may legitimately be either shape and the desktop never infers the
+/// user's intent (§5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickTarget {
+    /// Inputs page source field, chosen through a file picker.
+    InputFile,
+    /// Inputs page source field, chosen through a folder picker.
+    InputDirectory,
+    /// Decompile page source field, chosen through a file picker.
+    DecompileFile,
+    /// Decompile page source field, chosen through a folder picker.
+    DecompileDirectory,
+    /// Projects page workspace field.
+    ProjectDirectory,
+    /// Artifacts page export-directory field.
+    ExportDirectory,
+}
+
+/// One of the free-text path fields a pick result can be written into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSlot {
+    /// The Inputs page source path.
+    Input,
+    /// The Decompile page source path.
+    Decompile,
+    /// The Projects page workspace path.
+    Project,
+    /// The Artifacts page export directory.
+    Export,
+}
+
+impl PickTarget {
+    /// The field that receives this target's path.
+    #[must_use]
+    pub fn slot(self) -> PathSlot {
+        match self {
+            Self::InputFile | Self::InputDirectory => PathSlot::Input,
+            Self::DecompileFile | Self::DecompileDirectory => PathSlot::Decompile,
+            Self::ProjectDirectory => PathSlot::Project,
+            Self::ExportDirectory => PathSlot::Export,
+        }
+    }
+
+    /// Whether the picker asks for an existing directory rather than a file.
+    #[must_use]
+    pub fn is_directory(self) -> bool {
+        matches!(
+            self,
+            Self::InputDirectory
+                | Self::DecompileDirectory
+                | Self::ProjectDirectory
+                | Self::ExportDirectory
+        )
+    }
+
+    /// Stable label reused as the dialog title suffix and in the status notice
+    /// (§12.2: labels are fixed text, never generated per frame).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InputFile => "input class / archive",
+            Self::InputDirectory => "input directory",
+            Self::DecompileFile => "decompile source",
+            Self::DecompileDirectory => "decompile directory",
+            Self::ProjectDirectory => "project workspace",
+            Self::ExportDirectory => "export directory",
+        }
+    }
+
+    /// Routes a dragged-and-dropped path onto the active page. Pages whose only
+    /// field is a directory ignore a dropped file rather than storing a path
+    /// that could only fail validation, and a page without any path field
+    /// accepts nothing — nothing is guessed (§9.3).
+    #[must_use]
+    pub fn for_drop(page: Page, is_directory: bool) -> Option<Self> {
+        match page {
+            Page::Inputs => Some(if is_directory {
+                Self::InputDirectory
+            } else {
+                Self::InputFile
+            }),
+            Page::Decompile => Some(if is_directory {
+                Self::DecompileDirectory
+            } else {
+                Self::DecompileFile
+            }),
+            Page::Projects => is_directory.then_some(Self::ProjectDirectory),
+            Page::Artifacts => is_directory.then_some(Self::ExportDirectory),
+            _ => None,
+        }
+    }
+
+    /// The page's primary path field, used by the clipboard shortcuts (§10.6).
+    /// A page without a path field has nothing to copy or paste — the action is
+    /// reported as unavailable rather than writing somewhere guessed (§9.3).
+    #[must_use]
+    pub fn for_page(page: Page) -> Option<Self> {
+        match page {
+            Page::Inputs => Some(Self::InputFile),
+            Page::Decompile => Some(Self::DecompileFile),
+            Page::Projects => Some(Self::ProjectDirectory),
+            Page::Artifacts => Some(Self::ExportDirectory),
+            _ => None,
+        }
+    }
+}
+
+/// The four path fields the pages expose, grouped so a picker or drop is routed
+/// by a pure function instead of ad-hoc writes scattered through the egui shell
+/// (§5.2, §5.3, §5.4, §5.8). They stay plain text: the pages still accept a
+/// hand-typed path, which is the only input available headless.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathFields {
+    /// Inputs page source path.
+    pub input: String,
+    /// Decompile page source path.
+    pub decompile: String,
+    /// Projects page workspace path.
+    pub project: String,
+    /// Artifacts page export directory.
+    pub export_dir: String,
+}
+
+impl PathFields {
+    /// Current text of one field.
+    #[must_use]
+    pub fn get(&self, slot: PathSlot) -> &str {
+        match slot {
+            PathSlot::Input => &self.input,
+            PathSlot::Decompile => &self.decompile,
+            PathSlot::Project => &self.project,
+            PathSlot::Export => &self.export_dir,
+        }
+    }
+
+    /// Stores a resolved path and returns the text written, so the caller can
+    /// report it verbatim instead of re-formatting what will be submitted.
+    pub fn set(&mut self, slot: PathSlot, path: &Path) -> String {
+        let text = path.display().to_string();
+        let field = match slot {
+            PathSlot::Input => &mut self.input,
+            PathSlot::Decompile => &mut self.decompile,
+            PathSlot::Project => &mut self.project,
+            PathSlot::Export => &mut self.export_dir,
+        };
+        *field = text.clone();
+        text
+    }
+
+    /// Replaces a field's text from the clipboard paste and returns what was
+    /// written. Pasted text is trimmed because a clipboard carry of a path list
+    /// or a copied line often has surrounding whitespace, and a field holding it
+    /// would only fail validation later; nothing else is rewritten (§5.3).
+    pub fn paste(&mut self, slot: PathSlot, text: &str) -> String {
+        let text = text.trim().to_string();
+        let field = match slot {
+            PathSlot::Input => &mut self.input,
+            PathSlot::Decompile => &mut self.decompile,
+            PathSlot::Project => &mut self.project,
+            PathSlot::Export => &mut self.export_dir,
+        };
+        *field = text.clone();
+        text
+    }
+}
+
 /// The global, cross-page UI state (§4.3).
 #[derive(Debug, Clone)]
 pub struct DesktopState {
@@ -289,6 +462,30 @@ impl DesktopState {
         if self.tabs.iter().any(|t| t.artifact_id == artifact_id) {
             self.active_tab = Some(artifact_id.to_string());
         }
+    }
+
+    /// Moves tab focus by `delta`, wrapping within the open tabs (keyboard tab
+    /// cycling, §10.6). Returns the newly focused id, or `None` when no tab is
+    /// open — an untabbed page never changes.
+    pub fn cycle_tab(&mut self, delta: isize) -> Option<String> {
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+            return None;
+        }
+        let len = self.tabs.len() as isize;
+        // When nothing is focused yet (or the id is stale), the starting point
+        // is the position *before* the target, one `delta` away: forward lands
+        // on the first tab, backward on the last, so the first press is never
+        // a no-op.
+        let unseated = if delta < 0 { len - 1 - delta } else { -delta };
+        let current = self
+            .tabs
+            .iter()
+            .position(|t| Some(t.artifact_id.as_str()) == self.active_tab.as_deref())
+            .map_or(unseated, |index| index as isize);
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.active_tab = Some(self.tabs[next].artifact_id.clone());
+        self.active_tab.clone()
     }
 }
 
@@ -390,5 +587,152 @@ mod tests {
         };
         assert!(by_code.passes("Error", "CV-APP-M4-002"));
         assert!(!by_code.passes("Error", "CV-INF-DB-001"));
+    }
+
+    #[test]
+    fn pick_targets_route_to_their_own_field() {
+        // File and folder variants of one page share a slot but differ in the
+        // dialog shape they ask for (§5.3).
+        assert_eq!(PickTarget::InputFile.slot(), PathSlot::Input);
+        assert_eq!(PickTarget::InputDirectory.slot(), PathSlot::Input);
+        assert_eq!(PickTarget::DecompileFile.slot(), PathSlot::Decompile);
+        assert_eq!(PickTarget::DecompileDirectory.slot(), PathSlot::Decompile);
+        assert_eq!(PickTarget::ProjectDirectory.slot(), PathSlot::Project);
+        assert_eq!(PickTarget::ExportDirectory.slot(), PathSlot::Export);
+        assert!(!PickTarget::InputFile.is_directory());
+        assert!(!PickTarget::DecompileFile.is_directory());
+        assert!(PickTarget::InputDirectory.is_directory());
+        assert!(PickTarget::ExportDirectory.is_directory());
+        for target in [
+            PickTarget::InputFile,
+            PickTarget::InputDirectory,
+            PickTarget::DecompileFile,
+            PickTarget::DecompileDirectory,
+            PickTarget::ProjectDirectory,
+            PickTarget::ExportDirectory,
+        ] {
+            assert!(!target.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn path_fields_store_and_read_back_per_slot() {
+        let mut paths = PathFields::default();
+        assert!(paths.get(PathSlot::Input).is_empty());
+        let written = paths.set(PathSlot::Input, Path::new("/tmp/Constants.class"));
+        assert_eq!(written, "/tmp/Constants.class");
+        assert_eq!(paths.get(PathSlot::Input), "/tmp/Constants.class");
+        // A pick never leaks into another page's field.
+        assert!(paths.get(PathSlot::Decompile).is_empty());
+        paths.set(PathSlot::Export, Path::new("/tmp/out"));
+        assert_eq!(paths.get(PathSlot::Export), "/tmp/out");
+        assert_eq!(paths.get(PathSlot::Input), "/tmp/Constants.class");
+    }
+
+    #[test]
+    fn drop_routing_matches_the_active_page() {
+        // File-or-directory pages take both shapes; a directory-only page
+        // refuses a dropped file; a page with no path field refuses anything.
+        assert_eq!(
+            PickTarget::for_drop(Page::Inputs, true),
+            Some(PickTarget::InputDirectory)
+        );
+        assert_eq!(
+            PickTarget::for_drop(Page::Inputs, false),
+            Some(PickTarget::InputFile)
+        );
+        assert_eq!(
+            PickTarget::for_drop(Page::Decompile, false),
+            Some(PickTarget::DecompileFile)
+        );
+        assert_eq!(
+            PickTarget::for_drop(Page::Projects, true),
+            Some(PickTarget::ProjectDirectory)
+        );
+        assert_eq!(PickTarget::for_drop(Page::Projects, false), None);
+        assert_eq!(
+            PickTarget::for_drop(Page::Artifacts, true),
+            Some(PickTarget::ExportDirectory)
+        );
+        assert_eq!(PickTarget::for_drop(Page::Artifacts, false), None);
+        for page in [
+            Page::Dashboard,
+            Page::Tasks,
+            Page::Settings,
+            Page::SourceViewer,
+        ] {
+            assert_eq!(PickTarget::for_drop(page, true), None);
+            assert_eq!(PickTarget::for_drop(page, false), None);
+        }
+    }
+
+    #[test]
+    fn page_targets_exist_only_where_a_path_field_is_shown() {
+        for page in [
+            Page::Inputs,
+            Page::Decompile,
+            Page::Projects,
+            Page::Artifacts,
+        ] {
+            let target = PickTarget::for_page(page).expect("this page carries a path field");
+            assert!(!target.label().is_empty());
+        }
+        for page in [
+            Page::Dashboard,
+            Page::Tasks,
+            Page::Results,
+            Page::SourceViewer,
+            Page::Diagnostics,
+            Page::Settings,
+        ] {
+            assert_eq!(
+                PickTarget::for_page(page),
+                None,
+                "{} copies or pastes nothing",
+                page.title()
+            );
+        }
+    }
+
+    #[test]
+    fn paste_trims_and_touches_one_field_only() {
+        let mut fields = PathFields::default();
+        // A clipboard carry of a path line keeps its internal spaces and its
+        // trailing separator; only the surrounding whitespace is dropped.
+        assert_eq!(fields.paste(PathSlot::Input, "  /tmp/A B/\n"), "/tmp/A B/");
+        assert_eq!(fields.get(PathSlot::Input), "/tmp/A B/");
+        assert_eq!(
+            fields.get(PathSlot::Decompile),
+            "",
+            "no bleed across fields"
+        );
+        assert_eq!(fields.paste(PathSlot::Export, "\t\r\n"), "");
+    }
+
+    #[test]
+    fn tab_cycling_wraps_and_leaves_an_empty_bar_alone() {
+        let mut state = DesktopState::default();
+        assert_eq!(state.cycle_tab(1), None, "no tabs, no move");
+        for id in ["a", "b", "c"] {
+            state.open_tab(id, id);
+        }
+        state.select_tab("a");
+        assert_eq!(state.cycle_tab(1).as_deref(), Some("b"));
+        state.select_tab("a");
+        assert_eq!(
+            state.cycle_tab(-1).as_deref(),
+            Some("c"),
+            "behind the first tab wraps to the last"
+        );
+        assert_eq!(
+            state.cycle_tab(1).as_deref(),
+            Some("a"),
+            "and past the last"
+        );
+        // A stale focus id is replaced by a real tab instead of staying broken.
+        state.active_tab = Some("gone".into());
+        assert_eq!(state.cycle_tab(1).as_deref(), Some("a"));
+        state.active_tab = Some("gone".into());
+        assert_eq!(state.cycle_tab(-1).as_deref(), Some("c"));
     }
 }

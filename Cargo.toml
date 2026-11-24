@@ -55,6 +55,15 @@ tempfile = "3"
 # CLI argument parsing (JRX-M5-WF-109 §3).
 clap = { version = "4", features = ["derive"] }
 
+# Native file / folder dialogs for the desktop workbench (JRX-M5-WF-110 §12).
+# default-features=false drops rfd's optional `wayland` backend, whose
+# wayland-backend `client_system` feature links the system libwayland; the
+# pure-Rust XDG portal (D-Bus) path is kept so Linux builds pull in no GUI
+# system library (same rationale as `zip`'s trimmed features). macOS uses the
+# NSOpenPanel backend and Windows the COM shell backend regardless of features.
+# Pinned to 0.17: rfd 0.18 requires rustc 1.92, above the workspace MSRV 1.88.
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

@@ -15,6 +15,7 @@ classveil-application.workspace = true
 classveil-infrastructure.workspace = true
 eframe = "0.33.3"
 egui = "0.33.3"
+rfd.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

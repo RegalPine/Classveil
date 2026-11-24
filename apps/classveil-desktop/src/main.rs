@@ -46,9 +46,20 @@ fn main() -> ExitCode {
 
     // Hand the shared context to the egui app; `run_native` blocks until the
     // window closes, so the loop below is the process lifetime (§12.1).
+    //
+    // DPI is not configured here on purpose: winit reports the OS scale factor
+    // (per-monitor on Windows/macOS, Xft/HiDPI on Linux) and egui lays out in
+    // logical points, so the sizes below are the same physical area on every
+    // platform. `ClassveilApp` shows the resulting pixels-per-point in the
+    // status bar so scaling is observable rather than assumed (TECH-019 §10.4).
     let creator_context = Arc::clone(&startup.context);
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1024.0, 640.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1024.0, 640.0])
+            // Keeps the source pane readable when the window is shrunk; the UI
+            // never renders a clipped layout that the checklist cannot verify.
+            .with_min_inner_size([720.0, 420.0])
+            .with_title("Classveil"),
         ..Default::default()
     };
     let run_result = eframe::run_native(

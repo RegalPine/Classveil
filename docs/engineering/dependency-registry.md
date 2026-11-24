@@ -18,6 +18,7 @@
 | zip | 9（default-features=false, deflate） | Infrastructure | infrastructure | JAR/ZIP 容器读取（WF-103 §6）；仅启用 deflate，不引入 bzip2/zstd/aes 等重型后端；仅流式读取 entry，不解压到磁盘 | MIT | 1.85 | cargo audit 通过（选 9.7.3 规避 RUSTSEC-2026-0367/0368/0369/0429/0545/0548） | M5 计划批准（WF-103） |
 | sha2 | 0.10 | Infrastructure | infrastructure | 输入内容 SHA-256 完整性 Hash（WF-103 §9） | MIT OR Apache-2.0 | 1.57 | cargo audit 通过 | M5 计划批准（WF-103） |
 | eframe / egui | 0.33.3 | Presentation | desktop | 桌面工作台 GUI 框架（WF-110，TECH-013 ADR-001/002） | MIT OR Apache-2.0 | 1.88 | 传递依赖 arboard→clipboard-win→error-code 含 BSL-1.0，见许可证例外记录 | M5 计划批准（WF-110）；BSL 例外 M6-WF-01 复核 |
+| rfd | 0.17（锁定 0.17.2；default-features=false + xdg-portal） | Presentation | desktop | 原生文件/目录选择对话框：Inputs、Decompile、Projects 工作目录、Artifacts 导出目录的路径由系统面板选择，替代手打绝对路径（WF-110 §12，M6 桌面 UX；拖拽落入复用 egui/winit 既有 dropped_files，不引入依赖） | MIT | 未声明（0.17.2 无 rust-version；已用 `cargo +1.88.0 check -p rfd --locked` 验证 MSRV 1.88 可编译；rfd 0.18 要求 rustc 1.92，超出 workspace MSRV 故不升级） | cargo deny licenses/bans/sources ok；cargo audit 零漏洞；feature 裁剪关闭 `wayland`（其 wayland-backend `client_system` 会要求 Linux 链接系统 libwayland），保留纯 Rust XDG portal（D-Bus）路径；新增传递依赖仅 block2 0.6 + pollster，objc2/dispatch2 系列已随 eframe 存在于锁文件 | M6 桌面 UX 实施评审 |
 
 ## 开发依赖
 
@@ -57,6 +58,7 @@
 | 2026-11-23 | cargo deny check licenses / cargo audit --no-fetch（M5 WF-101 引入 rusqlite+toml） | licenses ok（新增 Zlib 例外）；audit 零漏洞（88 依赖）；rusqlite 选 0.41.1 → libsqlite3-sys 0.39.1 |
 | 2026-11-23 | cargo deny check licenses bans / cargo audit（M5 WF-103 引入 zip+sha2） | licenses ok / bans ok；audit 零漏洞（106 依赖）；zip 选 9.7.3 规避 6 则公告（含 1 critical） |
 | 2026-11-24 | cargo deny check licenses bans sources（M6-WF-01） | 发现 eframe（M5 WF-110 引入）传递链 error-code 的 BSL-1.0 未登记；评审后全局放行并补登 eframe 条目与例外记录；复扫 ok |
+| 2026-11-24 | cargo deny check licenses bans sources / cargo audit（M6 桌面 UX 引入 rfd 0.17.2） | licenses ok / bans ok（block2 0.5↔0.6 双版本为 warn，源自既有 objc2 代际差异）/ sources ok；audit 零漏洞（5 条既有 unmaintained 警告，无新增）；锁文件净增 3 包（rfd、block2 0.6.2、pollster）；`cargo +1.88.0 check -p rfd --locked` 通过 |
 
 ## 安全修复记录
 

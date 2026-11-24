@@ -1,6 +1,6 @@
 //! SQLite-backed project & input persistence (JRX-M5-WF-109 §18, §23).
 //!
-//! The CLI bootstraps a fresh [`ApplicationContext`] per invocation, so the
+//! The CLI bootstraps a fresh [`crate::ApplicationContext`] per invocation, so the
 //! in-memory project/input stores introduced in WF-102 could never carry a
 //! project created by one command into the next (`project create` then
 //! `input register`/`decompile` in separate processes). These adapters persist

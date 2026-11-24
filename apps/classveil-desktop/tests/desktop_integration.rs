@@ -1,11 +1,13 @@
-//! Desktop integration tests (JRX-M5-WF-110 §13.2, DT-001..DT-020).
+//! Desktop integration tests (JRX-TECH-019 §15.5, DT-001..DT-028).
 //!
 //! These exercise the *headless* desktop surface — `bootstrap`, `view`,
 //! `runtime` — against the real shared [`ApplicationServices`] the same as the
 //! CLI does. The egui rendering in `app.rs` needs a display and is therefore
 //! not covered here; what these tests prove is the behaviourally important
 //! part: identical service calls, honest progress, real results and clean
-//! lifecycle (§15.3).
+//! lifecycle (§15.3). The cross-platform decision layers `commands`, `fonts`,
+//! `filedialog` and `state` are likewise gated here: they are pure enough that
+//! Windows, macOS and Linux branches all run on one host (DT-027, DT-028).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc::channel};
@@ -772,4 +774,223 @@ fn dt026_diagnostics_filter_and_anchor_flow() {
         method_id: None,
     };
     assert!(view::diagnostic_markers(&[loose], &outlines).is_empty());
+}
+
+// --- DT-027: cross-platform decisions (M6-WF-06, TECH-019 §10.3-§10.6) ---
+
+#[test]
+fn dt027_shortcut_font_and_dialog_rules_hold_on_all_three_platforms() {
+    use classveil_desktop::commands::{self, Action, Key, Modifiers};
+    use classveil_desktop::filedialog::{self, INPUT_FILTERS};
+    use classveil_desktop::fonts::{self, Installed, Resolution};
+    use classveil_desktop::state::{Page, PickTarget};
+
+    let cmd = Modifiers {
+        command: true,
+        shift: false,
+        alt: false,
+    };
+    let cmd_shift = Modifiers {
+        command: true,
+        shift: true,
+        alt: false,
+    };
+    // §10.6: one table answers for ⌘ and Ctrl, and the labels differ only in
+    // the modifier spelling.
+    assert_eq!(commands::action_for(Key::F, cmd), Some(Action::FindFocus));
+    assert_eq!(
+        commands::action_for(Key::Tab, cmd_shift),
+        Some(Action::PrevTab)
+    );
+    assert_eq!(commands::action_for(Key::F, Modifiers::default()), None);
+    // Copy / paste arrive as backend events, never as key presses.
+    assert_eq!(
+        commands::action_for_event(commands::Event::Copy),
+        Some(Action::CopyPath)
+    );
+    assert_eq!(
+        commands::action_for_event(commands::Event::Paste),
+        Some(Action::PastePath)
+    );
+    assert_eq!(commands::action_for_event(commands::Event::Cut), None);
+    for os in ["macos", "windows", "linux"] {
+        let labels: Vec<String> = commands::bound_actions()
+            .iter()
+            .map(|a| commands::shortcut_label(*a, os))
+            .collect();
+        assert_eq!(labels.len(), 10, "{os}: the help list is complete");
+        assert!(
+            labels
+                .iter()
+                .all(|l| !l.is_empty() && !l.contains("Ctrl+⌘")),
+            "{os}: {labels:?}"
+        );
+        let command_key = if os == "macos" { "⌘" } else { "Ctrl+" };
+        assert!(
+            labels.iter().any(|l| l.starts_with(command_key)),
+            "{os} must advertise its own command key: {labels:?}"
+        );
+    }
+
+    // §10.5: each platform probes only its own fonts; nothing present is a
+    // report, never a panic, and the *other* platforms' tables are exercised
+    // from this host so a missing font directory cannot fail the gate.
+    let ctx = egui::Context::default();
+    for os in ["macos", "windows", "linux", "freebsd"] {
+        assert_eq!(
+            fonts::resolve(os, |_| false),
+            Resolution::Builtin,
+            "{os}: absence degrades"
+        );
+        let outcome = fonts::install(
+            &ctx,
+            os,
+            |path| std::path::Path::new(path).exists(),
+            |path| std::fs::read(path).ok(),
+        );
+        match &outcome {
+            Installed::Extended { family } => assert!(!family.is_empty()),
+            Installed::Builtin { reason } => assert!(!reason.is_empty()),
+        }
+        if os == "freebsd" {
+            assert!(
+                matches!(outcome, Installed::Builtin { .. }),
+                "an unlisted platform assumes nothing"
+            );
+        }
+    }
+
+    // §10.3 / §5.2-§5.4: every page that shows a path field can be filled by
+    // the dialog or a drop; the others accept neither, so nothing is guessed.
+    for page in Page::ALL {
+        let has_field = matches!(
+            page,
+            Page::Inputs | Page::Decompile | Page::Projects | Page::Artifacts
+        );
+        assert_eq!(
+            PickTarget::for_page(page).is_some(),
+            has_field,
+            "{}: clipboard target",
+            page.title()
+        );
+        assert_eq!(
+            PickTarget::for_drop(page, true).is_some(),
+            has_field,
+            "{}: dropped directory",
+            page.title()
+        );
+        assert_eq!(
+            PickTarget::for_drop(page, false).is_some(),
+            matches!(page, Page::Inputs | Page::Decompile),
+            "{}: dropped file",
+            page.title()
+        );
+    }
+
+    // A dialog for a Unicode / spaced directory opens there, and the offered
+    // types are exactly the input taxonomy on every platform.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("项目 输出");
+    std::fs::create_dir(&dir).expect("mkdir");
+    let file = dir.join("Constants.class");
+    std::fs::write(&file, b"not a real class").expect("write");
+    assert_eq!(
+        filedialog::start_dir(&file.display().to_string()).as_deref(),
+        Some(dir.as_path())
+    );
+    assert_eq!(
+        filedialog::start_dir(&dir.display().to_string()).as_deref(),
+        Some(dir.as_path())
+    );
+    // §5.6: two spellings of one name are routed identically — the desktop
+    // never treats case as part of the identity.
+    let variant = dir.join("constants.class");
+    assert_eq!(
+        filedialog::start_dir(&variant.display().to_string()),
+        filedialog::start_dir(&file.display().to_string())
+    );
+    // A path shaped like another platform's never becomes a bogus start
+    // directory: an absent parent means "let the OS decide" (§5.2).
+    assert_eq!(filedialog::start_dir(r"C:\项目 输出\Constants.class"), None);
+    assert_eq!(filedialog::start_dir("/nonexistent/中文目录/A.class"), None);
+    let offered: Vec<&str> = INPUT_FILTERS
+        .iter()
+        .flat_map(|(_, extensions)| extensions.iter().copied())
+        .collect();
+    assert_eq!(offered, vec!["class", "jar", "zip", "war", "ear"]);
+}
+
+// --- DT-028: tab cycling + clipboard fields over a real session ---
+
+#[test]
+fn dt028_tab_cycling_and_pasted_paths_drive_real_artifacts() {
+    use classveil_desktop::state::{DesktopState, Page, PathFields, PathSlot, PickTarget};
+
+    let session = session();
+    let dir = session._tmp.path().join("tabs 目录");
+    std::fs::create_dir(&dir).expect("mkdir");
+    for name in ["Constants", "Minimal", "Shape"] {
+        std::fs::copy(corpus_class(name), dir.join(format!("{name}.class"))).expect("copy");
+    }
+    let (task_id, _messages) = run_decompile_source(
+        &session.services,
+        &session.project,
+        classveil_desktop::runtime::detect_input_source(&dir),
+    );
+    let tid = TaskId::from(task_id.as_str());
+    let index = view::source_artifacts(&session.services, &tid).expect("index");
+    assert!(index.len() >= 2, "a batch run yields several sources");
+
+    let mut state = DesktopState::default();
+    let ids: Vec<String> = index
+        .iter()
+        .map(|(id, name)| {
+            state.open_tab(id.as_str(), name);
+            id.to_string()
+        })
+        .collect();
+    // ⌘Tab / Ctrl+Tab walks the tab bar and wraps at both ends (§10.6).
+    state.select_tab(&ids[0]);
+    assert_eq!(state.cycle_tab(1).as_deref(), Some(ids[1].as_str()));
+    state.select_tab(&ids[0]);
+    let last = state.cycle_tab(-1).expect("wraps backwards");
+    assert_eq!(last, *ids.last().expect("tabs"), "behind the first tab");
+    assert_eq!(state.cycle_tab(1).as_deref(), Some(ids[0].as_str()));
+    // ⌘W closes the focused tab and focuses a neighbour, never the empty string.
+    let focused = state.active_tab.clone().expect("a focused tab");
+    let remaining = state
+        .close_tab(&focused)
+        .expect("a neighbour stays focused");
+    assert_ne!(remaining, focused);
+    assert!(state.tabs.iter().all(|t| t.artifact_id != focused));
+    // Every still-open tab resolves to real published source bytes.
+    for id in state.tabs.iter().map(|t| t.artifact_id.clone()) {
+        let source = view::present_source(&session.services, &ArtifactId::from(id.as_str()))
+            .expect("source");
+        assert!(!source.text.is_empty());
+    }
+    // An empty tab bar cycles to nothing rather than to a page (§9.3).
+    let mut bare = DesktopState::default();
+    assert_eq!(bare.cycle_tab(1), None);
+
+    // Clipboard semantics: pasting trims the carry and writes exactly one
+    // field, which is the same field that page's copy action reads.
+    let mut paths = PathFields::default();
+    let pasted = format!(" {}\r\n", dir.display());
+    let written = paths.paste(PathSlot::Input, &pasted);
+    assert_eq!(written, dir.display().to_string(), "trimmed, not rewritten");
+    assert_eq!(paths.get(PathSlot::Input), dir.display().to_string());
+    assert_eq!(paths.get(PathSlot::Decompile), "", "no bleed across fields");
+    assert_eq!(paths.paste(PathSlot::Decompile, "   "), "");
+    for page in [
+        Page::Inputs,
+        Page::Decompile,
+        Page::Projects,
+        Page::Artifacts,
+    ] {
+        let target = PickTarget::for_page(page).expect("these pages carry a path");
+        assert!(!target.label().is_empty());
+        // The dialog for that target names the very field it would fill.
+        assert!(classveil_desktop::filedialog::title(target).contains(target.label()));
+    }
 }

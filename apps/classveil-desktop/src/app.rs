@@ -1,12 +1,15 @@
 //! The egui/eframe application shell (JRX-M5-WF-110 §4, §12.1).
 //!
-//! This is the **only** module that depends on egui. It is a thin projection:
+//! This is the **only** module that renders with egui (the narrow font-chain
+//! exception is [`crate::fonts`]). It is a thin projection:
 //! it renders [`crate::view`] models and folds [`crate::message`] events into
 //! [`crate::state`]. No business rule, no persistence access and no long work
 //! happen here — every query runs on a background executor and every decompile
 //! runs on the [`crate::runtime`] worker, so the UI thread never blocks
 //! (§7.1, §13.3, DT-018). Rendering itself is not unit-tested (headless CI has
-//! no display); the tested surface is `view`/`runtime`/`state`/`bootstrap`.
+//! no display); the tested surface is `view`/`runtime`/`state`/`bootstrap` plus
+//! the decision layers this shell projects: `commands`, `fonts`, `filedialog`
+//! (DT-027, DT-028).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,11 +20,14 @@ use classveil_application::common::{ArtifactId, InputId, ProjectId, TaskId};
 use classveil_application::dto::DecompileOptions;
 use classveil_infrastructure::ApplicationContext;
 
+use crate::commands::{self, Action, Key as ShortcutKey};
+use crate::filedialog::{self, PickOutcome};
+use crate::fonts::{self, Installed};
 use crate::highlight::{self, Span, TokenKind};
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
-use crate::state::{DesktopState, Page, PendingJump, Theme, ViewState};
+use crate::state::{DesktopState, Page, PathFields, PendingJump, PickTarget, Theme, ViewState};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
     IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
@@ -30,6 +36,9 @@ use crate::view::{
 /// The application context id used when none is selected yet (§4.3). The UI
 /// only ever passes identifiers through the services, never paths.
 const DEFAULT_PROJECT: &str = "desktop";
+
+/// Rows of source rendered per viewport page (M6-WF-02 render budget).
+pub const SOURCE_PAGE_ROWS: usize = 150;
 
 /// A background query job: runs off the UI thread and returns a typed result.
 pub type Job = Box<dyn FnOnce() -> Loaded + Send>;
@@ -90,12 +99,19 @@ pub struct ClassveilApp {
     config: ViewState<ConfigView>,
     integrity: ViewState<IntegrityView>,
     notice: Option<String>,
-    decompile_path: String,
-    input_path: String,
-    export_dir: String,
+    /// The four path fields the pages expose, held together so a dialog or a
+    /// drag & drop can be routed through `PickTarget` instead of ad-hoc writes
+    /// (M6 desktop UX).
+    paths: PathFields,
     project_name: String,
     project_desc: String,
-    project_path: String,
+    /// One-shot request to move the keyboard into the find box (⌘F, §10.6).
+    focus_find: bool,
+    /// What the font fallback decided on the first frame, verbatim (§10.5).
+    font_report: Option<String>,
+    /// The pixels-per-point the backend reports, shown in the status bar so DPI
+    /// scaling is *observable* instead of assumed (§10.4).
+    scale: f32,
 }
 
 impl ClassveilApp {
@@ -149,12 +165,12 @@ impl ClassveilApp {
             config: ViewState::Idle,
             integrity: ViewState::Idle,
             notice: None,
-            decompile_path: String::new(),
-            input_path: String::new(),
-            export_dir: String::new(),
+            paths: PathFields::default(),
             project_name: String::new(),
             project_desc: String::new(),
-            project_path: String::new(),
+            focus_find: false,
+            font_report: None,
+            scale: 1.0,
         }
     }
 
@@ -317,6 +333,285 @@ impl ClassveilApp {
         }
     }
 
+    // --- path picking (native dialog + drag & drop, M6 desktop UX) ---
+
+    /// Opens the platform dialog for one target and records the result. The
+    /// panel is modal, so this blocks the update call only — decompiles run on
+    /// the runtime worker and keep progressing behind it (§7.1, DT-018).
+    fn browse(&mut self, target: PickTarget) {
+        let slot = target.slot();
+        let start = filedialog::start_dir(self.paths.get(slot));
+        match filedialog::pick(target, start.as_deref()) {
+            PickOutcome::Picked(path) => self.record_path(target, &path),
+            PickOutcome::Cancelled => {
+                self.notice = Some(format!("{}: selection cancelled", target.label()));
+            }
+            PickOutcome::Unavailable(message) => {
+                self.notice = Some(format!("{}: {message}", target.label()));
+            }
+        }
+    }
+
+    /// Stores a resolved path in the field its target owns and reports the text
+    /// verbatim, so the status bar shows exactly what will be submitted. Nothing
+    /// is acted on automatically: choosing a path is not the same as asking for
+    /// a scan or a decompile (§5.3, §5.4).
+    fn record_path(&mut self, target: PickTarget, path: &Path) {
+        let stored = self.paths.set(target.slot(), path);
+        self.notice = Some(format!("{}: {stored}", target.label()));
+    }
+
+    /// Folds dropped files into the active page's path field. The winit backend
+    /// hands over absolute paths, so a class / jar / folder can be dropped
+    /// instead of typed. A single-value field means the last drop wins, and a
+    /// page that cannot take the path says so rather than swallowing the
+    /// gesture (§9.3).
+    fn consume_drops(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+        for path in dropped {
+            match PickTarget::for_drop(self.state.active_page, path.is_dir()) {
+                Some(target) => self.record_path(target, &path),
+                None => {
+                    self.notice = Some(format!(
+                        "{} cannot be dropped on {}; use Browse on Inputs or Decompile",
+                        path.display(),
+                        self.state.active_page.title()
+                    ));
+                }
+            }
+        }
+    }
+
+    // --- keyboard shortcuts & font fallback (M6-WF-06, TECH-019 §10.4-§10.6) ---
+
+    /// The host platform, for the shortcut labels and the font candidate list.
+    /// `std::env::consts::OS` is the only platform name these tables are keyed
+    /// by; nothing else about the host is assumed (§10.5).
+    fn os(&self) -> &'static str {
+        std::env::consts::OS
+    }
+
+    /// Installs the CJK font fallback once and records what it decided.
+    /// Failure is a report, never a panic — a host without any candidate font
+    /// keeps egui's bundled glyphs (§10.5).
+    fn ensure_fonts(&mut self, ctx: &egui::Context) {
+        if self.font_report.is_some() {
+            return;
+        }
+        let os = self.os();
+        let outcome = fonts::install(
+            ctx,
+            os,
+            |path| Path::new(path).exists(),
+            |path| std::fs::read(path).ok(),
+        );
+        self.font_report = Some(match outcome {
+            Installed::Extended { family } => format!("font fallback: {family}"),
+            Installed::Builtin { reason } => format!("fonts: {reason}"),
+        });
+    }
+
+    /// Maps an egui physical key onto the binding-table key.
+    fn shortcut_key(key: egui::Key) -> ShortcutKey {
+        match key {
+            egui::Key::F => ShortcutKey::F,
+            egui::Key::W => ShortcutKey::W,
+            egui::Key::Tab => ShortcutKey::Tab,
+            egui::Key::F3 => ShortcutKey::F3,
+            egui::Key::F5 => ShortcutKey::F5,
+            egui::Key::Escape => ShortcutKey::Escape,
+            _ => ShortcutKey::Other,
+        }
+    }
+
+    /// Resolves the frame's key and clipboard events through the unified command
+    /// map (§10.6:按键判断不散落在界面里). Bindings are *exact*, so a stale
+    /// modifier state can only make an action not fire, never fire the wrong one.
+    fn consume_shortcuts(&mut self, ctx: &egui::Context) {
+        let (keys, clipboard) = ctx.input(|i| {
+            let pressed: Vec<egui::Key> = i
+                .raw
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            let clipboard = i.raw.events.iter().find_map(|event| match event {
+                egui::Event::Copy => Some(commands::Event::Copy),
+                egui::Event::Paste(_) => Some(commands::Event::Paste),
+                egui::Event::Cut => Some(commands::Event::Cut),
+                _ => None,
+            });
+            let pasted = i.raw.events.iter().rev().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            });
+            let modifiers = commands::Modifiers {
+                command: i.modifiers.command,
+                shift: i.modifiers.shift,
+                alt: i.modifiers.alt,
+            };
+            (pressed, (clipboard, pasted, modifiers))
+        });
+        let (clipboard_event, pasted, modifiers) = clipboard;
+
+        // A popup owns Escape (and any focused text field owns typing), so the
+        // frame is skipped while one is open rather than acting behind it.
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let mut fired = None;
+        if !popup_open {
+            for key in keys {
+                if let Some(action) = commands::action_for(Self::shortcut_key(key), modifiers) {
+                    fired = Some(action);
+                    break;
+                }
+            }
+        }
+        if let Some(action) = fired {
+            self.apply_action(ctx, action, None);
+            return;
+        }
+        // The backend converts ⌘C / ⌘V into Copy / Paste events before any key
+        // reaches us, so clipboard commands ride that stream. When a text widget
+        // has focus the gesture belongs to the widget — desktop never steals it.
+        let text_owns_clipboard = ctx.memory(|m| m.focused().is_some());
+        if let Some(event) = clipboard_event
+            && !text_owns_clipboard
+            && let Some(action) = commands::action_for_event(event)
+        {
+            self.apply_action(ctx, action, pasted);
+        }
+    }
+
+    /// The loaded source text of the focused tab, when there is one.
+    fn active_source_text(&self) -> Option<String> {
+        let id = self.state.active_tab.as_deref()?;
+        match self.tab_content.get(id) {
+            Some(ViewState::Ready(src)) => Some(src.text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Performs one shortcut action. Every branch reports through `notice`, so a
+    /// key press that cannot be honoured says so instead of doing nothing
+    /// silently (§9.3).
+    fn apply_action(&mut self, ctx: &egui::Context, action: Action, pasted: Option<String>) {
+        match action {
+            Action::FindFocus => {
+                if self.state.active_tab.is_none() {
+                    self.notice = Some("no source tab is open to search".into());
+                } else {
+                    self.state.navigate(Page::SourceViewer);
+                    self.focus_find = true;
+                }
+            }
+            Action::FindNext | Action::FindPrev => {
+                let forward = action == Action::FindNext;
+                if self.search.is_empty() {
+                    self.notice = Some(format!(
+                        "type a search term first ({})",
+                        commands::shortcut_label(Action::FindFocus, self.os())
+                    ));
+                } else if let Some(text) = self.active_source_text() {
+                    match self.advance_search(&text, forward) {
+                        Some(line) => {
+                            self.first_row = line.saturating_sub(1 + SOURCE_PAGE_ROWS / 2);
+                            self.notice = Some(format!("hit at line {line}"));
+                        }
+                        None => {
+                            self.notice =
+                                Some(format!("\"{}\" is nowhere in this source", self.search));
+                        }
+                    }
+                } else {
+                    self.notice = Some("no source tab is open to search".into());
+                }
+            }
+            Action::CloseTab => match self.state.active_tab.clone() {
+                Some(id) => {
+                    self.tab_content.remove(&id);
+                    self.tab_outlines.remove(&id);
+                    self.tab_markers.remove(&id);
+                    let remains = self.state.close_tab(&id).is_some();
+                    if remains {
+                        self.reset_viewport();
+                    }
+                    self.notice = Some(if remains {
+                        "tab closed".into()
+                    } else {
+                        "all tabs closed".into()
+                    });
+                }
+                None => self.notice = Some("no tab to close".into()),
+            },
+            Action::NextTab | Action::PrevTab => {
+                let delta = if action == Action::NextTab { 1 } else { -1 };
+                match self.state.cycle_tab(delta) {
+                    Some(id) => {
+                        self.reset_viewport();
+                        self.ensure_tab_loaded(&id);
+                    }
+                    None => self.notice = Some("no source tab is open".into()),
+                }
+            }
+            Action::Refresh => {
+                let page = self.state.active_page;
+                self.on_enter(page);
+                self.notice = Some(format!("reloading {}", page.title()));
+            }
+            Action::CancelTask => match (self.state.busy, self.state.selected_task.clone()) {
+                (true, Some(id)) => self.cancel_one(id),
+                (false, _) => self.notice = Some("no task is running".into()),
+                (true, None) => self.notice = Some("a task is running but none is selected".into()),
+            },
+            Action::CopyPath | Action::PastePath => {
+                let Some(target) = PickTarget::for_page(self.state.active_page) else {
+                    self.notice = Some(format!(
+                        "{} has no path field to {}",
+                        self.state.active_page.title(),
+                        if action == Action::CopyPath {
+                            "copy"
+                        } else {
+                            "paste"
+                        }
+                    ));
+                    return;
+                };
+                if action == Action::CopyPath {
+                    let text = self.paths.get(target.slot()).to_string();
+                    if text.is_empty() {
+                        self.notice = Some(format!("{} is empty", target.label()));
+                    } else {
+                        ctx.copy_text(text.clone());
+                        self.notice = Some(format!("copied {}: {text}", target.label()));
+                    }
+                } else {
+                    match pasted.filter(|t| !t.trim().is_empty()) {
+                        Some(text) => {
+                            let stored = self.paths.paste(target.slot(), &text);
+                            self.notice = Some(format!("{}: {stored}", target.label()));
+                        }
+                        None => self.notice = Some("clipboard holds no path".into()),
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     // --- page actions (each defers IO off the UI thread) ---
 
     fn reload_projects(&mut self) {
@@ -395,15 +690,21 @@ impl ClassveilApp {
     }
 
     /// Advances the in-source search, re-running it when the query changed;
-    /// returns the line to land on (M6-WF-02).
+    /// returns the line to land on (M6-WF-02). A freshly typed query lands on
+    /// its **first** hit — cycling only starts with the next press, so the first
+    /// Enter/F3 never skips a match.
     fn advance_search(&mut self, text: &str, forward: bool) -> Option<usize> {
-        if self.search != self.search_applied {
+        let fresh_query = self.search != self.search_applied;
+        if fresh_query {
             self.search_hits = view::find_matches(text, &self.search);
             self.search_applied = self.search.clone();
             self.search_pos = 0;
         }
         if self.search_hits.is_empty() {
             return None;
+        }
+        if fresh_query {
+            return self.search_hits.first().copied();
         }
         let len = self.search_hits.len();
         self.search_pos = if forward {
@@ -493,7 +794,7 @@ impl ClassveilApp {
     }
 
     fn scan_input(&mut self) {
-        let raw = self.input_path.trim().to_string();
+        let raw = self.paths.input.trim().to_string();
         if raw.is_empty() {
             self.scan = ViewState::Error("enter a class, jar, zip or directory path".into());
             return;
@@ -525,8 +826,8 @@ impl ClassveilApp {
         }
         let description =
             (!self.project_desc.trim().is_empty()).then(|| self.project_desc.trim().to_string());
-        let path =
-            (!self.project_path.trim().is_empty()).then(|| PathBuf::from(self.project_path.trim()));
+        let path = (!self.paths.project.trim().is_empty())
+            .then(|| PathBuf::from(self.paths.project.trim()));
         let services = Arc::clone(&self.services);
         self.spawn(move || {
             Loaded::Created(view::create_project(&services, name, description, path))
@@ -546,7 +847,7 @@ impl ClassveilApp {
     }
 
     fn export_one(&mut self, artifact_id: String, display_name: String) {
-        let dir = self.export_dir.trim().to_string();
+        let dir = self.paths.export_dir.trim().to_string();
         if dir.is_empty() {
             self.notice = Some("set an export directory first".into());
             return;
@@ -639,7 +940,7 @@ impl ClassveilApp {
     /// window start so block-comment state stays exact without a full layout.
     #[allow(clippy::too_many_lines)]
     fn render_source_page(&mut self, ui: &mut egui::Ui, artifact_id: &str, src: &SourceView) {
-        const PAGE_ROWS: usize = 150;
+        const PAGE_ROWS: usize = SOURCE_PAGE_ROWS;
         ui.label(format!("{} ({} lines)", src.display_name, src.line_count));
 
         // Method navigation dropdown from the WF-01 outline (locate & jump).
@@ -680,6 +981,12 @@ impl ClassveilApp {
                     .desired_width(180.0)
                     .hint_text("substring"),
             );
+            // ⌘F / Ctrl+F asks for the find box; the request is consumed here,
+            // on the frame that owns the widget id, and never re-asked (§10.6).
+            if self.focus_find {
+                resp.request_focus();
+                self.focus_find = false;
+            }
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let next = ui.button("next").clicked();
             let prev = ui.button("prev").clicked();
@@ -791,17 +1098,26 @@ impl ClassveilApp {
             });
     }
 
+    /// The status line: lifecycle, then the platform facts the cross-platform
+    /// checklist needs (font decision and scale factor), then the notice.
+    /// DPI and the font fallback stay visible because both are reported by the
+    /// backend rather than assumed (§10.4, §10.5).
     fn status_text(&self) -> String {
         let lifecycle = format!("{:?}", self.context.lifecycle.state());
+        let mut line = format!(
+            "{lifecycle} · {}",
+            self.font_report.clone().unwrap_or_default()
+        );
+        line.push_str(&format!(" · {:.2}px/pt", self.scale));
         if self.state.busy {
             format!(
-                "{lifecycle} · busy · {}",
+                "{line} · busy · {}",
                 self.notice.clone().unwrap_or_default()
             )
         } else {
             match &self.notice {
-                Some(n) => format!("{lifecycle} · {n}"),
-                None => lifecycle,
+                Some(n) => format!("{line} · {n}"),
+                None => line,
             }
         }
     }
@@ -809,8 +1125,12 @@ impl ClassveilApp {
 
 impl eframe::App for ClassveilApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_fonts(ctx);
+        self.scale = ctx.pixels_per_point();
         self.consume_messages();
         self.consume_loaded();
+        self.consume_drops(ctx);
+        self.consume_shortcuts(ctx);
 
         egui::TopBottomPanel::top("title").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -862,6 +1182,7 @@ impl ClassveilApp {
     fn render_page(&mut self, ui: &mut egui::Ui, page: Page) {
         match page {
             Page::Projects => {
+                let mut browse_workspace = false;
                 ui.group(|ui| {
                     ui.label("Create project:");
                     ui.horizontal(|ui| {
@@ -874,12 +1195,18 @@ impl ClassveilApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label("path");
-                        ui.text_edit_singleline(&mut self.project_path);
+                        ui.text_edit_singleline(&mut self.paths.project);
+                        if ui.button("Browse…").clicked() {
+                            browse_workspace = true;
+                        }
                     });
                     if ui.button("Create").clicked() {
                         self.create_new_project();
                     }
                 });
+                if browse_workspace {
+                    self.browse(PickTarget::ProjectDirectory);
+                }
                 if ui.button("Reload").clicked() {
                     self.reload_projects();
                 }
@@ -910,9 +1237,13 @@ impl ClassveilApp {
                 }
             }
             Page::Inputs => {
+                let mut browse = None;
                 ui.horizontal(|ui| {
-                    ui.label("Class / JAR / ZIP / directory path:");
-                    ui.text_edit_singleline(&mut self.input_path);
+                    ui.label("Class / JAR / ZIP / directory:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.paths.input)
+                            .hint_text("absolute path, or pick / drop one below"),
+                    );
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Scan & register").clicked() {
@@ -922,6 +1253,18 @@ impl ClassveilApp {
                         self.reload_inputs();
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui.button("Browse file…").clicked() {
+                        browse = Some(PickTarget::InputFile);
+                    }
+                    if ui.button("Browse folder…").clicked() {
+                        browse = Some(PickTarget::InputDirectory);
+                    }
+                    ui.label("or drop a class / jar / folder onto the window");
+                });
+                if let Some(target) = browse {
+                    self.browse(target);
+                }
                 let scan_snapshot = self.scan.clone();
                 ui.group(|ui| match scan_snapshot {
                     ViewState::Ready(s) => {
@@ -1082,10 +1425,17 @@ impl ClassveilApp {
                 if ui.button("Reload").clicked() {
                     self.load_artifacts();
                 }
+                let mut browse_export = false;
                 ui.horizontal(|ui| {
                     ui.label("Export directory:");
-                    ui.text_edit_singleline(&mut self.export_dir);
+                    ui.text_edit_singleline(&mut self.paths.export_dir);
+                    if ui.button("Browse…").clicked() {
+                        browse_export = true;
+                    }
                 });
+                if browse_export {
+                    self.browse(PickTarget::ExportDirectory);
+                }
                 let snapshot = self.artifacts.clone();
                 match snapshot {
                     ViewState::Ready(items) => {
@@ -1235,6 +1585,17 @@ impl ClassveilApp {
                         self.spawn(move || Loaded::Validated(view::validate_config(&services)));
                     }
                 });
+                // Shortcut help, generated from the binding table itself so the
+                // panel cannot drift from what the shell actually handles (§10.6).
+                ui.group(|ui| {
+                    ui.label(format!("Keyboard shortcuts on {}:", self.os()));
+                    for action in commands::bound_actions() {
+                        ui.horizontal(|ui| {
+                            ui.label(commands::shortcut_label(action, self.os()));
+                            ui.label(format!("{action:?}"));
+                        });
+                    }
+                });
                 let snapshot = self.config.clone();
                 match snapshot {
                     ViewState::Ready(cfg) => {
@@ -1248,14 +1609,27 @@ impl ClassveilApp {
             }
             Page::Decompile => {
                 ui.label(
-                    "Enter an absolute .class / .jar / .zip path or directory; the task runs on a background worker:",
+                    "Pick a .class / .jar / .zip path or directory (or type an absolute path); the task runs on a background worker:",
                 );
                 ui.label(format!("project: {:?}", self.state.selected_project));
-                let mut path = self.decompile_path.clone();
-                ui.text_edit_singleline(&mut path);
-                self.decompile_path = path;
+                let mut browse = None;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.paths.decompile)
+                            .hint_text("absolute path, or pick / drop one"),
+                    );
+                    if ui.button("Browse file…").clicked() {
+                        browse = Some(PickTarget::DecompileFile);
+                    }
+                    if ui.button("Browse folder…").clicked() {
+                        browse = Some(PickTarget::DecompileDirectory);
+                    }
+                });
+                if let Some(target) = browse {
+                    self.browse(target);
+                }
                 if ui.button("Submit decompile").clicked() {
-                    let submitted = self.decompile_path.clone();
+                    let submitted = self.paths.decompile.clone();
                     if !submitted.is_empty() {
                         self.submit_decompile(submitted);
                     }
