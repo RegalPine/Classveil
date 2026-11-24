@@ -308,6 +308,9 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-DB-002 | DatabaseError::Migrate | 数据库迁移失败 |
 | CV-INF-ART-001 | ArtifactError::Prepare | Artifact 存储布局创建失败 |
 | CV-INF-RUN-001 | RuntimeError::NotRunning | 任务运行时未启动/已关闭 |
+| CV-INF-TASK-001 | TaskError::Encode | 任务字段 JSON 编码失败（写持久化） |
+| CV-INF-TASK-002 | TaskError::Decode | 任务字段 JSON/枚举解码失败（读持久化） |
+| CV-INF-TASK-003 | 启动恢复中断标记 | Running/Dispatching 任务被意外关闭中断，标记为 Failed（绝不视为 Completed） |
 | CV-INF-BOOT-001 | BootstrapError::ServiceAssembly | 应用服务装配失败（未达 Ready） |
 | CV-INF-INP-DETECT | InputDiagnostic（输入类型识别） | 内容与扩展名不符/无法识别（警告） |
 | CV-INF-INP-MAGIC | InputDiagnostic（Class 魔数） | 目录扫描中非 CAFEBABE 文件（警告，拒收） |
@@ -315,7 +318,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-INP-DUP | InputDiagnostic（重复 Entry） | 归档内重复名称，保留独立身份（警告） |
 | CV-INF-INP-DIR | InputDiagnostic（目录扫描） | 目录/条目读取错误，单文件错误不中断扫描（警告） |
 | CV-INF-INP-SIZE | InputDiagnostic（文件大小） | 单个 Class 超过上限（警告，拒收） |
-| （委托） | BootstrapError::{Configuration,PathResolution,Platform,Logging,Database,ArtifactStorage,Runtime} | 保留各阶段底层编码 |
+| （委托） | BootstrapError::{Configuration,PathResolution,Platform,Logging,Database,ArtifactStorage,Runtime,Recovery} | 保留各阶段底层编码 |
 | （委托） | InfrastructureError::Platform | 保留 Platform 原始编码 |
 
 ## Platform（classveil-platform）

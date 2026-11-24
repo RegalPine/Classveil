@@ -199,6 +199,7 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
             fail: pipeline_fail,
         }),
         scanner: Arc::new(FakeScanner),
+        cancellation: classveil_application::CancellationRegistry::new(),
     }));
     Harness {
         services,

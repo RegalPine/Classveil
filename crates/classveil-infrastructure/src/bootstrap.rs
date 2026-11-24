@@ -16,12 +16,13 @@ use classveil_application::bootstrap::{
     ArtifactStoragePort, BootstrapOptions, ConfigError, DatabasePort, PathError,
     PipelineRuntimePort, ShutdownPolicy, TaskRuntimePort,
 };
+use classveil_application::cancellation::CancellationRegistry;
 use classveil_application::common::IdGenerator;
 use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
 use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
-    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
+    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository,
 };
 use classveil_application::pipeline_engine::EnginePipeline;
 use classveil_application::ports::{PipelineExecutionPort, SystemClock, TaskQueuePort};
@@ -37,6 +38,7 @@ use crate::database::{DatabaseError, SqliteDatabase};
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
 use crate::runtime::{PipelineRuntime, TaskRuntime};
+use crate::task::SqliteTaskRepository;
 
 /// Application startup failures at the composition boundary (§12.1).
 #[derive(Debug, Error)]
@@ -65,6 +67,10 @@ pub enum BootstrapError {
     /// Application service assembly failed (WF-102 owns the full wiring).
     #[error("service assembly failed: {0}")]
     ServiceAssembly(String),
+    /// Startup task recovery could not reconcile non-terminal tasks
+    /// (JRX-M5-WF-105 §15.2).
+    #[error("task recovery failed: {0}")]
+    Recovery(#[source] ApplicationError),
 }
 
 impl BootstrapError {
@@ -78,6 +84,7 @@ impl BootstrapError {
             Self::Database(source) => source.code(),
             Self::ArtifactStorage(source) => source.code(),
             Self::Runtime(source) => source.code(),
+            Self::Recovery(source) => source.code(),
             Self::ServiceAssembly(_) => "CV-INF-BOOT-001",
         }
     }
@@ -220,6 +227,14 @@ impl ApplicationBootstrap {
         )?);
         database.migrate().map_err(DatabaseError::Migrate)?;
 
+        // 5b. Reconcile tasks left non-terminal by an unclean shutdown before
+        //     anything is scheduled (§15.2): a persisted Running/Dispatching
+        //     task is never assumed still live, a Cancelling one is completed.
+        let task_store = Arc::new(SqliteTaskRepository::new(Arc::clone(&database)));
+        task_store
+            .recover_non_terminal(classveil_application::common::Timestamp::now())
+            .map_err(BootstrapError::Recovery)?;
+
         // 6. Initialize artifact storage (layout only, no content scan).
         let artifacts = Arc::new(FileArtifactStorage::new(paths.artifacts.clone()));
         artifacts
@@ -244,15 +259,20 @@ impl ApplicationBootstrap {
         let input_adapter = Arc::new(LocalInputAdapter::new());
         let scanner: Arc<dyn InputScannerPort> = input_adapter.clone();
         let content: Arc<dyn InputContentProviderPort> = input_adapter.clone();
+        // One registry shared between the pipeline adapter (registers the
+        // in-flight token) and the task service (signals cancellation) so a
+        // cancel reaches the exact running pipeline cooperatively (§14.2).
+        let cancellation = CancellationRegistry::new();
         let pipeline: Arc<dyn PipelineExecutionPort> = Arc::new(EnginePipeline::new(
             scanner.clone(),
             content,
             artifact_writer,
+            cancellation.clone(),
         ));
         let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
             projects: Arc::new(MemoryProjectRepository::default()),
             inputs: Arc::new(MemoryInputRepository::default()),
-            tasks: Arc::new(MemoryTaskRepository::default()),
+            tasks: Arc::clone(&task_store) as Arc<dyn classveil_application::repo::TaskRepository>,
             results: Arc::new(MemoryResultRepository::default()),
             artifacts: Arc::new(MemoryArtifactRepository::default()),
             diagnostics: Arc::new(MemoryDiagnosticRepository::default()),
@@ -263,6 +283,7 @@ impl ApplicationBootstrap {
             queue,
             pipeline,
             scanner,
+            cancellation,
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {

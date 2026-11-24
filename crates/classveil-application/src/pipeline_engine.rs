@@ -34,6 +34,7 @@ use classveil_engine::recovery::orchestration::{
     recover_with_cancellation,
 };
 
+use crate::cancellation::CancellationRegistry;
 use crate::common::{InputId, TaskId, TaskStatus};
 use crate::dto::{DecompileOptions, InputSource};
 use crate::error::ApplicationError;
@@ -52,6 +53,7 @@ pub struct EnginePipeline {
     scanner: Arc<dyn InputScannerPort>,
     content: Arc<dyn InputContentProviderPort>,
     artifacts: Arc<dyn ArtifactStorageWriter>,
+    cancellation: CancellationRegistry,
     limits: ArchiveSecurityLimits,
 }
 
@@ -61,11 +63,13 @@ impl EnginePipeline {
         scanner: Arc<dyn InputScannerPort>,
         content: Arc<dyn InputContentProviderPort>,
         artifacts: Arc<dyn ArtifactStorageWriter>,
+        cancellation: CancellationRegistry,
     ) -> Self {
         Self {
             scanner,
             content,
             artifacts,
+            cancellation,
             limits: ArchiveSecurityLimits::default(),
         }
     }
@@ -79,8 +83,14 @@ impl EnginePipeline {
 
 impl PipelineExecutionPort for EnginePipeline {
     fn execute(&self, job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
-        // A fresh token per run; WF-105 registers it for in-flight cancellation.
-        self.execute_with_token(job, CancellationToken::new())
+        // Register a token so `TaskService::cancel_task` can reach this run
+        // cooperatively (§14.2); always unregister so a finished task is not
+        // left cancellable and the registry does not grow.
+        let task_id = job.task_id.clone();
+        let token = self.cancellation.register(&task_id);
+        let result = self.execute_with_token(job, token);
+        self.cancellation.unregister(&task_id);
+        result
     }
 }
 

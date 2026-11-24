@@ -430,6 +430,10 @@ impl DecompileService for DecompileServiceImpl {
             status: TaskStatus::Queued,
             progress: TaskProgress::default(),
             options: request.options,
+            task_type: crate::task::TaskType::DecompileClass,
+            pipeline_version: crate::pipeline::DECOMPILE_PIPELINE_VERSION.into(),
+            failure: None,
+            version: 0,
             created_at: now,
             started_at: None,
             completed_at: None,
@@ -586,6 +590,7 @@ pub struct TaskServiceImpl {
     tasks: Arc<dyn TaskRepository>,
     queue: Arc<dyn TaskQueuePort>,
     clock: Arc<dyn ClockPort>,
+    cancellation: crate::cancellation::CancellationRegistry,
 }
 
 impl TaskServiceImpl {
@@ -594,11 +599,13 @@ impl TaskServiceImpl {
         tasks: Arc<dyn TaskRepository>,
         queue: Arc<dyn TaskQueuePort>,
         clock: Arc<dyn ClockPort>,
+        cancellation: crate::cancellation::CancellationRegistry,
     ) -> Self {
         Self {
             tasks,
             queue,
             clock,
+            cancellation,
         }
     }
 }
@@ -627,8 +634,10 @@ impl TaskService for TaskServiceImpl {
         if record.status.is_terminal() {
             return Ok(to_task_dto(&record));
         }
-        // Notify the runtime first (best-effort), then transition the record.
+        // Notify the runtime (best-effort) and signal any in-flight pipeline
+        // run cooperatively (§14.2), then transition the record.
         let _ = self.queue.cancel(id);
+        self.cancellation.cancel(id);
         record.status = match record.status {
             // Not yet running: cancel outright (§4.3 Queued/Dispatching → Cancelled).
             TaskStatus::Created | TaskStatus::Queued | TaskStatus::Dispatching => {

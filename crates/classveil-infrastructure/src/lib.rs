@@ -15,6 +15,7 @@ pub mod error;
 pub mod input;
 pub mod logging;
 pub mod runtime;
+pub mod task;
 
 pub use artifact::{ArtifactError, FileArtifactStorage};
 pub use bootstrap::{ApplicationBootstrap, ApplicationContext, BootstrapError};
@@ -24,3 +25,7 @@ pub use error::InfrastructureError;
 pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
 pub use runtime::{PipelineRuntime, RuntimeError, TaskRuntime};
+pub use task::{
+    RecoveryReport, SqliteTaskDispatchRepository, SqliteTaskEventRepository, SqliteTaskRepository,
+    TaskError,
+};

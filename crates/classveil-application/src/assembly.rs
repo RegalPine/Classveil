@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::cancellation::CancellationRegistry;
 use crate::input::InputScannerPort;
 use crate::ports::{ClockPort, IdGeneratorPort, PipelineExecutionPort, TaskQueuePort};
 use crate::repo::{
@@ -68,6 +69,9 @@ pub struct ServiceDependencies {
     pub pipeline: Arc<dyn PipelineExecutionPort>,
     /// Input scanning (JRX-M5-WF-103).
     pub scanner: Arc<dyn InputScannerPort>,
+    /// In-flight cancellation registry shared with the pipeline adapter
+    /// (JRX-M5-WF-105 §14).
+    pub cancellation: CancellationRegistry,
 }
 
 impl ApplicationServices {
@@ -98,6 +102,7 @@ impl ApplicationServices {
             Arc::clone(&dependencies.tasks),
             Arc::clone(&dependencies.queue),
             Arc::clone(&dependencies.clock),
+            dependencies.cancellation.clone(),
         ));
         let result: Arc<dyn ResultService> =
             Arc::new(ResultServiceImpl::new(Arc::clone(&dependencies.results)));

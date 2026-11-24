@@ -8,6 +8,7 @@
 
 pub mod assembly;
 pub mod bootstrap;
+pub mod cancellation;
 pub mod common;
 pub mod dto;
 pub mod error;
@@ -25,6 +26,7 @@ pub use bootstrap::{
     ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths, ApplicationState,
     BootstrapOptions, ConfigError, LogLevel, PathError, ShutdownPolicy,
 };
+pub use cancellation::CancellationRegistry;
 pub use common::{
     ArtifactId, ArtifactKind, DiagnosticId, DiagnosticSeverity, IdGenerator, InputId,
     InputSourceKind, InputStatus, Page, PageRequest, PartialGenerationPolicy, ProjectId, ResultId,

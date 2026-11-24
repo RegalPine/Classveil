@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use classveil_application::bootstrap::ArtifactStoragePort;
+use classveil_application::cancellation::CancellationRegistry;
 use classveil_application::common::{TaskId, TaskStatus};
 use classveil_application::dto::DecompileOptions;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
@@ -35,7 +36,10 @@ fn pipeline(artifact_root: PathBuf) -> (EnginePipeline, Arc<FileArtifactStorage>
     let content: Arc<dyn InputContentProviderPort> = adapter;
     let storage = Arc::new(FileArtifactStorage::new(artifact_root));
     let writer: Arc<dyn ArtifactStorageWriter> = storage.clone();
-    (EnginePipeline::new(scanner, content, writer), storage)
+    (
+        EnginePipeline::new(scanner, content, writer, CancellationRegistry::new()),
+        storage,
+    )
 }
 
 fn job(task: &str, input_path: PathBuf) -> PipelineJob {

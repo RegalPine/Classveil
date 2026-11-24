@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 /// Current schema version applied by this build.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Database adapter failures.
 #[derive(Debug, Error)]
@@ -72,6 +72,18 @@ impl SqliteDatabase {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
+
+    /// Runs a closure against the shared connection (single-writer SQLite).
+    /// Repository adapters use this instead of holding their own connection so
+    /// all task/result/artifact persistence shares one handle and its busy
+    /// timeout (JRX-M5-WF-105 §7.4 transactional writes).
+    pub fn with_connection<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<R, ApplicationError>,
+    ) -> Result<R, ApplicationError> {
+        let connection = self.lock();
+        f(&connection)
+    }
 }
 
 impl DatabasePort for SqliteDatabase {
@@ -101,13 +113,73 @@ impl DatabasePort for SqliteDatabase {
             )
             .unwrap_or(0);
 
-        if current < SCHEMA_VERSION {
-            // Migration v1: baseline bookkeeping table only. Domain tables are
-            // introduced by their own work packages (WF-105/106/107).
+        if current < 1 {
+            // Migration v1: baseline bookkeeping row.
             connection
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                    rusqlite::params![SCHEMA_VERSION, "bootstrap"],
+                    rusqlite::params![1, "bootstrap"],
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+        }
+
+        if current < 2 {
+            // Migration v2 (JRX-M5-WF-105 §7.3): task metadata, append-only
+            // history and the dispatch outbox. Large IR/source/class content is
+            // never stored here (§2.1); it lives in Artifact Storage.
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS tasks (
+                         id                  TEXT PRIMARY KEY,
+                         project_id          TEXT NOT NULL,
+                         input_id            TEXT NOT NULL,
+                         task_type           TEXT NOT NULL,
+                         status              TEXT NOT NULL,
+                         pipeline_version    TEXT NOT NULL,
+                         options_json        TEXT NOT NULL,
+                         progress_json       TEXT NOT NULL,
+                         failure_json        TEXT,
+                         version             INTEGER NOT NULL,
+                         created_at          INTEGER NOT NULL,
+                         started_at          INTEGER,
+                         completed_at        INTEGER
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_tasks_status_created
+                         ON tasks (status, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_tasks_project
+                         ON tasks (project_id, id);
+                     CREATE TABLE IF NOT EXISTS task_events (
+                         task_id      TEXT NOT NULL,
+                         sequence     INTEGER NOT NULL,
+                         event_type   TEXT NOT NULL,
+                         occurred_at  INTEGER NOT NULL,
+                         PRIMARY KEY (task_id, sequence)
+                     );
+                     CREATE TABLE IF NOT EXISTS task_dispatches (
+                         id             TEXT PRIMARY KEY,
+                         task_id        TEXT NOT NULL,
+                         status         TEXT NOT NULL,
+                         attempt        INTEGER NOT NULL,
+                         available_at   INTEGER NOT NULL,
+                         dispatched_at  INTEGER,
+                         last_error     TEXT
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_dispatch_status_available
+                         ON task_dispatches (status, available_at);
+                     CREATE INDEX IF NOT EXISTS idx_dispatch_task
+                         ON task_dispatches (task_id);",
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    rusqlite::params![2, "task-management"],
                 )
                 .map_err(|source| ApplicationError::PortFailed {
                     operation: "database.migrate".into(),

@@ -407,6 +407,24 @@ pub fn recovery_action_for(status: TaskStatus) -> RecoveryAction {
     }
 }
 
+/// Maps a task status onto the lifecycle event that records it (§17.1, §17.3).
+/// Persistence writes this event in the same database transaction as the status
+/// change (§17.4), so a status transition and its history event never diverge.
+pub fn event_type_for_status(status: TaskStatus) -> TaskEventType {
+    match status {
+        TaskStatus::Created => TaskEventType::TaskCreated,
+        TaskStatus::Queued => TaskEventType::TaskQueued,
+        TaskStatus::Dispatching => TaskEventType::TaskDispatching,
+        TaskStatus::Running => TaskEventType::TaskStarted,
+        TaskStatus::Cancelling => TaskEventType::TaskCancellationRequested,
+        TaskStatus::Completed | TaskStatus::CompletedWithWarnings => TaskEventType::TaskCompleted,
+        TaskStatus::Partial => TaskEventType::TaskPartial,
+        TaskStatus::Failed => TaskEventType::TaskFailed,
+        TaskStatus::Cancelled => TaskEventType::TaskCancelled,
+        TaskStatus::ResourceLimited => TaskEventType::TaskResourceLimited,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +582,21 @@ mod tests {
         assert_eq!(config.execution_policy.priority, TaskPriority::Normal);
         assert_eq!(config.execution_policy.retry_policy.max_attempts, 3);
         assert!(config.options.generate_source);
+    }
+
+    #[test]
+    fn status_maps_to_lifecycle_event() {
+        assert_eq!(
+            event_type_for_status(TaskStatus::Running),
+            TaskEventType::TaskStarted
+        );
+        assert_eq!(
+            event_type_for_status(TaskStatus::Cancelled),
+            TaskEventType::TaskCancelled
+        );
+        assert_eq!(
+            event_type_for_status(TaskStatus::CompletedWithWarnings),
+            TaskEventType::TaskCompleted
+        );
     }
 }

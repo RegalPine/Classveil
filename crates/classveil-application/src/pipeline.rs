@@ -547,6 +547,10 @@ impl PipelinePlanner {
 // Default decompile pipeline (§8.1)
 // ---------------------------------------------------------------------------
 
+/// The frozen decompile pipeline version, snapshotted onto each task
+/// (JRX-M5-WF-105 §4.5) so history can be traced to the executing plan.
+pub const DECOMPILE_PIPELINE_VERSION: &str = "1.0.0";
+
 /// The frozen single-class decompilation pipeline (§8.1 dependency graph).
 ///
 /// The M1–M4 engine executes this chain internally; the definition exists so the
@@ -673,7 +677,7 @@ pub fn decompile_pipeline_definition() -> PipelineDefinition {
 
     PipelineDefinition {
         pipeline_id: "classveil.decompile".into(),
-        version: "1.0.0".into(),
+        version: DECOMPILE_PIPELINE_VERSION.into(),
         stages,
         execution_policy: PipelineExecutionPolicy::default(),
         failure_policy: PipelineFailurePolicy::default(),

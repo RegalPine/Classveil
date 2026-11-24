@@ -12,6 +12,7 @@ use crate::common::{
 };
 use crate::dto::{DecompileOptions, DiagnosticDto, TaskProgress};
 use crate::error::ApplicationError;
+use serde::{Deserialize, Serialize};
 
 /// A persisted project row.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +67,14 @@ pub struct TaskRecord {
     pub progress: TaskProgress,
     /// Options snapshot fixed at submission (§12.3).
     pub options: DecompileOptions,
+    /// Business classification (JRX-M5-WF-105 §3.2).
+    pub task_type: crate::task::TaskType,
+    /// Pipeline version snapshot (JRX-M5-WF-105 §4.5).
+    pub pipeline_version: String,
+    /// Terminal failure detail, when failed (JRX-M5-WF-105 §3.3).
+    pub failure: Option<crate::task::TaskFailure>,
+    /// Optimistic-lock version (JRX-M5-WF-105 §7.2); bumped on each update.
+    pub version: u64,
     /// Creation time.
     pub created_at: Timestamp,
     /// Start time.
@@ -215,8 +224,94 @@ pub trait TaskRepository: Send + Sync {
         project_id: &ProjectId,
         page: PageRequest,
     ) -> Result<Page<TaskRecord>, ApplicationError>;
-    /// Replaces a task record (status/progress transitions).
+    /// Replaces a task record (status/progress transitions). Implementations
+    /// apply optimistic locking on `record.version` and report a conflict
+    /// rather than silently overwriting (JRX-M5-WF-105 §7.2).
     fn update(&self, record: TaskRecord) -> Result<(), ApplicationError>;
+    /// Lists every task not yet in a terminal state, for the startup recovery
+    /// scan (JRX-M5-WF-105 §15.2).
+    fn find_non_terminal(&self) -> Result<Vec<TaskRecord>, ApplicationError>;
+}
+
+/// A persisted task history event (JRX-M5-WF-105 §17.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEventRecord {
+    /// Owning task.
+    pub task_id: TaskId,
+    /// Monotonic per-task sequence (§17.4).
+    pub sequence: u64,
+    /// Event kind.
+    pub event_type: crate::task::TaskEventType,
+    /// When it occurred.
+    pub occurred_at: Timestamp,
+}
+
+/// Append-only task history (§17.4); events are never modified in place.
+pub trait TaskEventRepository: Send + Sync {
+    /// Appends an event, assigning it the next per-task sequence.
+    fn append(
+        &self,
+        task_id: &TaskId,
+        event_type: crate::task::TaskEventType,
+        at: Timestamp,
+    ) -> Result<u64, ApplicationError>;
+    /// Lists a task's events in sequence order.
+    fn list(&self, task_id: &TaskId) -> Result<Vec<TaskEventRecord>, ApplicationError>;
+}
+
+/// Dispatch outbox status (JRX-M5-WF-105 §9.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchStatus {
+    /// Waiting to be claimed.
+    Pending,
+    /// Claimed by a dispatcher, not yet accepted by the runtime.
+    Claimed,
+    /// Accepted and handed to the runtime.
+    Accepted,
+    /// Dispatch failed; may be retried.
+    Failed,
+    /// Cancelled before dispatch.
+    Cancelled,
+}
+
+/// A persisted dispatch record (§7.3 `task_dispatches`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskDispatchRecord {
+    /// Dispatch identifier.
+    pub id: String,
+    /// Task to dispatch.
+    pub task_id: TaskId,
+    /// Dispatch status.
+    pub status: DispatchStatus,
+    /// Attempt counter (§16.4).
+    pub attempt: u32,
+    /// Earliest time the record may be claimed.
+    pub available_at: Timestamp,
+    /// When it was dispatched, once known.
+    pub dispatched_at: Option<Timestamp>,
+    /// Last dispatch error, if any.
+    pub last_error: Option<String>,
+}
+
+/// Dispatch outbox (§7.4, §9.3): claims are atomic so a record is never
+/// dispatched twice, and pending records survive a restart.
+pub trait TaskDispatchRepository: Send + Sync {
+    /// Inserts a pending dispatch record.
+    fn insert(&self, record: TaskDispatchRecord) -> Result<(), ApplicationError>;
+    /// Atomically claims the next pending record available at `now`.
+    fn claim_next(&self, now: Timestamp) -> Result<Option<TaskDispatchRecord>, ApplicationError>;
+    /// Updates a record's status/error.
+    fn mark(
+        &self,
+        id: &str,
+        status: DispatchStatus,
+        error: Option<String>,
+    ) -> Result<(), ApplicationError>;
+    /// Lists records in a given status (recovery, observability).
+    fn list_by_status(
+        &self,
+        status: DispatchStatus,
+    ) -> Result<Vec<TaskDispatchRecord>, ApplicationError>;
 }
 
 /// Result metadata persistence (§13.1).

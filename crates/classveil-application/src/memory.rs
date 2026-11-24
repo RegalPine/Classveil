@@ -144,14 +144,33 @@ impl TaskRepository for MemoryTaskRepository {
     }
     fn update(&self, record: TaskRecord) -> Result<(), ApplicationError> {
         let mut rows = lock(&self.rows);
-        if !rows.contains_key(&record.id) {
-            return Err(ApplicationError::NotFound {
+        let existing = rows
+            .get(&record.id)
+            .ok_or_else(|| ApplicationError::NotFound {
                 entity: "task",
                 id: record.id.to_string(),
+            })?;
+        // Optimistic lock (JRX-M5-WF-105 §7.2): a stale version is a conflict,
+        // never a silent overwrite.
+        if existing.version != record.version {
+            return Err(ApplicationError::Conflict {
+                reason: format!(
+                    "task {} version conflict (submitted {}, stored {})",
+                    record.id, record.version, existing.version
+                ),
             });
         }
-        rows.insert(record.id.clone(), record);
+        let mut updated = record;
+        updated.version += 1;
+        rows.insert(updated.id.clone(), updated);
         Ok(())
+    }
+    fn find_non_terminal(&self) -> Result<Vec<TaskRecord>, ApplicationError> {
+        Ok(lock(&self.rows)
+            .values()
+            .filter(|record| !record.status.is_terminal())
+            .cloned()
+            .collect())
     }
 }
 
@@ -337,6 +356,10 @@ mod tests {
             status: TaskStatus::Created,
             progress: Default::default(),
             options: Default::default(),
+            task_type: crate::task::TaskType::DecompileClass,
+            pipeline_version: "1.0.0".into(),
+            failure: None,
+            version: 0,
             created_at: Timestamp::from_unix_millis(0),
             started_at: None,
             completed_at: None,
