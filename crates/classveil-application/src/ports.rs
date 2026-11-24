@@ -38,7 +38,7 @@ pub struct PipelineJob {
 
 /// One generated compilation unit produced by the pipeline (JRX-M5-WF-104 §15,
 /// §16.1). Carries the recovered Java source and, once published by the
-/// adapter, the opaque artifact storage key.
+/// adapter through the Artifact Application Service, the artifact id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineCompilationUnit {
     /// Suggested file name (e.g. `Foo.java`).
@@ -47,8 +47,9 @@ pub struct PipelineCompilationUnit {
     pub status: crate::common::TaskStatus,
     /// Generated Java source text.
     pub source: String,
-    /// Artifact storage key, set once the source has been published.
-    pub artifact_key: Option<String>,
+    /// First-class artifact id, set once the source has been published
+    /// (JRX-M5-WF-107 §11.1: a lifecycle row, not an opaque storage key).
+    pub artifact_id: Option<crate::common::ArtifactId>,
 }
 
 /// The outcome of one pipeline execution.

@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod input;
 pub mod logging;
+pub mod project;
 pub mod result;
 pub mod runtime;
 pub mod task;
@@ -30,6 +31,7 @@ pub use diagnostics::{SqliteDiagnosticError, SqliteDiagnosticRepository};
 pub use error::InfrastructureError;
 pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
+pub use project::{SqliteInputRepository, SqliteProjectRepository};
 pub use result::{ResultError, SqliteResultRepository};
 pub use runtime::{PipelineRuntime, RuntimeError, TaskRuntime};
 pub use task::{

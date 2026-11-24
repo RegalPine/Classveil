@@ -7,17 +7,23 @@
 //! artifact-publication failure are exercised without mocks so a false pass
 //! cannot slip through (JRX-M4-012 §3.7).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use classveil_application::bootstrap::ArtifactStoragePort;
+use classveil_application::artifact::ArtifactStorage;
+use classveil_application::artifact::{
+    ArtifactApplicationService, ArtifactLifecycleRepository, ArtifactPublicationRepository,
+    ArtifactReferenceCheck, ArtifactStatus, DefaultArtifactApplicationService,
+    MemoryArtifactLifecycleRepository, MemoryArtifactPublicationRepository,
+    MemoryArtifactReferenceCheck,
+};
 use classveil_application::cancellation::CancellationRegistry;
-use classveil_application::common::{TaskId, TaskStatus};
+use classveil_application::common::{IdGenerator, TaskId, TaskStatus, Timestamp};
 use classveil_application::dto::DecompileOptions;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
 use classveil_application::pipeline_engine::{CancellationToken, EnginePipeline};
-use classveil_application::ports::{PipelineExecutionPort, PipelineJob};
-use classveil_application::repo::{ArtifactStorageReader, ArtifactStorageWriter};
+use classveil_application::ports::{ClockPort, FixedClock, PipelineExecutionPort, PipelineJob};
 use classveil_infrastructure::artifact::FileArtifactStorage;
 use classveil_infrastructure::input::LocalInputAdapter;
 
@@ -29,16 +35,41 @@ fn corpus_class(name: &str) -> PathBuf {
     corpus_root().join(format!("{name}.class"))
 }
 
-/// Builds a real pipeline over a temp artifact root; returns it with the root.
-fn pipeline(artifact_root: PathBuf) -> (EnginePipeline, Arc<FileArtifactStorage>) {
+/// Builds a real pipeline over a temp artifact root; returns it with the
+/// artifact service so tests can read back what the engine published.
+fn pipeline(artifact_root: PathBuf) -> (EnginePipeline, Arc<dyn ArtifactApplicationService>) {
     let adapter = Arc::new(LocalInputAdapter::new());
     let scanner: Arc<dyn InputScannerPort> = adapter.clone();
     let content: Arc<dyn InputContentProviderPort> = adapter;
-    let storage = Arc::new(FileArtifactStorage::new(artifact_root));
-    let writer: Arc<dyn ArtifactStorageWriter> = storage.clone();
+    // A real filesystem store so an unwritable root fails publication (PIPE-012);
+    // the lifecycle/publication/reference rows stay in memory for the adapter.
+    let storage: Arc<dyn ArtifactStorage> =
+        Arc::new(FileArtifactStorage::new(artifact_root)) as Arc<dyn ArtifactStorage>;
+    let lifecycle: Arc<dyn ArtifactLifecycleRepository> =
+        Arc::new(MemoryArtifactLifecycleRepository::default());
+    let publications: Arc<dyn ArtifactPublicationRepository> =
+        Arc::new(MemoryArtifactPublicationRepository::default());
+    let references: Arc<dyn ArtifactReferenceCheck> =
+        Arc::new(MemoryArtifactReferenceCheck::default());
+    let ids = Arc::new(IdGenerator::new());
+    let clock: Arc<dyn ClockPort> = Arc::new(FixedClock::new(Timestamp::from_unix_millis(0)));
+    let service: Arc<dyn ArtifactApplicationService> =
+        Arc::new(DefaultArtifactApplicationService::new(
+            lifecycle,
+            publications,
+            storage,
+            references,
+            ids,
+            clock,
+        ));
     (
-        EnginePipeline::new(scanner, content, writer, CancellationRegistry::new()),
-        storage,
+        EnginePipeline::new(
+            scanner,
+            content,
+            Arc::clone(&service),
+            CancellationRegistry::new(),
+        ),
+        service,
     )
 }
 
@@ -55,7 +86,7 @@ fn job(task: &str, input_path: PathBuf) -> PipelineJob {
 #[test]
 fn pipe_001_single_class_end_to_end_produces_source_artifact() {
     let tmp = tempfile::tempdir().expect("temp");
-    let (pipeline, storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, service) = pipeline(tmp.path().join("artifacts"));
 
     let outcome = pipeline
         .execute(job("task-1", corpus_class("LoopFor")))
@@ -84,17 +115,25 @@ fn pipe_001_single_class_end_to_end_produces_source_artifact() {
     // A loop class must recover its `while` structure (M4-D region materialization).
     assert!(unit.source.contains("while"), "control flow recovered");
 
-    // The source was published as a real artifact on disk (traceable, §16.1).
-    let key = unit.artifact_key.clone().expect("artifact published");
-    let written = storage.read(&key).expect("artifact readable");
+    // The source was published as a real, task-scoped artifact through the
+    // Artifact Application Service (traceable, §16.1, WF-107 §11).
+    let artifact_id = unit.artifact_id.clone().expect("artifact published");
+    let published = service
+        .get(&artifact_id)
+        .expect("get")
+        .expect("artifact row exists");
+    assert_eq!(
+        published.status,
+        ArtifactStatus::Available,
+        "artifact is available"
+    );
+    let mut reader = service.open(&artifact_id).expect("artifact readable");
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).expect("read artifact");
     assert_eq!(
         written,
         unit.source.as_bytes(),
         "published bytes match source"
-    );
-    assert!(
-        storage.root().join(&key).is_file(),
-        "artifact exists on disk"
     );
 }
 

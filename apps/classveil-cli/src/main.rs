@@ -1,22 +1,32 @@
-//! Classveil CLI entry point.
+//! Classveil CLI entry point (JRX-M5-WF-109).
 //!
-//! Startup boundary (JRX-M5-WF-101 §11.2): resolve options, build the shared
-//! `ApplicationContext` through the single Infrastructure bootstrap, then hand
-//! off to the command layer. The full clap command system arrives in WF-109;
-//! this entry keeps the frozen `--version` contract and never mixes logs into
-//! stdout (results go to stdout, diagnostics to stderr).
+//! Startup boundary: resolve global options, build the shared
+//! `ApplicationContext` through the single Infrastructure bootstrap (WF-101),
+//! dispatch the command through Application Services, then format the result
+//! and translate it into an exit code. Results and JSON go to stdout; logs,
+//! progress and human errors go to stderr (§14.4).
 
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
-use classveil_application::bootstrap::{BootstrapOptions, ShutdownPolicy};
+use clap::Parser;
+use classveil_application::bootstrap::{BootstrapOptions, LogLevel, ShutdownPolicy};
 use classveil_infrastructure::ApplicationBootstrap;
 
+mod cli;
+mod commands;
+mod error;
+mod output;
+
+use cli::{Cli, Commands};
+use error::CliError;
+
 fn main() -> ExitCode {
-    // Version queries are answered without bootstrapping any resource.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    // The frozen `--version` / `--version-json` contract is answered without a
+    // parser or bootstrap so stdout stays byte-for-byte stable (WF-009).
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match raw.first().map(String::as_str) {
         Some("--version") => {
             println!("{}", classveil_infrastructure::build_info().to_display());
             return ExitCode::SUCCESS;
@@ -28,27 +38,81 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // Composition root: the only Infrastructure entry used by the CLI.
-    let context = match ApplicationBootstrap::build(BootstrapOptions::for_cli()) {
+    let cli = Cli::parse();
+    let label = commands::label(&cli.command);
+    let request_id = new_request_id();
+
+    // `version` never needs an application context (§4.3 lightweight mode).
+    if matches!(cli.command, Commands::Version) {
+        return run_without_context(&cli, &label, &request_id);
+    }
+
+    // Composition root: the only Infrastructure entry the CLI uses.
+    let options = bootstrap_options(&cli);
+    let context = match ApplicationBootstrap::build(options) {
         Ok(context) => context,
-        Err(error) => {
-            eprintln!("classveil: startup failed ({}): {error}", error.code());
-            return ExitCode::FAILURE;
+        Err(startup) => {
+            let error = CliError::from(&startup);
+            output::emit_error(cli.output, &label, &request_id, &error);
+            return code(error.exit_code);
         }
     };
 
-    tracing::info!(
-        event_category = "application",
-        component = "cli",
-        "classveil cli started"
-    );
+    let result = commands::dispatch(&context, &cli.command);
+    let exit = match result {
+        Ok(out) => {
+            output::emit(cli.output, &label, &request_id, &out);
+            out.exit_code
+        }
+        Err(error) => {
+            output::emit_error(cli.output, &label, &request_id, &error);
+            error.exit_code
+        }
+    };
 
-    println!("Classveil CLI - Java Reverse Engineering Workbench");
-
-    // WF-109 dispatches commands here; WF-101 shuts the context down cleanly.
-    if let Err(error) = context.shutdown(ShutdownPolicy::Graceful) {
-        eprintln!("classveil: shutdown failed ({}): {error}", error.code());
-        return ExitCode::FAILURE;
+    if let Err(shutdown) = context.shutdown(ShutdownPolicy::Graceful) {
+        eprintln!(
+            "classveil: shutdown failed ({}): {shutdown}",
+            shutdown.code()
+        );
     }
-    ExitCode::SUCCESS
+    code(exit)
+}
+
+/// Runs the context-free `version` command (§4.3 lightweight mode).
+fn run_without_context(cli: &Cli, label: &str, request_id: &str) -> ExitCode {
+    let info = classveil_infrastructure::build_info();
+    let out = output::CommandOutput::success(output::to_data(&info), info.to_display());
+    output::emit(cli.output, label, request_id, &out);
+    code(out.exit_code)
+}
+
+/// Maps a resolved CLI exit code onto the process exit code.
+fn code(value: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(value).unwrap_or(1))
+}
+
+/// Builds bootstrap options from the CLI global flags (§4.2, §5.1).
+fn bootstrap_options(cli: &Cli) -> BootstrapOptions {
+    let mut options = BootstrapOptions::for_cli();
+    options.data_path = cli.home.clone();
+    options.config_path = cli.config.clone();
+    options.log_level = if cli.verbose {
+        Some(LogLevel::Debug)
+    } else if cli.quiet {
+        Some(LogLevel::Warn)
+    } else {
+        None
+    };
+    options
+}
+
+/// A best-effort opaque request id for the JSON envelope `meta` (§14.2).
+fn new_request_id() -> String {
+    use classveil_application::common::Timestamp;
+    format!(
+        "req-{:x}-{:x}",
+        std::process::id(),
+        Timestamp::now().as_unix_millis()
+    )
 }

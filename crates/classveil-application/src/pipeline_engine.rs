@@ -34,8 +34,12 @@ use classveil_engine::recovery::orchestration::{
     recover_with_cancellation,
 };
 
+use crate::artifact::{
+    ArtifactApplicationService, ArtifactFormat, ArtifactRole, ArtifactType, CreateArtifactRequest,
+    DisplayName,
+};
 use crate::cancellation::CancellationRegistry;
-use crate::common::{InputId, TaskId, TaskStatus};
+use crate::common::{InputId, TaskStatus};
 use crate::dto::{DecompileOptions, InputSource};
 use crate::error::ApplicationError;
 use crate::input::{
@@ -46,13 +50,12 @@ use crate::pipeline::{
     PipelineStatus, StageStatus, roll_up_pipeline_status,
 };
 use crate::ports::{PipelineCompilationUnit, PipelineExecutionPort, PipelineJob, PipelineOutcome};
-use crate::repo::ArtifactStorageWriter;
 
 /// The engine-backed M1–M4 pipeline adapter.
 pub struct EnginePipeline {
     scanner: Arc<dyn InputScannerPort>,
     content: Arc<dyn InputContentProviderPort>,
-    artifacts: Arc<dyn ArtifactStorageWriter>,
+    artifacts: Arc<dyn ArtifactApplicationService>,
     cancellation: CancellationRegistry,
     limits: ArchiveSecurityLimits,
 }
@@ -62,7 +65,7 @@ impl EnginePipeline {
     pub fn new(
         scanner: Arc<dyn InputScannerPort>,
         content: Arc<dyn InputContentProviderPort>,
-        artifacts: Arc<dyn ArtifactStorageWriter>,
+        artifacts: Arc<dyn ArtifactApplicationService>,
         cancellation: CancellationRegistry,
     ) -> Self {
         Self {
@@ -203,16 +206,31 @@ impl EnginePipeline {
                 });
             }
 
-            // Publish each generated compilation unit as an artifact (§16.1).
+            // Publish each generated compilation unit as a first-class artifact
+            // through the Artifact Application Service (§16.1, WF-107): the
+            // lifecycle row carries the task association so `artifact list`,
+            // export and verify all resolve the same id, and a publication
+            // failure surfaces as an error rather than a false success (§3.7).
             for unit in &result.compilation_units {
-                let key = artifact_key(&job.task_id, &unit.file_name, index);
-                // A publication failure must not be reported as success (§3.7).
-                self.artifacts.write(&key, unit.source.as_bytes())?;
+                let display_name = DisplayName::new(unit.file_name.clone())?;
+                let artifact_id = self.artifacts.create_publication(CreateArtifactRequest {
+                    task_id: job.task_id.clone(),
+                    artifact_type: ArtifactType::SourceCode,
+                    role: ArtifactRole::PrimaryOutput,
+                    format: ArtifactFormat::Java,
+                    display_name,
+                    expected_size: None,
+                    expected_hash: None,
+                })?;
+                // The content write is atomic and content-addressed; failure
+                // here fails the run, never faking a completed artifact (§3.7).
+                self.artifacts
+                    .publish_all(&artifact_id, unit.source.as_bytes())?;
                 units.push(PipelineCompilationUnit {
                     file_name: unit.file_name.clone(),
                     status: task_status_from_recovery(unit.status),
                     source: unit.source.clone(),
-                    artifact_key: Some(key),
+                    artifact_id: Some(artifact_id),
                 });
             }
         }
@@ -263,20 +281,6 @@ fn classify_source(path: &Path) -> InputSource {
     } else {
         InputSource::ClassFile(path.to_path_buf())
     }
-}
-
-/// Builds a traversal-safe artifact storage key for one compilation unit.
-fn artifact_key(task_id: &TaskId, file_name: &str, index: usize) -> String {
-    let sanitized: String = file_name
-        .chars()
-        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
-        .collect();
-    let safe = if sanitized.is_empty() || sanitized.contains("..") {
-        format!("unit-{index}.java")
-    } else {
-        sanitized
-    };
-    format!("tasks/{}/{safe}", task_id.as_str())
 }
 
 /// Maps application decompile options onto engine recovery options (§7.7).
@@ -365,18 +369,6 @@ mod tests {
             classify_source(Path::new("/x/app.ZIP")),
             InputSource::Archive(_)
         ));
-    }
-
-    #[test]
-    fn artifact_key_is_traversal_safe() {
-        let task = TaskId::from("task-1");
-        assert_eq!(artifact_key(&task, "Foo.java", 0), "tasks/task-1/Foo.java");
-        // Separators are neutralized; a traversal name falls back to an index.
-        assert_eq!(
-            artifact_key(&task, "../../evil.java", 3),
-            "tasks/task-1/unit-3.java"
-        );
-        assert_eq!(artifact_key(&task, "a/b.java", 1), "tasks/task-1/a_b.java");
     }
 
     #[test]

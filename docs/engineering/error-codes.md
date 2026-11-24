@@ -346,11 +346,32 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-PLT-FS-002 | PlatformError::FileSystemFailed | 文件系统操作失败 |
 | CV-PLT-SYS-001 | PlatformError::UnsupportedCapability | 平台能力不支持 |
 
-## Presentation（预留，M5 CLI/Desktop 集成时登记）
+## Presentation（classveil-cli / classveil-desktop）
+
+CLI 不伪造业务编码：`ApplicationError` 经 `CliError::from_app` 保留原始 `CV-APP-*`/`CV-INF-*` 编码，仅额外解析出进程 Exit Code（§15.1）。参数缺失/非法枚举由 clap 解析器直接拒绝（Exit Code 2，无业务编码）。
 
 | 编码 | 含义 |
 |---|---|
-| CV-CLI-ARG-001 | CLI 参数错误（预留） |
+| CV-CLI-ARG-001 | CLI 参数错误（保留：仅当需要 CLI 专有业务码时启用；当前解析期错误由 clap 直接返回 Exit 2） |
+
+### CLI Exit Code 契约（JRX-M5-WF-109 §15.1，发布后语义稳定）
+
+| Code | 名称 | 触发条件（ApplicationError 类别） |
+|---|---|---|
+| 0 | Success | 命令成功，或流程完整且用户接受部分结果（JSON `status=partial`） |
+| 1 | General Error | `NotFound` / `Conflict` / `Runtime` / `OperationFailed` / `PortFailed` |
+| 2 | Invalid Arguments | `Validation`；clap 参数解析失败 |
+| 3 | Configuration Error | BootstrapError 含 `CFG` 编码（`CV-APP-CFG-*`/`CV-INF-CFG`） |
+| 4 | Input Error | `Domain`；输入路径不存在（`CV-APP-NOT-001`） |
+| 5 | Task Failed | Task 终态 Failed；`Engine`；`TimedOut` |
+| 6 | Task Cancelled | `Cancelled`；Task 终态 Cancelled |
+| 7 | Resource Limit | `ResourceLimited`；Task 终态 ResourceLimited |
+| 8 | Artifact Error | `Storage`；Artifact 导出/校验/写入失败（`CV-APP-ART-001`/`CV-APP-STO-001`） |
+| 9 | Data Integrity Error | `Repository`（持久化/完整性问题） |
+| 10 | Internal Error | `Internal`；非 CFG 类 BootstrapError |
+| 11 | Partial（require-complete） | 用户使用 `--require-complete` 且出现 Partial（§15.2 扩展） |
+
+> Exit Code 与 JSON `status` 必须一致（§15.2）：`success`↔0、`partial`↔0 或 11、`error`↔非零。
 
 ## 传播与呈现规则
 

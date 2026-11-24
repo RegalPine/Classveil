@@ -100,7 +100,7 @@ impl PipelineExecutionPort for FakePipeline {
                     file_name: "Foo.java".into(),
                     status: TaskStatus::Completed,
                     source: "class Foo {}".into(),
-                    artifact_key: Some("tasks/t/Foo.java".into()),
+                    artifact_id: Some(classveil_application::common::ArtifactId::from("art-foo")),
                 }],
                 metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
                 pipeline_result: classveil_application::pipeline::PipelineResult {

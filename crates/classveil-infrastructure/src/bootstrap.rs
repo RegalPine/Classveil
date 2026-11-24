@@ -22,11 +22,11 @@ use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
 use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
-    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository,
+    MemoryResultRepository,
 };
 use classveil_application::pipeline_engine::EnginePipeline;
 use classveil_application::ports::{PipelineExecutionPort, SystemClock, TaskQueuePort};
-use classveil_application::repo::{ArtifactStorageReader, ArtifactStorageWriter};
+use classveil_application::repo::ArtifactStorageReader;
 use classveil_platform::{
     ApplicationDirectories, PlatformError, PlatformInfo, SystemDirectories, current_platform,
     ensure_directory,
@@ -41,6 +41,7 @@ use crate::database::{DatabaseError, SqliteDatabase};
 use crate::diagnostics::SqliteDiagnosticRepository;
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
+use crate::project::{SqliteInputRepository, SqliteProjectRepository};
 use crate::result::SqliteResultRepository;
 use crate::runtime::{PipelineRuntime, TaskRuntime};
 use crate::task::SqliteTaskRepository;
@@ -274,16 +275,33 @@ impl ApplicationBootstrap {
         //    provider, and the artifact store publishes generated source.
         //    The concrete adapters are coerced to their port trait objects.
         let artifact_storage: Arc<dyn ArtifactStorageReader> = artifacts.clone();
-        let artifact_writer: Arc<dyn ArtifactStorageWriter> = artifacts.clone();
         let queue: Arc<dyn TaskQueuePort> = task_runtime.clone();
         let input_adapter = Arc::new(LocalInputAdapter::new());
         let scanner: Arc<dyn InputScannerPort> = input_adapter.clone();
         let content: Arc<dyn InputContentProviderPort> = input_adapter.clone();
+        let clock: Arc<dyn classveil_application::ports::ClockPort> = Arc::new(SystemClock);
+        let id_generator = Arc::new(IdGenerator::new());
         // The structured result store persists Task/Class/Method results and
         // their Artifact/Diagnostic/Provenance associations on SQLite (v3).
         // One adapter backs both the persistence and query ports so a
         // published result is immediately readable (JRX-M5-WF-106 §8).
         let result_store = Arc::new(SqliteResultRepository::new(Arc::clone(&database)));
+        // The Artifact Application Service is built here as well as inside the
+        // service assembly (both share the same SQLite lifecycle/publication
+        // rows and id generator) so the engine-backed pipeline can publish
+        // generated source as first-class artifacts that the `artifact` commands
+        // later list, export and verify (JRX-M5-WF-107 §11, WF-109 §23).
+        let artifact_application: Arc<dyn classveil_application::ArtifactApplicationService> =
+            Arc::new(
+                classveil_application::DefaultArtifactApplicationService::new(
+                    Arc::clone(&artifact_lifecycle),
+                    Arc::clone(&artifact_publications),
+                    Arc::clone(&artifact_storage_adapter),
+                    Arc::clone(&artifact_references),
+                    Arc::clone(&id_generator),
+                    Arc::clone(&clock),
+                ),
+            );
         // One registry shared between the pipeline adapter (registers the
         // in-flight token) and the task service (signals cancellation) so a
         // cancel reaches the exact running pipeline cooperatively (§14.2).
@@ -291,20 +309,19 @@ impl ApplicationBootstrap {
         let pipeline: Arc<dyn PipelineExecutionPort> = Arc::new(EnginePipeline::new(
             scanner.clone(),
             content,
-            artifact_writer,
+            Arc::clone(&artifact_application),
             cancellation.clone(),
         ));
-        let id_generator = Arc::new(IdGenerator::new());
         let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
-            projects: Arc::new(MemoryProjectRepository::default()),
-            inputs: Arc::new(MemoryInputRepository::default()),
+            projects: Arc::new(SqliteProjectRepository::new(Arc::clone(&database))),
+            inputs: Arc::new(SqliteInputRepository::new(Arc::clone(&database))),
             tasks: Arc::clone(&task_store) as Arc<dyn classveil_application::repo::TaskRepository>,
             results: Arc::new(MemoryResultRepository::default()),
             artifacts: Arc::new(MemoryArtifactRepository::default()),
             diagnostics: Arc::new(MemoryDiagnosticRepository::default()),
             configuration: Arc::new(MemoryConfigurationRepository::new(config.clone())),
             artifact_storage,
-            clock: Arc::new(SystemClock),
+            clock: Arc::clone(&clock),
             ids: Arc::clone(&id_generator)
                 as Arc<dyn classveil_application::ports::IdGeneratorPort>,
             ids_concrete: Arc::clone(&id_generator),

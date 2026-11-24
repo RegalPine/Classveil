@@ -521,15 +521,13 @@ fn run_pipeline_job(
                 (Some(completed), Some(total)) => TaskProgress::with_units(completed, total),
                 _ => TaskProgress::default(),
             };
-            // Published source artifacts become result artifact ids (§15.1).
+            // Published source artifacts carry first-class ids from the
+            // Artifact Application Service; those become the result artifact
+            // ids so query/export/verify resolve the same rows (§15.1, WF-107).
             let artifact_ids = outcome
                 .compilation_units
                 .iter()
-                .filter_map(|unit| {
-                    unit.artifact_key
-                        .as_ref()
-                        .map(|key| ArtifactId::from(key.as_str()))
-                })
+                .filter_map(|unit| unit.artifact_id.clone())
                 .collect();
             let counts = (
                 outcome.class_count,

@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 /// Current schema version applied by this build.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Database adapter failures.
 #[derive(Debug, Error)]
@@ -427,6 +427,52 @@ impl DatabasePort for SqliteDatabase {
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     rusqlite::params![5, "diagnostics-integration"],
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+        }
+
+        if current < 6 {
+            // Migration v6 (JRX-M5-WF-109): project and input metadata.
+            // The CLI runs one bootstrap per invocation, so the earlier
+            // in-memory project/input stores cannot carry a project created by
+            // one command into the next (§23 core acceptance). `projects.name`
+            // is UNIQUE to preserve the create-time name-conflict invariant
+            // (§5.5); `source_hash` is the JSON-encoded ContentHash, opaque and
+            // never used as a filter key, so it stays a nullable TEXT column.
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS projects (
+                         id              TEXT PRIMARY KEY,
+                         name            TEXT NOT NULL UNIQUE,
+                         description     TEXT,
+                         workspace_path  TEXT,
+                         created_at      INTEGER NOT NULL,
+                         updated_at      INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS inputs (
+                         id            TEXT PRIMARY KEY,
+                         project_id    TEXT NOT NULL,
+                         source_kind   TEXT NOT NULL,
+                         source_name   TEXT NOT NULL,
+                         source_path   TEXT NOT NULL,
+                         class_count   INTEGER,
+                         source_hash   TEXT,
+                         status        TEXT NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_inputs_project
+                         ON inputs (project_id, id);",
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    rusqlite::params![6, "project-input-persistence"],
                 )
                 .map_err(|source| ApplicationError::PortFailed {
                     operation: "database.migrate".into(),
