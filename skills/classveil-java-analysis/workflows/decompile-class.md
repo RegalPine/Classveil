@@ -23,7 +23,7 @@ its true status. (§7.3)
 
    Optional flags: `--target-version <N>`, `--quality-report <bool>`,
    `--output-dir <DIR>` (export source to a user-approved directory),
-   `--require-complete` (fail with exit 11 if the outcome is only partial).
+   `--require-complete` (fail with exit 9 if the outcome is only partial).
 
 4. Read the envelope `data`:
    - `data.task.id` — **save this** as `<TASK_ID>`; it links every later query.
@@ -49,7 +49,7 @@ its true status. (§7.3)
 ## Notes
 
 - If the task is long, the CLI already polls for you up to `--timeout`; on
-  timeout it errors with exit 5 (a `TimedOut` error) — report that, do not claim a
+  timeout it errors with exit 6 (a `TimedOut` error) — report that, do not claim a
   result.
 - To check a task separately later: `classveil task show <TASK_ID> --output json`.
   Never poll in an unbounded loop.

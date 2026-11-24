@@ -7,8 +7,8 @@ description: >
   inspect compiled Java bytecode, recover Java source from a .class/.jar/
   directory, track a decompilation task, read recovery results or diagnostics,
   or export source and reports.
-skill_version: 1.0.0
-workflow_version: 1.0.0
+skill_version: 1.1.0
+workflow_version: 1.1.0
 json_schema_version: "1"
 min_cli_version: 0.1.0
 recommended_cli_version: ">=0.1.0 <0.2.0"
@@ -38,12 +38,16 @@ analysis reports without overstating what Classveil recovered.
 | Capability | Command |
 |---|---|
 | Check the CLI is usable | `classveil doctor` |
+| Initialize the data environment | `classveil init` |
 | Query version / build info | `classveil version` |
 | Manage projects | `classveil project …` |
-| Inspect & validate inputs | `classveil input …` |
+| Import class/JAR/directory inputs | `classveil import …` |
+| Inspect & validate inputs | `classveil input …`, `classveil inspect` |
 | Submit a decompilation | `classveil decompile …` |
+| Run profiled static analysis | `classveil analyze …` |
 | Track / cancel / retry tasks | `classveil task …` |
 | Read results (Task/Class/Method) | `classveil result …` |
+| Generate a combined report | `classveil report` |
 | Browse / verify / export artifacts | `classveil artifact …` |
 | Query / count / export diagnostics | `classveil diagnostic …` |
 | Inspect configuration | `classveil config …` |
@@ -53,18 +57,21 @@ business command. Full parameter list: [references/cli-command-reference.md](ref
 
 ## Prerequisites
 
-Before the first real call, verify:
+Before the first real call, run the [workflows/environment-check.md](workflows/environment-check.md)
+workflow (version → init → doctor → config). In short:
 
 1. `classveil` is executable in the environment.
 2. `classveil version --output json` returns a `product_version` that satisfies
    `min_cli_version`. If the version is incompatible, **stop** and tell the user
    why — do not fall back to guessed behaviour.
-3. `classveil doctor --output json` reports `healthy: true` (data root, schema
+3. `classveil init --output json` reports `initialized: true` with resolved paths.
+4. `classveil doctor --output json` reports `healthy: true` (data root, schema
    version and paths resolve).
-4. The machine-readable JSON output channel works (`--output json`).
+5. The machine-readable JSON output channel works (`--output json`).
 
 ```bash
 classveil version --output json
+classveil init    --output json
 classveil doctor  --output json
 ```
 
@@ -90,6 +97,7 @@ mode to the request; see [references/workflow-guide.md](references/workflow-guid
 
 | User goal | Workflow |
 |---|---|
+| Verify the installation / first use | [workflows/environment-check.md](workflows/environment-check.md) |
 | Inspect a class file | [workflows/inspect-input.md](workflows/inspect-input.md) |
 | Inspect a JAR / ZIP | [workflows/inspect-input.md](workflows/inspect-input.md) → [workflows/decompile-archive.md](workflows/decompile-archive.md) |
 | Decompile one class | [workflows/decompile-class.md](workflows/decompile-class.md) |
@@ -127,7 +135,10 @@ Every command emits **one** JSON envelope on stdout under `--output json`:
 
 `status` is `success`, `partial` or `error`. Progress and logs go to **stderr**,
 never stdout — parse stdout JSON only, then combine it with the process exit
-code. Full contract: [references/json-output-contract.md](references/json-output-contract.md).
+code. For long tasks `--output jsonl` streams one JSON object per line
+(`task_started` / `progress` / `diagnostic` / `task_completed`); a streamed run
+emits **no** final envelope — the event lines carry the outcome. Full contract:
+[references/json-output-contract.md](references/json-output-contract.md).
 
 ## Result Interpretation
 
@@ -149,7 +160,9 @@ the authorization checklist: [references/safety-and-limitations.md](references/s
 
 Judge outcomes from **all** of: process exit code, stdout JSON, `status`, the
 `error` object and diagnostics — never by whether stderr is empty. Exit codes
-(0 success … 5 task-failed … 11 partial-under-require-complete) and per-category
+(0 success, 3 input, 5 storage, 6 analysis, 8 cancelled, 9 partial,
+10 not-found, 11 integrity, 12 internal — frozen in
+`docs/engineering/contracts/cli-contract-v1.md`) and per-category
 Agent responses: [references/cli-command-reference.md](references/cli-command-reference.md#exit-codes).
 
 ## References

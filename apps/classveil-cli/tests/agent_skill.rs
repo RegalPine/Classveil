@@ -1,4 +1,4 @@
-//! Agent Skill contract tests (JRX-M5-WF-111 §14, SK-001..SK-020).
+//! Agent Skill contract tests (JRX-M5-WF-111 §14, SK-001..SK-024).
 //!
 //! The Skill is Markdown + JSON that instructs an Agent to drive the real
 //! `classveil` binary. These tests prove the two things that make the Skill a
@@ -232,6 +232,7 @@ fn sk002_skill_directory_is_complete() {
         "references/diagnostic-reference.md",
         "references/artifact-reference.md",
         "references/safety-and-limitations.md",
+        "workflows/environment-check.md",
         "workflows/inspect-input.md",
         "workflows/decompile-class.md",
         "workflows/decompile-archive.md",
@@ -242,6 +243,7 @@ fn sk002_skill_directory_is_complete() {
         "examples/task-example.json",
         "examples/result-example.json",
         "examples/diagnostic-example.json",
+        "examples/environment-check-example.json",
         "schemas/envelope.schema.json",
     ];
     for rel in required {
@@ -261,12 +263,17 @@ fn sk003_cli_is_discoverable() {
     let help = String::from_utf8_lossy(&out.stdout).into_owned();
     for cmd in [
         "version",
+        "init",
         "doctor",
         "project",
+        "import",
+        "inspect",
         "input",
         "decompile",
+        "analyze",
         "task",
         "result",
+        "report",
         "artifact",
         "diagnostic",
         "config",
@@ -592,6 +599,7 @@ fn sk014_examples_conform_to_the_envelope_contract() {
         "examples/task-example.json",
         "examples/result-example.json",
         "examples/diagnostic-example.json",
+        "examples/environment-check-example.json",
     ] {
         let doc: Value = serde_json::from_str(&skill_read(rel))
             .unwrap_or_else(|e| panic!("{rel} must be valid JSON: {e}"));
@@ -644,7 +652,7 @@ fn sk016_exit_codes_match_the_published_policy() {
     assert_eq!(doc["status"], Value::String("error".into()));
     assert!(doc["error"]["code"].as_str().unwrap().starts_with("CV-"));
 
-    // Missing input path → INPUT (4) (§15.1).
+    // Missing input path → INPUT (3) (§15.1, TECH-014 §8.2).
     let bad_input = classveil(
         home,
         &[
@@ -775,4 +783,322 @@ fn sk019_source_is_data_and_skill_forbids_executing_it() {
         text.contains("class") || text.contains("package"),
         "recovered source is data"
     );
+}
+
+// --- SK-021: Environment-check workflow executes end-to-end (M6-WF-05). -------
+
+#[test]
+fn sk021_environment_check_workflow_runs() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+
+    // The workflow's five documented steps, in order, against the real binary.
+    let version = classveil(home, &["--output", "json", "version"]);
+    assert_eq!(version.status, 0, "{}", version.stderr);
+    version.assert_envelope("version");
+
+    let init = classveil(home, &["--output", "json", "init"]);
+    assert_eq!(init.status, 0, "{}", init.stdout);
+    let idoc = init.assert_envelope("init");
+    assert_eq!(idoc["data"]["initialized"], Value::Bool(true));
+    assert!(idoc["data"]["schema_version"].is_number());
+    assert!(idoc["data"]["paths"]["data_root"].is_string());
+
+    let doctor = classveil(home, &["--output", "json", "doctor"]);
+    assert_eq!(doctor.status, 0, "{}", doctor.stdout);
+    let ddoc = doctor.assert_envelope("doctor");
+    assert_eq!(ddoc["data"]["healthy"], Value::Bool(true));
+
+    let validate = classveil(home, &["--output", "json", "config", "validate"]);
+    assert_eq!(validate.status, 0, "{}", validate.stdout);
+    let cpath = classveil(home, &["--output", "json", "config", "path"]);
+    assert_eq!(cpath.status, 0, "{}", cpath.stdout);
+    let pdoc = cpath.assert_envelope("config.path");
+    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+        assert!(pdoc["data"][key].is_string(), "config path reports `{key}`");
+    }
+
+    // The workflow document must actually teach this verified sequence; its
+    // fenced `Arguments:` lines are the token stream an Agent would run.
+    let wf = skill_read("workflows/environment-check.md");
+    let documented: Vec<Vec<String>> = wf
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("Arguments:"))
+        .map(|l| l.split_whitespace().map(str::to_string).collect())
+        .collect();
+    let steps: &[&[&str]] = &[
+        &["version"],
+        &["init"],
+        &["doctor"],
+        &["config", "validate"],
+        &["config", "path"],
+    ];
+    for step in steps {
+        let head: Vec<String> = step.iter().map(|s| s.to_string()).collect();
+        assert!(
+            documented.iter().any(|args| args.starts_with(&head)),
+            "environment-check must document `{step:?}`, got {documented:?}"
+        );
+    }
+    let skill = skill_read("SKILL.md");
+    assert!(
+        skill.contains("environment-check.md"),
+        "SKILL.md workflow selection must map the environment check"
+    );
+}
+
+// --- SK-022: import / inspect / analyze / report round-trip (WF-04 contract). --
+
+#[test]
+fn sk022_new_command_round_trip() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let prj = create_project(home, "skill");
+    let class = corpus_class("Constants");
+    let path = class.to_str().unwrap();
+
+    let import = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "import",
+            "class",
+            path,
+            "--project",
+            &prj,
+        ],
+    );
+    assert_eq!(import.status, 0, "{}\n{}", import.stdout, import.stderr);
+    let idoc = import.assert_envelope("import.class");
+    assert_eq!(
+        idoc["data"]["input"]["source_kind"],
+        Value::String("ClassFile".into())
+    );
+    assert!(idoc["data"]["scan"]["class_entries"].is_number());
+
+    let inspect = classveil(
+        home,
+        &["--output", "json", "inspect", path, "--project", &prj],
+    );
+    assert_eq!(inspect.status, 0, "{}\n{}", inspect.stdout, inspect.stderr);
+    inspect.assert_envelope("inspect");
+
+    let analyze = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "analyze",
+            "class",
+            path,
+            "--project",
+            &prj,
+            "--profile",
+            "standard",
+        ],
+    );
+    assert!(
+        analyze.status == 0 || analyze.status == 9,
+        "analyze exit {}: {}",
+        analyze.status,
+        analyze.stdout
+    );
+    let adoc = analyze.assert_envelope("analyze.class");
+    let task_id = adoc["data"]["task"]["id"]
+        .as_str()
+        .expect("analyze returns a task")
+        .to_string();
+
+    let report = classveil(home, &["--output", "json", "report", "--task", &task_id]);
+    assert_eq!(report.status, 0, "{}\n{}", report.stdout, report.stderr);
+    let rdoc = report.assert_envelope("report");
+    for key in [
+        "task",
+        "result",
+        "diagnostic_counts",
+        "artifacts",
+        "report_artifact",
+    ] {
+        assert!(
+            rdoc["data"].get(key).is_some(),
+            "report data carries `{key}`"
+        );
+    }
+    let dest = home.join("report.json");
+    let written = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "report",
+            "--task",
+            &task_id,
+            "--output-file",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(written.status, 0, "{}", written.stdout);
+    assert!(!std::fs::read(&dest).expect("report file").is_empty());
+}
+
+// --- SK-023: JSONL event stream is consumable line by line (§7.4). ------------
+
+#[test]
+fn sk023_jsonl_stream_consumes_as_closed_event_set() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let prj = create_project(home, "skill");
+    let r = classveil(
+        home,
+        &[
+            "--output",
+            "jsonl",
+            "decompile",
+            "class",
+            corpus_class("Constants").to_str().unwrap(),
+            "--project",
+            &prj,
+        ],
+    );
+    assert!(
+        r.status == 0 || r.status == 9 || r.status == 6,
+        "decompile jsonl exit {}: {}",
+        r.status,
+        r.stderr
+    );
+    let lines: Vec<Value> = r
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("every stdout line is valid JSON"))
+        .collect();
+    assert!(!lines.is_empty(), "jsonl must emit event lines");
+    assert_eq!(lines[0]["type"], Value::String("task_started".into()));
+    let envelope_idx = lines.iter().position(|l| l.get("schema_version").is_some());
+    let events: &[Value] = match envelope_idx {
+        // A trailing single-line error envelope is legal after the terminal event.
+        Some(i) => {
+            assert_eq!(lines[i]["status"], Value::String("error".into()));
+            &lines[..i]
+        }
+        None => &lines,
+    };
+    assert_eq!(
+        events.last().expect("at least one event")["type"],
+        Value::String("task_completed".into())
+    );
+    for event in &events[1..events.len() - 1] {
+        let ty = event["type"].as_str().unwrap_or_default();
+        assert!(
+            matches!(ty, "progress" | "diagnostic"),
+            "mid-stream events are progress/diagnostic only, got {event}"
+        );
+    }
+    // Progress counts are real or omitted, never fabricated percentages.
+    for event in events
+        .iter()
+        .filter(|e| e["type"] == Value::String("progress".into()))
+    {
+        assert!(event.get("progress").is_none(), "no percentage field");
+        if event.get("completed").is_some() {
+            assert!(event.get("total").is_some(), "counts come in pairs");
+        }
+    }
+    // The skill reference documents exactly this closed set.
+    let jsonl_ref = skill_read("references/json-output-contract.md");
+    for ty in ["task_started", "progress", "diagnostic", "task_completed"] {
+        assert!(jsonl_ref.contains(ty), "jsonl contract lists `{ty}`");
+    }
+}
+
+// --- SK-024: documented command lines exist on the real binary (§13.1). --------
+
+#[test]
+fn sk024_documented_commands_are_executable() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let class = corpus_class("Minimal");
+    let prj = create_project(home, "doc-check");
+
+    for rel in [
+        "workflows/environment-check.md",
+        "workflows/inspect-input.md",
+        "workflows/decompile-class.md",
+        "workflows/decompile-archive.md",
+        "workflows/analyze-results.md",
+        "workflows/inspect-diagnostics.md",
+        "workflows/export-artifacts.md",
+    ] {
+        let text = skill_read(rel);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut index = 0;
+        while index < lines.len() {
+            let Some(args_line) = lines[index].trim_start().strip_prefix("Arguments:") else {
+                index += 1;
+                continue;
+            };
+            // A command may wrap onto the following indented lines of the same
+            // fenced block; gather the whole token stream before executing.
+            let mut tokens: Vec<String> = args_line
+                .split_whitespace()
+                .filter(|t| !t.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            index += 1;
+            while index < lines.len() {
+                let cont = lines[index].trim_start();
+                // Continuation lines are the wrapped flags/values only.
+                if !(cont.starts_with("--") || cont.starts_with('<')) {
+                    break;
+                }
+                tokens.extend(
+                    cont.split_whitespace()
+                        .filter(|t| !t.starts_with('#'))
+                        .map(str::to_string),
+                );
+                index += 1;
+            }
+            // Resolve placeholders: `<PATH>` runs against the real corpus class;
+            // every other placeholder gets a neutral temp value so the docs are
+            // exercised without touching read-only files or live ids.
+            let mut saw_command = false;
+            let mut args: Vec<String> = tokens
+                .iter()
+                .map(|t| {
+                    if !t.starts_with('<') {
+                        saw_command = true;
+                        return t.clone();
+                    }
+                    let inner = t.trim_matches(|c| c == '<' || c == '>');
+                    let value = inner.split('|').next().unwrap_or(inner);
+                    match value {
+                        "PATH" => class.to_str().unwrap().to_string(),
+                        "NAME" => "doc".to_string(),
+                        "PROJECT_ID" | "ID" => prj.clone(),
+                        "PATH.jar" | "PATH-dir" | "DEST_PATH" | "DEST_DIR" | "DIR" => home
+                            .join(format!("doc-{rel}-{index}"))
+                            .display()
+                            .to_string(),
+                        _ => format!("doc-{value}"),
+                    }
+                })
+                .collect();
+            assert!(saw_command, "{rel}: empty Arguments block at line {index}");
+            // A documented subcommand *alternation* (`<class|jar|directory>`)
+            // is a choice, not a value — take a real member so the command
+            // itself is executed rather than rejected for the wrong reason.
+            if args.get(1).is_some_and(|a| a == "doc-class") {
+                args[1] = "class".to_string();
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let r = classveil(home, &refs);
+            // Exit 2 means the documented command/flag does not exist at all.
+            assert_ne!(
+                r.status, 2,
+                "{rel}: `classveil {refs:?}` rejected by the parser (exit 2): {}",
+                r.stderr
+            );
+        }
+    }
 }

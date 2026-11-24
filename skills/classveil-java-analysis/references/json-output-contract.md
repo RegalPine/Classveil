@@ -40,11 +40,38 @@ Every command — success, partial or error — uses this single shape:
   Task/Result inside are `Partial`.
 - `partial` — the command intentionally signals a partial outcome (e.g.
   `decompile` whose final Task status is Partial). Exit code stays 0 unless
-  `--require-complete` was passed (then 11).
+  `--require-complete` was passed (then 9).
 - `error` — the command failed; `data` is null and `error` is populated.
 
 Pair `status` with the process exit code (see cli-command-reference). Never
 decide success/failure from whether stderr is empty.
+
+## The JSONL event stream (`--output jsonl`)
+
+For long-task commands (`decompile *`, `analyze *`) `--output jsonl` streams
+**one independently valid JSON object per stdout line**. The `type`
+discriminator is a closed set, frozen in
+`docs/engineering/contracts/jsonl-event.schema.json`:
+
+```json
+{"type":"task_started","task_id":"task-01","input":"/path/to/App.jar"}
+{"type":"progress","task_id":"task-01","stage":"decompile","completed":7,"total":12}
+{"type":"diagnostic","code":"DEC-001","severity":"warning","message":"Method recovery incomplete"}
+{"type":"task_completed","task_id":"task-01","status":"Partial","success":false}
+```
+
+Stream rules:
+
+- First line is `task_started`; last event line is `task_completed`; between
+  them only `progress` and `diagnostic` occur.
+- A streamed run emits **no** final envelope — the event lines carry the
+  outcome. On task failure the stream ends with `task_completed` followed by
+  one single-line error envelope; exit code 6.
+- `progress` carries only real runtime counts; unknown fields are omitted,
+  never estimated as percentages.
+- `task_completed.success` mirrors the *task* status, never the process exit
+  code. Non-stream commands under `jsonl` print exactly one compact envelope
+  line (same keys as §The envelope).
 
 ## Four distinct status axes
 
@@ -128,7 +155,10 @@ fabricates one; the message is the shared user-facing text, never a stack trace.
 ## Schema & compatibility
 
 A versioned JSON Schema for the envelope and the key resources lives in
-`schemas/`. Version rules (§13.3):
+`schemas/`; the frozen CLI contract (command tree, exit codes, envelope and
+JSONL schemas) is archived in `docs/engineering/contracts/` —
+`cli-contract-v1.md`, `envelope.schema.json`, `jsonl-event.schema.json`.
+Version rules (§13.3):
 
 - Adding optional fields or commands is backward compatible.
 - Changing a field's type, or the meaning of a status enum, is breaking and

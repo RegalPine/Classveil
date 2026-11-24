@@ -12,7 +12,7 @@ Available on every command (place before or after the subcommand):
 | Flag | Type | Meaning |
 |---|---|---|
 | `--home <DIR>` | path | Classveil data root (SQLite, artifacts, logs). |
-| `--output <human\|json>` | enum | Presentation format; default `human`. Agents use `json`. **This selects format, not a destination.** |
+| `--output <human\|json\|jsonl>` | enum | Presentation format; default `human`. Agents use `json`; `jsonl` streams one JSON object per line for long tasks. **This selects format, not a destination.** |
 | `--quiet` | bool | Reduce non-essential output; never hides the business result. |
 | `--no-color` | bool | Disable ANSI colour in human output. |
 | `--verbose` | bool | Increase operational verbosity (stderr only). |
@@ -26,15 +26,54 @@ Available on every command (place before or after the subcommand):
 | Command | Purpose |
 |---|---|
 | `classveil version` | Build/version info. |
+| `classveil init` | Initialize the local data environment (dirs + schema); idempotent. |
 | `classveil doctor` | Environment & startup health. |
 | `classveil project …` | Projects. |
+| `classveil import …` | Register + validate + scan an input (no decompile). |
 | `classveil input …` | Input inspection & validation. |
+| `classveil inspect <PATH> --project <ID>` | One-shot structure inspection of a class/JAR/directory. |
 | `classveil decompile …` | Submit a decompilation. |
+| `classveil analyze …` | Run the pipeline under a named profile (quick/standard/deep). |
 | `classveil task …` | Task query / cancel / retry. |
 | `classveil result …` | Result query. |
+| `classveil report` | Combined result + diagnostic report (publishes an artifact). |
 | `classveil artifact …` | Artifact browse / verify / export. |
 | `classveil diagnostic …` | Diagnostic query / count / export. |
 | `classveil config …` | Configuration inspect. |
+
+## init
+
+| Command | Arguments | Notes |
+|---|---|---|
+| `init` | — | Returns `data.initialized`, `data.schema_version`, `data.paths`. Bootstrap already performs the same setup; `init` makes it explicit and checkable. |
+
+## import / inspect
+
+| Command | Arguments | Notes |
+|---|---|---|
+| `import class <PATH>` | `--project <ID>` (required) | Register + validate + scan; returns `data.input` and `data.scan`. No task is created. |
+| `import jar <PATH>` | `--project <ID>` (required) | `.jar` / `.zip` archives. |
+| `import directory <PATH>` | `--project <ID>` (required) | Directory of class files. |
+| `inspect <PATH> --project <ID>` | — | Same register-validate-scan chain; input kind is classified from the path shape (`.jar/.zip/.war/.ear` → archive, dir → directory, else class file). |
+
+## analyze
+
+| Command | Arguments |
+|---|---|
+| `analyze class <PATH>` | `--project <ID>` (required) |
+| `analyze jar <PATH>` | `--profile <quick\|standard\|deep>` (default `standard`) |
+| `analyze directory <PATH>` | `--timeout <SECONDS=300>` |
+
+Profile names are a **closed enum** mapped to fixed pipeline options —
+`quick` (quality report only, no source), `standard` (source + report),
+`deep` (adds the bytecode-to-source map). Behaviour equals `decompile`
+under the mapped options. `--output jsonl` streams the task events.
+
+## report
+
+| Command | Arguments | Notes |
+|---|---|---|
+| `report` | `--project <ID>` \| `--task <ID>` `--output-file <PATH>` | `--task` wins over `--project` (latest task). Refuses a still-Running task. Returns `data.task`, `data.result`, `data.diagnostic_counts`, `data.artifacts`, `data.report_artifact`; `--output-file` materializes the published report. |
 
 ## project
 
@@ -68,10 +107,12 @@ Available on every command (place before or after the subcommand):
 
 Shared flags apply to all three. Behaviour: register → validate → submit a Task
 → wait (bounded by `--timeout`) for the terminal state → read the Result. On
-timeout it fails with exit code 5 (`CV-APP-OPS-003`), never a fake success.
-`--require-complete` turns any Partial outcome into exit code 11 while still
+timeout it fails with exit code 6 (`CV-APP-OPS-003`), never a fake success.
+`--require-complete` turns any Partial outcome into exit code 9 while still
 returning the real data. `data` carries `task`, `result`, `exported_dir`,
-`exported_count`.
+`exported_count`. With `--output jsonl` the command instead streams
+`task_started` / `progress` / `diagnostic` / `task_completed` lines and emits
+no final envelope.
 
 ## task
 
@@ -118,23 +159,25 @@ returning the real data. `data` carries `task`, `result`, `exported_dir`,
 
 ## Exit codes
 
-Published contract; stable across releases (§15.3). Always pair the exit code
-with the stdout `status`.
+Published contract, frozen by M6-WF-04
+(`docs/engineering/contracts/cli-contract-v1.md` §5); stable across releases
+(§15.3). Always pair the exit code with the stdout `status`.
 
 | Code | Name | Trigger |
 |---|---|---|
 | 0 | Success | Command succeeded (or partial outcome the user accepts without `--require-complete`). |
-| 1 | General Error | NotFound / Conflict / Runtime / OperationFailed / PortFailed. |
-| 2 | Invalid Arguments | Validation error; clap parse failure. |
-| 3 | Configuration Error | Bootstrap `CV-…-CFG…`. |
-| 4 | Input Error | Domain error; input path missing (`CV-APP-NOT-001`). |
-| 5 | Task Failed | Terminal Failed; Engine; TimedOut. |
-| 6 | Task Cancelled | Cancelled. |
+| 1 | General Error | Conflict / OperationFailed / PortFailed; still-Running `report`. |
+| 2 | Invalid Arguments | clap parse failure; unknown enum values (profile, severity, export format). |
+| 3 | Input Error | Domain error; input path missing (`CV-APP-NOT-001`). |
+| 4 | Configuration Error | Bootstrap `CV-…-CFG…`. |
+| 5 | Storage Error | Storage / artifact export / verify / write failure. |
+| 6 | Analysis Error | Terminal Failed; Engine; TimedOut. |
 | 7 | Resource Limit | ResourceLimited. |
-| 8 | Artifact Error | Storage / artifact export / verify / write failure. |
-| 9 | Data Integrity | Repository (persistence / integrity). |
-| 10 | Internal Error | Internal; non-CFG bootstrap error. |
-| 11 | Partial (require-complete) | `--require-complete` set and outcome was Partial. |
+| 8 | Cancelled | Task reached the terminal `Cancelled` state. |
+| 9 | Partial (require-complete) | `--require-complete` set and outcome was Partial. |
+| 10 | Not Found | project/task/result/artifact/diagnostic lookup miss (`CV-APP-NOT-001`). |
+| 11 | Data Integrity | Repository (persistence / integrity). |
+| 12 | Internal Error | Internal; non-CFG bootstrap error. |
 
 ## Error object
 
