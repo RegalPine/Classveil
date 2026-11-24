@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artifact;
 pub mod assembly;
 pub mod bootstrap;
 pub mod cancellation;
@@ -22,6 +23,17 @@ pub mod result;
 pub mod services;
 pub mod task;
 
+pub use artifact::{
+    Artifact, ArtifactApplicationService, ArtifactAvailability, ArtifactFormat,
+    ArtifactLifecycleRepository, ArtifactPublicationRepository, ArtifactQuery,
+    ArtifactReferenceCheck, ArtifactReferenceResolver, ArtifactStatus, ArtifactStorage,
+    ArtifactStorageRef, ArtifactType, ArtifactWriter, CreateArtifactRequest,
+    DefaultArtifactApplicationService, DisplayName, IntegrityStatus, IntegrityVerificationResult,
+    MemoryArtifactLifecycleRepository, MemoryArtifactPublicationRepository,
+    MemoryArtifactReferenceCheck, MemoryArtifactStorage, PublicationRecord, PublicationStatus,
+    PublishArtifactRequest, RecoveryReport, ResolvedArtifact, RetentionPolicy, TransitionError,
+    check_transition, reference_for, sha256_hex,
+};
 pub use assembly::{ApplicationServices, ServiceDependencies};
 pub use bootstrap::{
     ApplicationConfig, ApplicationLifecycle, ApplicationMode, ApplicationPaths, ApplicationState,

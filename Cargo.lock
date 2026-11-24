@@ -61,6 +61,7 @@ dependencies = [
  "classveil-domain",
  "classveil-engine",
  "serde",
+ "sha2",
  "tempfile",
  "thiserror",
  "toml",

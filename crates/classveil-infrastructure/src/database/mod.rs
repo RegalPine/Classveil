@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 /// Current schema version applied by this build.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Database adapter failures.
 #[derive(Debug, Error)]
@@ -292,6 +292,69 @@ impl DatabasePort for SqliteDatabase {
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     rusqlite::params![3, "result-management"],
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+        }
+
+        if current < 4 {
+            // Migration v4 (JRX-M5-WF-107 §11.1, §11.3): artifact metadata +
+            // publication bookkeeping. `artifacts` records the lifecycle row
+            // (Pending/Staging/…/Available/Failed/Deleted/Corrupted) plus the
+            // opaque `storage_ref`; `artifact_publications` is the idempotency
+            // ledger so retries against the same `PublicationId` never create
+            // a second physical file (§11.3, ART-012).
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS artifacts (
+                         id             TEXT PRIMARY KEY,
+                         task_id        TEXT NOT NULL,
+                         artifact_type  TEXT NOT NULL,
+                         role           TEXT NOT NULL,
+                         format         TEXT NOT NULL,
+                         display_name   TEXT NOT NULL,
+                         status         TEXT NOT NULL,
+                         content_hash   TEXT,
+                         size_bytes     INTEGER,
+                         storage_ref    TEXT,
+                         publication_id TEXT,
+                         created_at     INTEGER NOT NULL,
+                         published_at   INTEGER,
+                         version        INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_artifact_task_created
+                         ON artifacts (task_id, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_artifact_task_type
+                         ON artifacts (task_id, artifact_type);
+                     CREATE INDEX IF NOT EXISTS idx_artifact_task_status
+                         ON artifacts (task_id, status);
+                     CREATE INDEX IF NOT EXISTS idx_artifact_content_hash
+                         ON artifacts (content_hash);
+                     CREATE TABLE IF NOT EXISTS artifact_publications (
+                         id          TEXT PRIMARY KEY,
+                         artifact_id TEXT NOT NULL,
+                         status      TEXT NOT NULL,
+                         staging_ref TEXT,
+                         target_ref  TEXT,
+                         attempt     INTEGER NOT NULL,
+                         last_error  TEXT,
+                         updated_at  INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_publication_status
+                         ON artifact_publications (status);
+                     CREATE INDEX IF NOT EXISTS idx_publication_artifact
+                         ON artifact_publications (artifact_id);",
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    rusqlite::params![4, "artifact-integration"],
                 )
                 .map_err(|source| ApplicationError::PortFailed {
                     operation: "database.migrate".into(),

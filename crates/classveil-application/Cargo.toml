@@ -12,6 +12,7 @@ classveil-engine.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

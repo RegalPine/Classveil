@@ -33,7 +33,10 @@ use classveil_platform::{
 };
 use thiserror::Error;
 
-use crate::artifact::FileArtifactStorage;
+use crate::artifact::{
+    FileArtifactStorage, SqliteArtifactLifecycleRepository, SqliteArtifactPublicationRepository,
+    SqliteArtifactReferenceCheck,
+};
 use crate::database::{DatabaseError, SqliteDatabase};
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
@@ -241,6 +244,21 @@ impl ApplicationBootstrap {
         artifacts
             .prepare()
             .map_err(BootstrapError::ArtifactStorage)?;
+        // WF-107 SQLite adapters: lifecycle rows, publication ledger and the
+        // reference-check consulted before physical delete. They share the
+        // same `SqliteDatabase` handle as the rest of the persistence layer.
+        let artifact_lifecycle: Arc<dyn classveil_application::ArtifactLifecycleRepository> =
+            Arc::new(SqliteArtifactLifecycleRepository::new(Arc::clone(
+                &database,
+            )));
+        let artifact_publications: Arc<dyn classveil_application::ArtifactPublicationRepository> =
+            Arc::new(SqliteArtifactPublicationRepository::new(Arc::clone(
+                &database,
+            )));
+        let artifact_references: Arc<dyn classveil_application::ArtifactReferenceCheck> =
+            Arc::new(SqliteArtifactReferenceCheck::new(Arc::clone(&database)));
+        let artifact_storage_adapter: Arc<dyn classveil_application::ArtifactStorage> =
+            Arc::clone(&artifacts) as Arc<dyn classveil_application::ArtifactStorage>;
 
         // 7. Initialize the task and pipeline runtimes.
         let task_runtime = Arc::new(TaskRuntime::new(config.runtime.max_concurrent_tasks));
@@ -275,6 +293,7 @@ impl ApplicationBootstrap {
             artifact_writer,
             cancellation.clone(),
         ));
+        let id_generator = Arc::new(IdGenerator::new());
         let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
             projects: Arc::new(MemoryProjectRepository::default()),
             inputs: Arc::new(MemoryInputRepository::default()),
@@ -285,7 +304,9 @@ impl ApplicationBootstrap {
             configuration: Arc::new(MemoryConfigurationRepository::new(config.clone())),
             artifact_storage,
             clock: Arc::new(SystemClock),
-            ids: Arc::new(IdGenerator::new()),
+            ids: Arc::clone(&id_generator)
+                as Arc<dyn classveil_application::ports::IdGeneratorPort>,
+            ids_concrete: Arc::clone(&id_generator),
             queue,
             pipeline,
             scanner,
@@ -294,6 +315,10 @@ impl ApplicationBootstrap {
             result_queries: Arc::clone(&result_store)
                 as Arc<dyn classveil_application::result::ResultQueryRepository>,
             cancellation,
+            artifact_lifecycle,
+            artifact_publications,
+            artifact_storage_adapter,
+            artifact_references,
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {

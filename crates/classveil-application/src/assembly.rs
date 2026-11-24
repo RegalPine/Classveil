@@ -7,7 +7,12 @@
 
 use std::sync::Arc;
 
+use crate::artifact::{
+    ArtifactApplicationService, ArtifactLifecycleRepository, ArtifactPublicationRepository,
+    ArtifactReferenceCheck, ArtifactStorage, DefaultArtifactApplicationService,
+};
 use crate::cancellation::CancellationRegistry;
+use crate::common::IdGenerator;
 use crate::input::InputScannerPort;
 use crate::ports::{ClockPort, IdGeneratorPort, PipelineExecutionPort, TaskQueuePort};
 use crate::repo::{
@@ -46,6 +51,9 @@ pub struct ApplicationServices {
     /// Structured Task/Class/Method result queries and publication
     /// (JRX-M5-WF-106 §15).
     pub result_rich: Arc<dyn ResultApplicationService>,
+    /// Artifact lifecycle, integrity and publication
+    /// (JRX-M5-WF-107 §12).
+    pub artifact_application: Arc<dyn ArtifactApplicationService>,
 }
 
 /// Every port the services need, supplied by the composition root (§16.2).
@@ -83,6 +91,17 @@ pub struct ServiceDependencies {
     /// In-flight cancellation registry shared with the pipeline adapter
     /// (JRX-M5-WF-105 §14).
     pub cancellation: CancellationRegistry,
+    /// Artifact lifecycle persistence (JRX-M5-WF-107 §11.1).
+    pub artifact_lifecycle: Arc<dyn ArtifactLifecycleRepository>,
+    /// Artifact publication idempotency ledger (JRX-M5-WF-107 §11.3).
+    pub artifact_publications: Arc<dyn ArtifactPublicationRepository>,
+    /// Filesystem-backed artifact storage (JRX-M5-WF-107 §6.1).
+    pub artifact_storage_adapter: Arc<dyn ArtifactStorage>,
+    /// Reference check consulted before delete (JRX-M5-WF-107 §15.2).
+    pub artifact_references: Arc<dyn ArtifactReferenceCheck>,
+    /// Concrete id generator (not just the port trait) required by the
+    /// artifact service to mint `PublicationId`s.
+    pub ids_concrete: Arc<IdGenerator>,
 }
 
 impl ApplicationServices {
@@ -139,6 +158,15 @@ impl ApplicationServices {
         let configuration: Arc<dyn ConfigurationService> = Arc::new(ConfigurationServiceImpl::new(
             Arc::clone(&dependencies.configuration),
         ));
+        let artifact_application: Arc<dyn ArtifactApplicationService> =
+            Arc::new(DefaultArtifactApplicationService::new(
+                Arc::clone(&dependencies.artifact_lifecycle),
+                Arc::clone(&dependencies.artifact_publications),
+                Arc::clone(&dependencies.artifact_storage_adapter),
+                Arc::clone(&dependencies.artifact_references),
+                Arc::clone(&dependencies.ids_concrete),
+                Arc::clone(&dependencies.clock),
+            ));
 
         Self {
             project,
@@ -150,6 +178,7 @@ impl ApplicationServices {
             diagnostics,
             configuration,
             result_rich: rich_service,
+            artifact_application,
         }
     }
 }

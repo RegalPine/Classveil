@@ -288,6 +288,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-PIPE-004 | PlanError::Empty | Pipeline Definition 未声明任何 Stage |
 | CV-APP-TASK-001 | TaskTransitionError | 非法任务状态转换（状态机拒绝） |
 | CV-APP-RSLT-001 | ResultMappingError::Invalid | PipelineResult→TaskResultSnapshot 映射失败（缺少可恢复身份或空类结果被伪装为成功，拒绝伪造完整结果） |
+| CV-APP-ART-001 | TransitionError | Artifact 非法生命周期转换（§4.2 状态图拒绝，如 Available→Staging） |
 | CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
 | CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
 | CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |
@@ -308,6 +309,12 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-DB-001 | DatabaseError::Open | SQLite 打开/初始化失败 |
 | CV-INF-DB-002 | DatabaseError::Migrate | 数据库迁移失败 |
 | CV-INF-ART-001 | ArtifactError::Prepare | Artifact 存储布局创建失败 |
+| CV-INF-ART-002 | ArtifactError::Io | Artifact staging/objects 文件 I/O 失败（write/flush/open/rename） |
+| CV-INF-ART-003 | ArtifactError::StagingMissing | Publish 时 staging 文件不存在（提前崩溃或 abort） |
+| CV-INF-ART-004 | ArtifactError::Rename | Artifact atomic rename 失败或 storage_ref 越界 |
+| CV-INF-ART-005 | SqliteArtifactError::VersionConflict | Artifact 乐观锁失败（version 已被向前推进） |
+| CV-INF-ART-006 | SqliteArtifactError::Decode | Artifact 枚举/JSON 列解码失败 |
+| CV-INF-ART-007 | SqliteArtifactError::Missing | Artifact 行在 update 时已丢失 |
 | CV-INF-RUN-001 | RuntimeError::NotRunning | 任务运行时未启动/已关闭 |
 | CV-INF-TASK-001 | TaskError::Encode | 任务字段 JSON 编码失败（写持久化） |
 | CV-INF-TASK-002 | TaskError::Decode | 任务字段 JSON/枚举解码失败（读持久化） |

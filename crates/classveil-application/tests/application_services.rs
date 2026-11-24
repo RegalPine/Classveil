@@ -226,6 +226,17 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
         result_queries: Arc::clone(&rich)
             as Arc<dyn classveil_application::result::ResultQueryRepository>,
         cancellation: classveil_application::CancellationRegistry::new(),
+        artifact_lifecycle: Arc::new(
+            classveil_application::MemoryArtifactLifecycleRepository::default(),
+        ),
+        artifact_publications: Arc::new(
+            classveil_application::MemoryArtifactPublicationRepository::default(),
+        ),
+        artifact_storage_adapter: Arc::new(classveil_application::MemoryArtifactStorage::default()),
+        artifact_references: Arc::new(
+            classveil_application::MemoryArtifactReferenceCheck::default(),
+        ),
+        ids_concrete: Arc::new(IdGenerator::with_nonce(0xabcd)),
     }));
     Harness {
         services,

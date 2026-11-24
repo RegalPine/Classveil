@@ -18,7 +18,10 @@ pub mod result;
 pub mod runtime;
 pub mod task;
 
-pub use artifact::{ArtifactError, FileArtifactStorage};
+pub use artifact::{
+    ArtifactError, FileArtifactStorage, SqliteArtifactError, SqliteArtifactLifecycleRepository,
+    SqliteArtifactPublicationRepository, SqliteArtifactReferenceCheck,
+};
 pub use bootstrap::{ApplicationBootstrap, ApplicationContext, BootstrapError};
 pub use build_info::{BuildInfo, build_info};
 pub use database::{DatabaseError, SqliteDatabase};
