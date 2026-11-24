@@ -38,6 +38,7 @@ use crate::artifact::{
     SqliteArtifactReferenceCheck,
 };
 use crate::database::{DatabaseError, SqliteDatabase};
+use crate::diagnostics::SqliteDiagnosticRepository;
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
 use crate::result::SqliteResultRepository;
@@ -319,6 +320,7 @@ impl ApplicationBootstrap {
             artifact_publications,
             artifact_storage_adapter,
             artifact_references,
+            diagnostics_rich: Arc::new(SqliteDiagnosticRepository::new(Arc::clone(&database))),
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());
         if !lifecycle.mark_ready() {

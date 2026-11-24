@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 /// Current schema version applied by this build.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Database adapter failures.
 #[derive(Debug, Error)]
@@ -355,6 +355,78 @@ impl DatabasePort for SqliteDatabase {
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     rusqlite::params![4, "artifact-integration"],
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+        }
+
+        if current < 5 {
+            // Migration v5 (JRX-M5-WF-108 §12.2, §12.3): unified diagnostics.
+            // The context is denormalized into queryable columns (§12.3 warns
+            // against leaning on JSON blobs for high-frequency Task/Class/
+            // Method/Stage lookups); `diagnostic_links` records the same
+            // associations as first-class rows for aggregation without a full
+            // scan. Location and evidence stay JSON — they are opaque payloads
+            // never used as filter keys.
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS diagnostics (
+                         id                TEXT PRIMARY KEY,
+                         code              TEXT NOT NULL,
+                         category          TEXT NOT NULL,
+                         severity          TEXT NOT NULL,
+                         status            TEXT NOT NULL,
+                         title             TEXT NOT NULL,
+                         message           TEXT NOT NULL,
+                         source            TEXT NOT NULL,
+                         component_version TEXT NOT NULL,
+                         rule_version      TEXT NOT NULL,
+                         task_id           TEXT,
+                         result_id         TEXT,
+                         class_id          TEXT,
+                         method_id         TEXT,
+                         stage_id          TEXT,
+                         artifact_id       TEXT,
+                         correlation_id    TEXT,
+                         location_json     TEXT,
+                         evidence_json     TEXT NOT NULL,
+                         fingerprint       TEXT NOT NULL,
+                         created_at        INTEGER NOT NULL,
+                         version           INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_diag_code_created
+                         ON diagnostics (code, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_diag_severity_created
+                         ON diagnostics (severity, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_diag_category_created
+                         ON diagnostics (category, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_diag_status_created
+                         ON diagnostics (status, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_diag_task_created
+                         ON diagnostics (task_id, created_at);
+                     CREATE INDEX IF NOT EXISTS idx_diag_fingerprint
+                         ON diagnostics (fingerprint);
+                     CREATE TABLE IF NOT EXISTS diagnostic_links (
+                         diagnostic_id TEXT NOT NULL,
+                         owner_type    TEXT NOT NULL,
+                         owner_id      TEXT NOT NULL,
+                         relation_type TEXT NOT NULL,
+                         created_at    INTEGER NOT NULL,
+                         PRIMARY KEY (diagnostic_id, owner_type, owner_id, relation_type)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_diaglinks_owner
+                         ON diagnostic_links (owner_type, owner_id);",
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    rusqlite::params![5, "diagnostics-integration"],
                 )
                 .map_err(|source| ApplicationError::PortFailed {
                     operation: "database.migrate".into(),

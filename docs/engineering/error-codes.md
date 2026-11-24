@@ -289,6 +289,8 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-TASK-001 | TaskTransitionError | 非法任务状态转换（状态机拒绝） |
 | CV-APP-RSLT-001 | ResultMappingError::Invalid | PipelineResult→TaskResultSnapshot 映射失败（缺少可恢复身份或空类结果被伪装为成功，拒绝伪造完整结果） |
 | CV-APP-ART-001 | TransitionError | Artifact 非法生命周期转换（§4.2 状态图拒绝，如 Available→Staging） |
+| CV-APP-DIA-001 | ApplicationError::Validation（diagnostics normalize） | Diagnostic message 为空被拒绝写入（§15.2，不伪造可用诊断） |
+| CV-APP-DIA-002 | ApplicationError::Validation（DisplayName） | Diagnostic 报告导出显示名非法（§17.2） |
 | CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
 | CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
 | CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |
@@ -315,6 +317,8 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-ART-005 | SqliteArtifactError::VersionConflict | Artifact 乐观锁失败（version 已被向前推进） |
 | CV-INF-ART-006 | SqliteArtifactError::Decode | Artifact 枚举/JSON 列解码失败 |
 | CV-INF-ART-007 | SqliteArtifactError::Missing | Artifact 行在 update 时已丢失 |
+| CV-INF-DIA-002 | SqliteDiagnosticError::VersionConflict | Diagnostic 状态更新乐观锁失败（§12.1，version 已被向前推进） |
+| CV-INF-DIA-003 | SqliteDiagnosticError::Decode | Diagnostic 枚举/JSON 列（severity/category/status/source/location/evidence）解码失败 |
 | CV-INF-RUN-001 | RuntimeError::NotRunning | 任务运行时未启动/已关闭 |
 | CV-INF-TASK-001 | TaskError::Encode | 任务字段 JSON 编码失败（写持久化） |
 | CV-INF-TASK-002 | TaskError::Decode | 任务字段 JSON/枚举解码失败（读持久化） |

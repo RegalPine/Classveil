@@ -13,6 +13,10 @@ use crate::artifact::{
 };
 use crate::cancellation::CancellationRegistry;
 use crate::common::IdGenerator;
+use crate::diagnostics::{
+    DefaultDiagnosticApplicationService, DiagnosticCodeRegistry,
+    DiagnosticRepository as UnifiedDiagnosticRepository, DiagnosticsApplicationService,
+};
 use crate::input::InputScannerPort;
 use crate::ports::{ClockPort, IdGeneratorPort, PipelineExecutionPort, TaskQueuePort};
 use crate::repo::{
@@ -54,6 +58,9 @@ pub struct ApplicationServices {
     /// Artifact lifecycle, integrity and publication
     /// (JRX-M5-WF-107 §12).
     pub artifact_application: Arc<dyn ArtifactApplicationService>,
+    /// Unified diagnostic ingest/query/count/export
+    /// (JRX-M5-WF-108 §15).
+    pub diagnostics_application: Arc<dyn DiagnosticsApplicationService>,
 }
 
 /// Every port the services need, supplied by the composition root (§16.2).
@@ -102,6 +109,8 @@ pub struct ServiceDependencies {
     /// Concrete id generator (not just the port trait) required by the
     /// artifact service to mint `PublicationId`s.
     pub ids_concrete: Arc<IdGenerator>,
+    /// Unified diagnostic persistence (JRX-M5-WF-108 §12.1).
+    pub diagnostics_rich: Arc<dyn UnifiedDiagnosticRepository>,
 }
 
 impl ApplicationServices {
@@ -167,6 +176,17 @@ impl ApplicationServices {
                 Arc::clone(&dependencies.ids_concrete),
                 Arc::clone(&dependencies.clock),
             ));
+        // The unified diagnostics service reuses the WF-107 artifact service
+        // so a diagnostic report export lands as a first-class publication
+        // (§17); the standard code registry backfills titles (§11).
+        let diagnostics_application: Arc<dyn DiagnosticsApplicationService> =
+            Arc::new(DefaultDiagnosticApplicationService::new(
+                Arc::clone(&dependencies.diagnostics_rich),
+                DiagnosticCodeRegistry::standard(),
+                Arc::clone(&artifact_application),
+                Arc::clone(&dependencies.ids_concrete),
+                Arc::clone(&dependencies.clock),
+            ));
 
         Self {
             project,
@@ -179,6 +199,7 @@ impl ApplicationServices {
             configuration,
             result_rich: rich_service,
             artifact_application,
+            diagnostics_application,
         }
     }
 }

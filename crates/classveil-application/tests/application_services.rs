@@ -237,6 +237,7 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
             classveil_application::MemoryArtifactReferenceCheck::default(),
         ),
         ids_concrete: Arc::new(IdGenerator::with_nonce(0xabcd)),
+        diagnostics_rich: classveil_application::diagnostics::MemoryDiagnosticRepository::new(),
     }));
     Harness {
         services,

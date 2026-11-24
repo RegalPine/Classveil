@@ -11,6 +11,7 @@ pub mod artifact;
 pub mod bootstrap;
 pub mod build_info;
 pub mod database;
+pub mod diagnostics;
 pub mod error;
 pub mod input;
 pub mod logging;
@@ -25,6 +26,7 @@ pub use artifact::{
 pub use bootstrap::{ApplicationBootstrap, ApplicationContext, BootstrapError};
 pub use build_info::{BuildInfo, build_info};
 pub use database::{DatabaseError, SqliteDatabase};
+pub use diagnostics::{SqliteDiagnosticError, SqliteDiagnosticRepository};
 pub use error::InfrastructureError;
 pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};

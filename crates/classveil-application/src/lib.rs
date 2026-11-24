@@ -11,6 +11,7 @@ pub mod assembly;
 pub mod bootstrap;
 pub mod cancellation;
 pub mod common;
+pub mod diagnostics;
 pub mod dto;
 pub mod error;
 pub mod input;
@@ -44,6 +45,17 @@ pub use common::{
     ArtifactId, ArtifactKind, DiagnosticId, DiagnosticSeverity, IdGenerator, InputId,
     InputSourceKind, InputStatus, Page, PageRequest, PartialGenerationPolicy, ProjectId, ResultId,
     ResultStatus, TaskId, TaskStatus, Timestamp,
+};
+pub use diagnostics::{
+    DefaultDiagnosticApplicationService, Diagnostic, DiagnosticCategory, DiagnosticCode,
+    DiagnosticCodeDefinition, DiagnosticCodeRegistry, DiagnosticContext, DiagnosticCounts,
+    DiagnosticEvidence, DiagnosticExportFormat, DiagnosticExportRequest, DiagnosticFilter,
+    DiagnosticIngestRequest, DiagnosticIngestResult, DiagnosticLocation, DiagnosticOrigin,
+    DiagnosticPage, DiagnosticQuery, DiagnosticRepository, DiagnosticSort, DiagnosticSource,
+    DiagnosticStatus, DiagnosticsApplicationService, EvidenceConfidence, EvidenceType,
+    MemoryDiagnosticRepository, RULE_VERSION, SourceSpan, UpdateDiagnosticStatusRequest,
+    category_for_source, from_engine_class_diagnostic, matches_filter, normalize, render_report,
+    sort_diagnostics,
 };
 pub use error::{ApplicationError, ErrorContext, UserFacingError};
 pub use pipeline::{
