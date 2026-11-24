@@ -1081,7 +1081,12 @@ pub fn assemble_declarations(class_file: &ClassFile) -> DeclarationFacts {
     }
 
     let signature = signature_facts(class_file, &class_file.attributes, &mut diagnostics);
-    let (package_name, simple_name) = split_binary_name(&internal_name);
+    let (package_name, binary_tail) = split_binary_name(&internal_name);
+    // javac encodes a local class as `Outer$1Name` and an anonymous class as
+    // `Outer$1`, so the binary tail is a JVM identity rather than a Java simple
+    // name. The class file records the source-level name in `InnerClasses`
+    // whenever one exists, and evidence outranks derivation (§5.3, JVMS §4.7.8).
+    let simple_name = declared_inner_name(class_file).unwrap_or(binary_tail);
     let superclass = match &super_name {
         // `java/lang/Object` is implicit in source, interfaces have none.
         Some(name) if name != "java/lang/Object" && !class_file.access_flags.is_interface() => {
@@ -2072,6 +2077,29 @@ fn formal_type_parameter_ids(
                 .unwrap_or_else(|| SemanticIdBuilder::type_id(context, name))
         })
         .collect()
+}
+
+/// The source-level simple name this class file claims for itself in its own
+/// `InnerClasses` attribute.
+///
+/// Local classes carry a numeric javac discriminator in the binary name
+/// (`Outer$1Local`) while the attribute records the declared name (`Local`), and
+/// anonymous classes have no name in either place, which is why the caller keeps
+/// the binary tail as the fallback (JVMS §4.7.8).
+fn declared_inner_name(class_file: &ClassFile) -> Option<String> {
+    let entries = known_attributes(&class_file.attributes).find_map(|known| match known {
+        KnownAttribute::InnerClasses(classes) => Some(classes),
+        _ => None,
+    })?;
+    entries.classes.iter().find_map(|entry| {
+        if entry.inner_class_info_index != class_file.this_class {
+            return None;
+        }
+        entry
+            .inner_name_index
+            .and_then(|index| class_file.constant_pool.utf8(index))
+            .map(str::to_string)
+    })
 }
 
 /// Collects the nested-type entities proven by `InnerClasses`.

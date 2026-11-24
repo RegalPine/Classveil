@@ -13,10 +13,13 @@ the resolved environment honestly. (M6-WF-05, JRX-TECH-014 §4.2)
    Arguments:  version  --output  json
    ```
 
-   Read `data.product_version`, `data.target`, `data.rustc_version`,
-   `data.git_commit`. Compare `product_version` against the front-matter
+   Read `data.product_version`, `data.component`, `data.build_identifier`,
+   `data.target`, `data.rustc_version`, `data.git_commit`, `data.channel`.
+   Compare `product_version` against the front-matter
    `min_cli_version` / `recommended_cli_version`. If incompatible, **stop** and
-   tell the user why — never guess behaviour for an unknown version.
+   tell the user why — never guess behaviour for an unknown version. Quote
+   `build_identifier` in any reported problem so the exact build is traceable
+   (JRX-TECH-018 §3.4).
 
 2. Initialize (or re-confirm) the local data environment. `init` is
    idempotent: bootstrap already creates directories and migrates the schema;
@@ -58,8 +61,9 @@ the resolved environment honestly. (M6-WF-05, JRX-TECH-014 §4.2)
    `logs`. If the user asked for a non-default data root, every step above must
    have carried `--home <DIR>` — re-run with it rather than mixing roots.
 
-5. Summarise for the user: CLI version + target, schema version, data root,
-   health, and any mismatch between `--home` and the paths actually resolved.
+5. Summarise for the user: CLI version + build identifier + target, schema
+   version, data root, health, and any mismatch between `--home` and the paths
+   actually resolved.
 
 ## Decision
 

@@ -28,11 +28,11 @@ fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match raw.first().map(String::as_str) {
         Some("--version") => {
-            println!("{}", classveil_infrastructure::build_info().to_display());
+            println!("{}", build_info().to_display());
             return ExitCode::SUCCESS;
         }
         Some("--version-json") => {
-            println!("{}", classveil_infrastructure::build_info().to_json());
+            println!("{}", build_info().to_json());
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -81,10 +81,16 @@ fn main() -> ExitCode {
 
 /// Runs the context-free `version` command (§4.3 lightweight mode).
 fn run_without_context(cli: &Cli, label: &str, request_id: &str) -> ExitCode {
-    let info = classveil_infrastructure::build_info();
+    let info = build_info();
     let out = output::CommandOutput::success(output::to_data(&info), info.to_display());
     output::emit(cli.output, label, request_id, &out);
     code(out.exit_code)
+}
+
+/// The shared build metadata, labelled as the CLI component (JRX-TECH-018 §3.4).
+pub(crate) fn build_info() -> classveil_infrastructure::build_info::BuildInfo {
+    classveil_infrastructure::build_info()
+        .with_component("classveil-cli", env!("CARGO_PKG_VERSION"))
 }
 
 /// Maps a resolved CLI exit code onto the process exit code.

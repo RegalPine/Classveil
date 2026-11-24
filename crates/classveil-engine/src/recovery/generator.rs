@@ -433,7 +433,9 @@ impl<'a> Generator<'a> {
             return;
         };
         let start = self.writer.begin();
-        self.writer.line(&format_modifiers(&decl.modifiers));
+        self.render_annotations(&decl.annotations);
+        // 修饰符必须前缀声明头；独立成行会产出 `public\nclass X {` 这样的非 Java 文本。
+        let modifiers = format_modifiers(&decl.modifiers);
         let head = match decl.class_kind {
             JavaClassKind::Interface => format!("interface {}", decl.name),
             JavaClassKind::Annotation => format!("@interface {}", decl.name),
@@ -472,7 +474,8 @@ impl<'a> Generator<'a> {
                 .collect();
             implements = format!(" extends {}", list.join(", "));
         }
-        self.writer.line(&format!("{head}{extends}{implements} {{"));
+        self.writer
+            .line(&format!("{modifiers}{head}{extends}{implements} {{"));
         self.writer.indentation += 1;
         for member in &decl.members {
             self.render_member(*member);
@@ -503,6 +506,7 @@ impl<'a> Generator<'a> {
 
     fn render_field(&mut self, id: AstNodeId, field: &FieldPayload) {
         let start = self.writer.begin();
+        self.render_annotations(&field.annotations);
         let ty = self.render_type_inline(field.declared_type);
         let init = field
             .initializer
@@ -521,6 +525,7 @@ impl<'a> Generator<'a> {
 
     fn render_method(&mut self, id: AstNodeId, method: &MethodPayload, is_constructor: bool) {
         let start = self.writer.begin();
+        self.render_annotations(&method.annotations);
         let params: Vec<String> = method
             .parameters
             .iter()
@@ -685,8 +690,7 @@ impl<'a> Generator<'a> {
             }
             AstNodeKind::Loop(loop_payload) => self.loop_text(loop_payload),
             AstNodeKind::Break { label } => format!(
-                "{}break{};",
-                self.indent_str(),
+                "break{};",
                 label.as_ref().map(|l| format!(" {l}")).unwrap_or_default()
             ),
             AstNodeKind::Continue { label } => format!(
@@ -865,6 +869,13 @@ impl<'a> Generator<'a> {
 
     /// 把一个块节点渲染成 `{ ... }` 文本。
     fn block_of(&mut self, id: AstNodeId) -> String {
+        // `finally` 包装节点渲染其内部块（M4-008 §13）。
+        if let Some(inner) = self.ast.node(id).and_then(|n| match &n.kind {
+            AstNodeKind::Finally(block) => Some(*block),
+            _ => None,
+        }) {
+            return self.block_of(inner);
+        }
         let Some(node) = self.ast.node(id) else {
             return "{ }".to_string();
         };
@@ -887,6 +898,14 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 注解逐行前缀输出（M4-008 §7）：已建模的注解不得静默丢弃（ADR-087）。
+    fn render_annotations(&mut self, annotations: &[AstNodeId]) {
+        for annotation in annotations {
+            let text = self.render_expression(*annotation);
+            self.writer.line(&text);
+        }
+    }
+
     fn indent_str(&self) -> String {
         " ".repeat(self.writer.indentation * self.writer.indent_width)
     }
@@ -906,6 +925,52 @@ impl<'a> Generator<'a> {
             AstNodeKind::PrimitiveType(text)
             | AstNodeKind::NamedType(text)
             | AstNodeKind::TypeVariable(text) => text.clone(),
+            AstNodeKind::ArrayType {
+                element,
+                dimensions,
+            } => {
+                let base = self.render_type_inline(*element);
+                format!("{base}{}", "[]".repeat(*dimensions as usize))
+            }
+            AstNodeKind::GenericType { raw, arguments } => {
+                let args: Vec<String> = arguments
+                    .iter()
+                    .map(|a| self.render_type_inline(*a))
+                    .collect();
+                if args.is_empty() {
+                    raw.clone()
+                } else {
+                    format!("{raw}<{}>", args.join(", "))
+                }
+            }
+            AstNodeKind::Wildcard { bound, super_bound } => match bound {
+                Some(id) => {
+                    let bound = self.render_type_inline(*id);
+                    let keyword = if *super_bound { "super" } else { "extends" };
+                    format!("? {keyword} {bound}")
+                }
+                None => "?".to_string(),
+            },
+            AstNodeKind::UnionType(children) => {
+                let parts: Vec<String> = children
+                    .iter()
+                    .map(|c| self.render_type_inline(*c))
+                    .collect();
+                parts.join(" | ")
+            }
+            AstNodeKind::Annotation(annotation) => {
+                let name = self.render_type_inline(annotation.annotation_type);
+                if annotation.values.is_empty() {
+                    format!("@{name}")
+                } else {
+                    let items: Vec<String> = annotation
+                        .values
+                        .iter()
+                        .map(|(key, value)| format!("{key} = {}", self.render_expression(*value)))
+                        .collect();
+                    format!("@{name}({})", items.join(", "))
+                }
+            }
             AstNodeKind::UnknownType => "/*?*/".to_string(),
             AstNodeKind::FieldAccess {
                 receiver,
@@ -1212,6 +1277,17 @@ pub fn generate_source(
                     generator.writer.line(&format!("package {package};"));
                     generator.writer.newline();
                 }
+                // import 子节点必须输出，否则 AST 中的导入声明被静默丢弃。
+                let mut imported = false;
+                for import in &payload.imports {
+                    if let Some(AstNodeKind::Import(name)) = ast.node(*import).map(|n| &n.kind) {
+                        generator.writer.line(&format!("import {name};"));
+                        imported = true;
+                    }
+                }
+                if imported {
+                    generator.writer.newline();
+                }
                 generator.render_type_declaration(*decl);
                 let source = generator.writer.output;
                 let source_map = if request.options.source_mapping {
@@ -1296,10 +1372,45 @@ fn aggregate_status_to_recovery(status: SourceGenerationStatus) -> super::Recove
 mod tests {
     use super::*;
     use crate::recovery::ast::{
-        AstNodeHeader, AstNodeStatus, CompilationUnitPayload, JavaAstId, JavaAstSourceMap,
-        JavaAstStatus, JavaSymbolTable, LiteralPayload, TypeDeclarationPayload,
+        AnnotationPayload, AstNodeHeader, AstNodeStatus, CatchPayload, CompilationUnitPayload,
+        JavaAstId, JavaAstSourceMap, JavaAstStatus, JavaSymbolTable, LiteralPayload,
+        LocalVariablePayload, LoopShape, MethodInvocationPayload, NamePayload, ParameterPayload,
+        ResourcePayload, TryPayload, TypeDeclarationPayload, VariableDeclarator,
     };
-    use crate::recovery::model::{JavaClassKind, JavaModifierSet, SemanticConfidence};
+    use crate::recovery::model::{
+        JavaClassKind, JavaModifier, JavaModifierSet, SemanticConfidence, Visibility,
+    };
+
+    /// 只追加节点的 arena：子先于父加入，让单个测试能自下而上写完整个模型
+    /// （JRX-M4-008 §5）。
+    struct Arena {
+        nodes: Vec<AstNode>,
+    }
+
+    impl Arena {
+        fn add(&mut self, kind: AstNodeKind) -> AstNodeId {
+            let id = AstNodeId(self.nodes.len() as u64);
+            self.nodes.push(node(id.0, kind));
+            id
+        }
+    }
+
+    fn declared(visibility: Visibility, flags: Vec<JavaModifier>) -> JavaModifierSet {
+        JavaModifierSet { visibility, flags }
+    }
+
+    fn ast_of(nodes: Vec<AstNode>, root: AstNodeId) -> JavaAst {
+        JavaAst {
+            ast_id: JavaAstId("ast:Full".to_string()),
+            language_version: super::super::exception::JavaLanguageVersion::Java8,
+            nodes,
+            compilation_units: vec![root],
+            symbol_table: JavaSymbolTable::default(),
+            source_map: JavaAstSourceMap::default(),
+            diagnostics: Vec::new(),
+            status: JavaAstStatus::Complete,
+        }
+    }
 
     fn prov() -> AstProvenance {
         AstProvenance {
@@ -1464,5 +1575,699 @@ mod tests {
         assert!(!is_strongly_bound(&AstNodeKind::PrimitiveType(
             "int".to_string()
         )));
+    }
+
+    /// 一个 reaches 冻结 AST 模型全部可渲染节点类的编译单元（JRX-M4-008
+    /// §6–§13）；用于验证生成器对模型的完整性，避免下游恢复退化掩盖
+    /// 生成器自身的缺分支（JRX-TECH-017 §21.2）。
+    fn full_model_ast() -> JavaAst {
+        let mut arena = Arena { nodes: Vec::new() };
+        let method_id =
+            crate::recovery::model::JavaMethodId::build("method", &["Foo", "all", "()I"]);
+        // --- 类型（§6）---
+        let int = arena.add(AstNodeKind::PrimitiveType("int".to_string()));
+        let long = arena.add(AstNodeKind::PrimitiveType("long".to_string()));
+        let string = arena.add(AstNodeKind::NamedType("String".to_string()));
+        let tvar = arena.add(AstNodeKind::TypeVariable("T".to_string()));
+        let int_array = arena.add(AstNodeKind::ArrayType {
+            element: int,
+            dimensions: 2,
+        });
+        let wildcard = arena.add(AstNodeKind::Wildcard {
+            bound: Some(string),
+            super_bound: false,
+        });
+        let list = arena.add(AstNodeKind::GenericType {
+            raw: "List".to_string(),
+            arguments: vec![wildcard],
+        });
+        let union = arena.add(AstNodeKind::UnionType(vec![string, tvar]));
+        let base = arena.add(AstNodeKind::NamedType("Base".to_string()));
+        let runnable = arena.add(AstNodeKind::NamedType("Runnable".to_string()));
+        // --- 表达式（§12）---
+        let one = arena.add(AstNodeKind::Literal(LiteralPayload {
+            text: "1".to_string(),
+        }));
+        let two = arena.add(AstNodeKind::Literal(LiteralPayload {
+            text: "2".to_string(),
+        }));
+        let count = arena.add(AstNodeKind::Name(NamePayload {
+            name: "count".to_string(),
+            symbol: None,
+        }));
+        let flag = arena.add(AstNodeKind::Name(NamePayload {
+            name: "flag".to_string(),
+            symbol: None,
+        }));
+        let rows = arena.add(AstNodeKind::Name(NamePayload {
+            name: "rows".to_string(),
+            symbol: None,
+        }));
+        let matrix = arena.add(AstNodeKind::Name(NamePayload {
+            name: "matrix".to_string(),
+            symbol: None,
+        }));
+        let this_ = arena.add(AstNodeKind::This);
+        let super_ = arena.add(AstNodeKind::Super);
+        let field_ref = arena.add(AstNodeKind::FieldAccess {
+            receiver: Some(this_),
+            name: "total".to_string(),
+            is_super: false,
+        });
+        let super_ref = arena.add(AstNodeKind::FieldAccess {
+            receiver: Some(super_),
+            name: "base".to_string(),
+            is_super: true,
+        });
+        let element_ref = arena.add(AstNodeKind::ArrayAccess {
+            array: count,
+            index: one,
+        });
+        let call = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {
+            receiver: Some(count),
+            name: "compute".to_string(),
+            arguments: vec![one, two],
+        }));
+        let created = arena.add(AstNodeKind::NewInstance {
+            created: string,
+            arguments: vec![one],
+        });
+        let array_init = arena.add(AstNodeKind::ArrayInitializer(vec![one, two]));
+        let filled_array = arena.add(AstNodeKind::NewArray {
+            element: int,
+            dimensions: Vec::new(),
+            initializer: vec![one, two],
+        });
+        let sized_array = arena.add(AstNodeKind::NewArray {
+            element: int,
+            dimensions: vec![one],
+            initializer: Vec::new(),
+        });
+        let add_all = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {
+            receiver: None,
+            name: "addAll".to_string(),
+            arguments: vec![array_init],
+        }));
+        let binary = arena.add(AstNodeKind::Binary {
+            left: count,
+            operator: "+".to_string(),
+            right: one,
+        });
+        let negated = arena.add(AstNodeKind::Unary {
+            operator: "-".to_string(),
+            prefix: true,
+            operand: count,
+        });
+        let bumped = arena.add(AstNodeKind::Unary {
+            operator: "++".to_string(),
+            prefix: false,
+            operand: count,
+        });
+        let assigned = arena.add(AstNodeKind::Assignment {
+            target: field_ref,
+            operator: "+=".to_string(),
+            value: two,
+        });
+        let ternary = arena.add(AstNodeKind::Conditional {
+            condition: flag,
+            then: one,
+            else_branch: two,
+        });
+        let cast = arena.add(AstNodeKind::Cast {
+            target: int,
+            operand: count,
+        });
+        let tested = arena.add(AstNodeKind::InstanceOf {
+            operand: count,
+            tested: string,
+            pattern_name: None,
+        });
+        let parenthesized = arena.add(AstNodeKind::Parenthesized(binary));
+        let class_literal = arena.add(AstNodeKind::ClassLiteral(string));
+        let lambda_body = arena.add(AstNodeKind::Block(vec![]));
+        let lambda = arena.add(AstNodeKind::Lambda {
+            parameters: vec!["x".to_string()],
+            body: lambda_body,
+        });
+        let method_ref = arena.add(AstNodeKind::MethodReference {
+            qualifier: string,
+            name: "valueOf".to_string(),
+        });
+        // --- 注解（§7）---
+        let named = arena.add(AstNodeKind::Annotation(AnnotationPayload {
+            annotation_type: string,
+            values: vec![("value".to_string(), one)],
+        }));
+        let marker = arena.add(AstNodeKind::Annotation(AnnotationPayload {
+            annotation_type: string,
+            values: Vec::new(),
+        }));
+        // --- 语句（§13）---
+        let expression_stmt = arena.add(AstNodeKind::ExpressionStatement(assigned));
+        let plain_stmt = arena.add(AstNodeKind::ExpressionStatement(call));
+        let misc_stmt = arena.add(AstNodeKind::ExpressionStatement(super_ref));
+        let element_stmt = arena.add(AstNodeKind::ExpressionStatement(element_ref));
+        let ternary_stmt = arena.add(AstNodeKind::ExpressionStatement(ternary));
+        let cast_stmt = arena.add(AstNodeKind::ExpressionStatement(cast));
+        let tested_stmt = arena.add(AstNodeKind::ExpressionStatement(tested));
+        let lambda_stmt = arena.add(AstNodeKind::ExpressionStatement(lambda));
+        let ref_stmt = arena.add(AstNodeKind::ExpressionStatement(method_ref));
+        let class_lit_stmt = arena.add(AstNodeKind::ExpressionStatement(class_literal));
+        let sized_stmt = arena.add(AstNodeKind::ExpressionStatement(sized_array));
+        let misc_add_all = arena.add(AstNodeKind::ExpressionStatement(add_all));
+        let local = arena.add(AstNodeKind::LocalVariableDeclaration(
+            LocalVariablePayload {
+                declared_type: int,
+                declarators: vec![
+                    VariableDeclarator {
+                        name: "x".to_string(),
+                        initializer: Some(binary),
+                    },
+                    VariableDeclarator {
+                        name: "y".to_string(),
+                        initializer: None,
+                    },
+                ],
+            },
+        ));
+        let array_local = arena.add(AstNodeKind::LocalVariableDeclaration(
+            LocalVariablePayload {
+                declared_type: int_array,
+                declarators: vec![VariableDeclarator {
+                    name: "row".to_string(),
+                    initializer: Some(filled_array),
+                }],
+            },
+        ));
+        let neg_stmt = arena.add(AstNodeKind::LocalVariableDeclaration(
+            LocalVariablePayload {
+                declared_type: long,
+                declarators: vec![VariableDeclarator {
+                    name: "deep".to_string(),
+                    initializer: Some(parenthesized),
+                }],
+            },
+        ));
+        let empty_stmt = arena.add(AstNodeKind::EmptyStatement);
+        let void_return = arena.add(AstNodeKind::Return { value: None });
+        let return_value = arena.add(AstNodeKind::Return {
+            value: Some(negated),
+        });
+        let throw_stmt = arena.add(AstNodeKind::Throw(created));
+        let then_block = arena.add(AstNodeKind::Block(vec![expression_stmt]));
+        let else_block = arena.add(AstNodeKind::Block(vec![empty_stmt]));
+        let if_stmt = arena.add(AstNodeKind::If {
+            condition: flag,
+            then: then_block,
+            else_branch: Some(else_block),
+        });
+        let break_plain = arena.add(AstNodeKind::Break { label: None });
+        let break_outer = arena.add(AstNodeKind::Break {
+            label: Some("outer".to_string()),
+        });
+        let continue_outer = arena.add(AstNodeKind::Continue {
+            label: Some("outer".to_string()),
+        });
+        let yield_value = arena.add(AstNodeKind::Yield(one));
+        let case_label = arena.add(AstNodeKind::SwitchCase {
+            labels: vec![one],
+            body: vec![break_outer],
+            falls_through: false,
+        });
+        let case_default = arena.add(AstNodeKind::SwitchCase {
+            labels: Vec::new(),
+            body: vec![yield_value],
+            falls_through: true,
+        });
+        let switch_stmt = arena.add(AstNodeKind::Switch {
+            selector: count,
+            cases: vec![case_label, case_default],
+            is_expression: false,
+        });
+        let loop_body = arena.add(AstNodeKind::Block(vec![continue_outer, break_plain]));
+        let while_loop = arena.add(AstNodeKind::Loop(LoopPayload {
+            shape: LoopShape::While,
+            init: Vec::new(),
+            condition: Some(flag),
+            update: Vec::new(),
+            foreach_variable: None,
+            foreach_iterable: None,
+            body: loop_body,
+        }));
+        let do_loop = arena.add(AstNodeKind::Loop(LoopPayload {
+            shape: LoopShape::DoWhile,
+            init: Vec::new(),
+            condition: Some(flag),
+            update: Vec::new(),
+            foreach_variable: None,
+            foreach_iterable: None,
+            body: loop_body,
+        }));
+        let for_init = arena.add(AstNodeKind::Assignment {
+            target: count,
+            operator: "=".to_string(),
+            value: one,
+        });
+        let for_loop = arena.add(AstNodeKind::Loop(LoopPayload {
+            shape: LoopShape::For,
+            init: vec![for_init],
+            condition: Some(binary),
+            update: vec![bumped],
+            foreach_variable: None,
+            foreach_iterable: None,
+            body: loop_body,
+        }));
+        let enhanced_loop = arena.add(AstNodeKind::Loop(LoopPayload {
+            shape: LoopShape::EnhancedFor,
+            init: Vec::new(),
+            condition: None,
+            update: Vec::new(),
+            foreach_variable: Some(rows),
+            foreach_iterable: Some(matrix),
+            body: loop_body,
+        }));
+        let labeled = arena.add(AstNodeKind::Labeled {
+            name: "outer".to_string(),
+            statement: for_loop,
+        });
+        let guarded = arena.add(AstNodeKind::Synchronized {
+            lock: this_,
+            body: loop_body,
+        });
+        let assertion = arena.add(AstNodeKind::Assert {
+            condition: flag,
+            detail: Some(count),
+        });
+        // --- 异常结构（§14）---
+        let resource = arena.add(AstNodeKind::ResourceDeclaration(ResourcePayload {
+            declared_type: string,
+            name: "handle".to_string(),
+            initializer: created,
+        }));
+        let catch_body = arena.add(AstNodeKind::Block(vec![misc_stmt]));
+        let catch = arena.add(AstNodeKind::Catch(CatchPayload {
+            catch_type: union,
+            parameter_name: Some("problem".to_string()),
+            body: catch_body,
+        }));
+        let finally_block = arena.add(AstNodeKind::Block(vec![empty_stmt]));
+        let finally = arena.add(AstNodeKind::Finally(finally_block));
+        let try_body = arena.add(AstNodeKind::Block(vec![plain_stmt]));
+        let try_stmt = arena.add(AstNodeKind::Try(TryPayload {
+            resources: vec![resource],
+            body: try_body,
+            catches: vec![catch],
+            finally: Some(finally),
+        }));
+        // --- 成员（§8–§11）---
+        let value_param = arena.add(AstNodeKind::Parameter(ParameterPayload {
+            name: Some("value".to_string()),
+            parameter_type: int_array,
+            modifiers: declared(Visibility::PackagePrivate, vec![JavaModifier::Final]),
+            position: 0,
+        }));
+        let anon_param = arena.add(AstNodeKind::Parameter(ParameterPayload {
+            name: None,
+            parameter_type: list,
+            modifiers: JavaModifierSet::default(),
+            position: 1,
+        }));
+        let body = arena.add(AstNodeKind::Block(vec![
+            expression_stmt,
+            local,
+            array_local,
+            neg_stmt,
+            element_stmt,
+            ternary_stmt,
+            cast_stmt,
+            tested_stmt,
+            lambda_stmt,
+            ref_stmt,
+            class_lit_stmt,
+            sized_stmt,
+            misc_add_all,
+            if_stmt,
+            switch_stmt,
+            while_loop,
+            do_loop,
+            enhanced_loop,
+            labeled,
+            guarded,
+            assertion,
+            try_stmt,
+            throw_stmt,
+            empty_stmt,
+            void_return,
+            return_value,
+        ]));
+        let method = arena.add(AstNodeKind::Method(MethodPayload {
+            name: "all".to_string(),
+            method_id: method_id.clone(),
+            return_type: Some(int_array),
+            parameters: vec![value_param, anon_param],
+            thrown: vec![string],
+            modifiers: declared(Visibility::Public, vec![JavaModifier::Static]),
+            body: Some(body),
+            is_varargs: true,
+            annotations: vec![named],
+        }));
+        let ctor_body = arena.add(AstNodeKind::Block(vec![void_return]));
+        let ctor = arena.add(AstNodeKind::Constructor(MethodPayload {
+            name: "<init>".to_string(),
+            method_id,
+            return_type: None,
+            parameters: Vec::new(),
+            thrown: Vec::new(),
+            modifiers: declared(Visibility::Public, Vec::new()),
+            body: Some(ctor_body),
+            is_varargs: false,
+            annotations: vec![marker],
+        }));
+        let field = arena.add(AstNodeKind::Field(FieldPayload {
+            name: "total".to_string(),
+            declared_type: long,
+            modifiers: declared(Visibility::Private, vec![JavaModifier::Volatile]),
+            initializer: Some(two),
+            is_enum_constant: false,
+            is_synthetic: false,
+            annotations: vec![named],
+        }));
+        let act = arena.add(AstNodeKind::Method(MethodPayload {
+            name: "act".to_string(),
+            method_id: crate::recovery::model::JavaMethodId::build(
+                "method",
+                &["Walk", "act", "()V"],
+            ),
+            return_type: None,
+            parameters: Vec::new(),
+            thrown: Vec::new(),
+            modifiers: JavaModifierSet::default(),
+            body: None,
+            is_varargs: false,
+            annotations: Vec::new(),
+        }));
+        let walkable = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Walk".to_string(),
+            binary_name: "Foo$Walk".to_string(),
+            class_kind: JavaClassKind::Interface,
+            modifiers: declared(Visibility::Public, Vec::new()),
+            superclass: None,
+            interfaces: vec![runnable],
+            type_parameters: Vec::new(),
+            members: vec![act],
+            nested_types: Vec::new(),
+            annotations: Vec::new(),
+        }));
+        let season = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Season".to_string(),
+            binary_name: "Foo$Season".to_string(),
+            class_kind: JavaClassKind::Enum,
+            modifiers: JavaModifierSet::default(),
+            superclass: None,
+            interfaces: Vec::new(),
+            type_parameters: Vec::new(),
+            members: Vec::new(),
+            nested_types: Vec::new(),
+            annotations: Vec::new(),
+        }));
+        let shaped = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Shaped".to_string(),
+            binary_name: "Foo$Shaped".to_string(),
+            class_kind: JavaClassKind::Annotation,
+            modifiers: JavaModifierSet::default(),
+            superclass: None,
+            interfaces: Vec::new(),
+            type_parameters: Vec::new(),
+            members: Vec::new(),
+            nested_types: Vec::new(),
+            annotations: Vec::new(),
+        }));
+        let class_decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Foo".to_string(),
+            binary_name: "Foo".to_string(),
+            class_kind: JavaClassKind::Class,
+            modifiers: declared(Visibility::Public, vec![JavaModifier::Final]),
+            superclass: Some(base),
+            interfaces: vec![runnable],
+            type_parameters: Vec::new(),
+            members: vec![field, ctor, method],
+            nested_types: vec![walkable, season, shaped],
+            annotations: vec![marker],
+        }));
+        let package = arena.add(AstNodeKind::Package("com.example".to_string()));
+        let import = arena.add(AstNodeKind::Import("java.util.List".to_string()));
+        let unit = arena.add(AstNodeKind::CompilationUnit(CompilationUnitPayload {
+            package: Some(package),
+            imports: vec![import],
+            declarations: vec![class_decl],
+        }));
+        ast_of(arena.nodes, unit)
+    }
+
+    #[test]
+    fn every_modelled_construct_renders_as_java_text() {
+        let result = generate(&full_model_ast());
+        let source = &result.generated_units[0].source;
+        for token in [
+            "package com.example;",
+            "import java.util.List;",
+            "@String",
+            "public final class Foo extends Base implements Runnable {",
+            "@String(value = 1)",
+            "private volatile long total = 2;",
+            "public interface Walk extends Runnable {",
+            "void act();",
+            "enum Season {",
+            "@interface Shaped {",
+            "public /*constructor*/() {",
+            "public static int[][] all(final int[][] value, List<? extends String> arg1) throws String {",
+            "this.total += 2;",
+            "int x = count + 1, y;",
+            "int[][] row = new int[] { 1, 2 };",
+            "long deep = (count + 1);",
+            "count[1];",
+            "super.base;",
+            "flag ? 1 : 2;",
+            "(int) count;",
+            "count instanceof String;",
+            "(x) ->",
+            "String::valueOf;",
+            "String.class;",
+            "new int[0][1];",
+            "addAll({ 1, 2 });",
+            "count.compute(1, 2);",
+            "if (flag)",
+            "switch (count) {",
+            "case 1:",
+            "default:",
+            "yield 1;",
+            "break outer;",
+            "continue outer;",
+            "while (flag)",
+            "do { continue outer; break; } while (flag);",
+            "for (count = 1; count + 1; count++)",
+            "for (rows : matrix)",
+            "outer: for (",
+            "synchronized (this)",
+            "assert flag : count;",
+            "try (String handle = new String(1))",
+            "catch (String | T problem)",
+            "finally {",
+            "throw new String(1);",
+            "return;",
+            "return -count;",
+        ] {
+            assert!(source.contains(token), "missing `{token}` in:\n{source}");
+        }
+        assert!(
+            !source.contains("unrendered") && !source.contains("unresolved"),
+            "模型已定义的节点不得退化为占位注释（ADR-087）：\n{source}"
+        );
+        assert_eq!(
+            result.status,
+            SourceGenerationStatus::Complete,
+            "a total model must not report Partial:\n{source}"
+        );
+    }
+
+    /// §17.3 BestEffort：未知节点必须成为可见注释并把单元降到 Partial。
+    #[test]
+    fn unknown_nodes_become_visible_comments() {
+        let mut arena = Arena { nodes: Vec::new() };
+        let opaque_expr = arena.add(AstNodeKind::UnknownExpression(
+            "no operand model".to_string(),
+        ));
+        let opaque_stmt = arena.add(AstNodeKind::UnknownStatement("jsr".to_string()));
+        let opaque_type = arena.add(AstNodeKind::UnknownType);
+        let opaque_body = arena.add(AstNodeKind::Block(vec![opaque_stmt]));
+        let opaque_loop = arena.add(AstNodeKind::Loop(LoopPayload {
+            shape: LoopShape::Unknown,
+            init: Vec::new(),
+            condition: None,
+            update: Vec::new(),
+            foreach_variable: None,
+            foreach_iterable: None,
+            body: opaque_body,
+        }));
+        let return_like = arena.add(AstNodeKind::ExpressionStatement(opaque_expr));
+        let opaque_local = arena.add(AstNodeKind::LocalVariableDeclaration(
+            LocalVariablePayload {
+                declared_type: opaque_type,
+                declarators: vec![VariableDeclarator {
+                    name: "mystery".to_string(),
+                    initializer: None,
+                }],
+            },
+        ));
+        let body = arena.add(AstNodeKind::Block(vec![
+            opaque_loop,
+            return_like,
+            opaque_local,
+        ]));
+        let method_id =
+            crate::recovery::model::JavaMethodId::build("method", &["Bar", "odd", "()V"]);
+        let method = arena.add(AstNodeKind::Method(MethodPayload {
+            name: "odd".to_string(),
+            method_id: method_id.clone(),
+            return_type: None,
+            parameters: Vec::new(),
+            thrown: Vec::new(),
+            modifiers: JavaModifierSet::default(),
+            body: Some(body),
+            is_varargs: false,
+            annotations: Vec::new(),
+        }));
+        let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Bar".to_string(),
+            binary_name: "Bar".to_string(),
+            class_kind: JavaClassKind::Unknown,
+            modifiers: JavaModifierSet::default(),
+            superclass: None,
+            interfaces: Vec::new(),
+            type_parameters: Vec::new(),
+            members: vec![method],
+            nested_types: Vec::new(),
+            annotations: Vec::new(),
+        }));
+        let unit = arena.add(AstNodeKind::CompilationUnit(CompilationUnitPayload {
+            package: None,
+            imports: Vec::new(),
+            declarations: vec![decl],
+        }));
+        let result = generate(&ast_of(arena.nodes, unit));
+        let source = &result.generated_units[0].source;
+        for token in [
+            "/* classveil: unknown type kind */ class Bar {",
+            "/* classveil: unknown loop shape */ while (false)",
+            "/* classveil: unknown statement: jsr */",
+            "/* classveil: unknown expression: no operand model */",
+            "/*?*/ mystery;",
+        ] {
+            assert!(source.contains(token), "missing `{token}` in:\n{source}");
+        }
+        assert_eq!(result.status, SourceGenerationStatus::Partial);
+    }
+
+    /// 悬空引用与不合规位置同样必须显式降级，绝不静默产生空文本（§17.3）。
+    #[test]
+    fn dangling_references_degrade_explicitly() {
+        let dangling = AstNodeId(9_999);
+        let mut arena = Arena { nodes: Vec::new() };
+        let flag = arena.add(AstNodeKind::Name(NamePayload {
+            name: "flag".to_string(),
+            symbol: None,
+        }));
+        let modifiers_node = arena.add(AstNodeKind::Modifiers(JavaModifierSet::default()));
+        let bad_local = arena.add(AstNodeKind::LocalVariableDeclaration(
+            LocalVariablePayload {
+                declared_type: modifiers_node,
+                declarators: vec![VariableDeclarator {
+                    name: "orphan".to_string(),
+                    initializer: None,
+                }],
+            },
+        ));
+        let lost_stmt_block = arena.add(AstNodeKind::Block(vec![dangling]));
+        let if_missing_branch = arena.add(AstNodeKind::If {
+            condition: flag,
+            then: dangling,
+            else_branch: None,
+        });
+        let try_missing = arena.add(AstNodeKind::Try(TryPayload {
+            resources: vec![dangling],
+            body: lost_stmt_block,
+            catches: vec![dangling],
+            finally: None,
+        }));
+        let switch_missing_case = arena.add(AstNodeKind::Switch {
+            selector: flag,
+            cases: vec![dangling],
+            is_expression: false,
+        });
+        let body = arena.add(AstNodeKind::Block(vec![
+            bad_local,
+            if_missing_branch,
+            try_missing,
+            switch_missing_case,
+            dangling,
+        ]));
+        let method_id =
+            crate::recovery::model::JavaMethodId::build("method", &["Baz", "odd", "()V"]);
+        let method = arena.add(AstNodeKind::Method(MethodPayload {
+            name: "odd".to_string(),
+            method_id: method_id.clone(),
+            return_type: None,
+            parameters: vec![dangling],
+            thrown: Vec::new(),
+            modifiers: JavaModifierSet::default(),
+            body: Some(body),
+            is_varargs: false,
+            annotations: Vec::new(),
+        }));
+        let lost_block_method = arena.add(AstNodeKind::Method(MethodPayload {
+            name: "lost".to_string(),
+            method_id: crate::recovery::model::JavaMethodId::build(
+                "method",
+                &["Baz", "lost", "()V"],
+            ),
+            return_type: None,
+            parameters: Vec::new(),
+            thrown: Vec::new(),
+            modifiers: JavaModifierSet::default(),
+            body: Some(dangling),
+            is_varargs: false,
+            annotations: Vec::new(),
+        }));
+        let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            name: "Baz".to_string(),
+            binary_name: "Baz".to_string(),
+            class_kind: JavaClassKind::Class,
+            modifiers: JavaModifierSet::default(),
+            superclass: None,
+            interfaces: Vec::new(),
+            type_parameters: Vec::new(),
+            members: vec![method, lost_block_method, lost_stmt_block],
+            nested_types: Vec::new(),
+            annotations: Vec::new(),
+        }));
+        let unit = arena.add(AstNodeKind::CompilationUnit(CompilationUnitPayload {
+            package: Some(dangling),
+            imports: vec![dangling],
+            declarations: vec![decl],
+        }));
+        let result = generate(&ast_of(arena.nodes, unit));
+        let source = &result.generated_units[0].source;
+        for token in [
+            "/* classveil: unresolved statement */",
+            "catch (Exception /*?*/) {}",
+            "default: break;",
+            "/*?*/",
+            "unrendered member",
+            "unrendered expression",
+            "/* classveil: missing block */",
+        ] {
+            assert!(source.contains(token), "missing `{token}` in:\n{source}");
+        }
+        assert_eq!(result.status, SourceGenerationStatus::Partial);
     }
 }

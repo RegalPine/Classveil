@@ -564,7 +564,8 @@ fn cli_016_exit_code_mapping() {
     assert_eq!(missing.status, 3, "{}", missing.stdout);
     assert_eq!(missing.json()["status"], Value::String("error".into()));
 
-    // `--require-complete` turns a partial decompile into exit 11 (§15.2).
+    // `--require-complete` turns a partial decompile into exit 9 PARTIAL_SUCCESS
+    // (JRX-TECH-014 §8.2, §15.2).
     let partial = classveil(
         home,
         &[

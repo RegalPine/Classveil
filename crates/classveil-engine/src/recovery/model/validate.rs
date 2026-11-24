@@ -857,14 +857,32 @@ impl JavaSemanticModelValidator {
                 Some(class.declaration_id.as_str().to_string()),
             ));
         } else if !is_java_identifier(&class.name) {
-            issues.push(SemanticValidationIssue::error(
-                SemanticValidationCategory::Declaration,
-                format!(
-                    "class simple name {:?} is not a legal identifier",
-                    class.name
-                ),
-                Some(class.declaration_id.as_str().to_string()),
-            ));
+            // Two class-file shapes legitimately have no Java simple name: an
+            // anonymous class, whose javac name is a decimal suffix (`Outer$1`, no
+            // `inner_name` in `InnerClasses`, JLS §15.9.5 / JVMS §4.7.8), and the
+            // Java 9 module descriptor `module-info`, whose name is a file name
+            // rather than an identifier (JVMS §2.4). Rejecting either would make
+            // every modular jar produce an invalid model.
+            let anonymous = class.name.chars().all(|ch| ch.is_ascii_digit());
+            if anonymous || class.internal_name == "module-info" {
+                issues.push(SemanticValidationIssue::warning(
+                    SemanticValidationCategory::Declaration,
+                    format!(
+                        "class {} has no source-level simple name",
+                        class.binary_name
+                    ),
+                    Some(class.declaration_id.as_str().to_string()),
+                ));
+            } else {
+                issues.push(SemanticValidationIssue::error(
+                    SemanticValidationCategory::Declaration,
+                    format!(
+                        "class simple name {:?} is not a legal identifier",
+                        class.name
+                    ),
+                    Some(class.declaration_id.as_str().to_string()),
+                ));
+            }
         }
         if binary_name_of(&class.internal_name) != class.binary_name {
             issues.push(SemanticValidationIssue::error(
@@ -920,11 +938,49 @@ impl JavaSemanticModelValidator {
         }
         let mut names: BTreeSet<(String, String)> = BTreeSet::new();
         for method in &class.methods {
-            issues.extend(validate_name(
-                &method.declaration_id,
-                Some(method.name.as_str()),
-                format!("method {}", method.name),
-            ));
+            // JVMS §2.9: `<init>` and `<clinit>` are the only method names in a
+            // class file that are not Java identifiers, and the adapter derives
+            // the method kind from them. Checking the identifier rule first would
+            // reject every constructor and class initializer, so the two special
+            // names are validated against their kind instead (§14.3).
+            let special = match method.method_kind {
+                JavaMethodKind::Constructor => Some("<init>"),
+                JavaMethodKind::StaticInitializer => Some("<clinit>"),
+                _ => None,
+            };
+            match special {
+                Some(expected) => {
+                    if method.name != expected {
+                        issues.push(SemanticValidationIssue::error(
+                            SemanticValidationCategory::Declaration,
+                            format!(
+                                "{} method must be named {expected}, found {:?}",
+                                method.method_kind.tag(),
+                                method.name
+                            ),
+                            Some(method.declaration_id.as_str().to_string()),
+                        ));
+                    }
+                }
+                None => {
+                    issues.extend(validate_name(
+                        &method.declaration_id,
+                        Some(method.name.as_str()),
+                        format!("method {}", method.name),
+                    ));
+                    if method.name == "<init>" || method.name == "<clinit>" {
+                        issues.push(SemanticValidationIssue::error(
+                            SemanticValidationCategory::Declaration,
+                            format!(
+                                "special name {} is classified as {}",
+                                method.name,
+                                method.method_kind.tag()
+                            ),
+                            Some(method.declaration_id.as_str().to_string()),
+                        ));
+                    }
+                }
+            }
             issues.extend(validate_modifiers(
                 &method.declaration_id,
                 &method.modifiers,
@@ -1007,6 +1063,37 @@ impl JavaSemanticModelValidator {
                 ));
                 incomplete.push(id.clone());
             }
+            // §14.5 "Variable Reference 必须具有可追踪的目标": a reference that
+            // resolves to neither a variable nor a name, and a reference whose
+            // variable is absent from the arena, are properties of the target and
+            // not of the operand arity. They used to sit below the arity gate, and
+            // because `expected_operand_count` answers `None` for a variable
+            // reference the gate `continue`d past them — the rule could never fire
+            // (F-007, closed by M7-WF-01's rule-by-rule injection matrix).
+            if let JavaExpressionKind::VariableReference { variable, name } =
+                &expression.expression_kind
+            {
+                if variable.is_none() && name.is_none() {
+                    issues.push(SemanticValidationIssue::warning(
+                        SemanticValidationCategory::Expression,
+                        format!("variable reference {id} resolves to neither variable nor name"),
+                        Some(id.clone()),
+                    ));
+                    incomplete.push(id.clone());
+                }
+                if let Some(variable_id) = variable
+                    && !index.variables.contains(variable_id.as_str())
+                {
+                    issues.push(SemanticValidationIssue::error(
+                        SemanticValidationCategory::Expression,
+                        format!(
+                            "variable reference {id} resolves to unknown variable {}",
+                            variable_id.as_str()
+                        ),
+                        Some(id.clone()),
+                    ));
+                }
+            }
             let Some(expected) = expected_operand_count(&expression.expression_kind) else {
                 continue;
             };
@@ -1035,30 +1122,6 @@ impl JavaSemanticModelValidator {
                     issues.push(SemanticValidationIssue::error(
                         SemanticValidationCategory::Expression,
                         format!("assignment {id} has no assignable left-hand operand"),
-                        Some(id.clone()),
-                    ));
-                }
-            }
-            if let JavaExpressionKind::VariableReference { variable, name } =
-                &expression.expression_kind
-            {
-                if variable.is_none() && name.is_none() {
-                    issues.push(SemanticValidationIssue::warning(
-                        SemanticValidationCategory::Expression,
-                        format!("variable reference {id} resolves to neither variable nor name"),
-                        Some(id.clone()),
-                    ));
-                    incomplete.push(id.clone());
-                }
-                if let Some(variable_id) = variable
-                    && !index.variables.contains(variable_id.as_str())
-                {
-                    issues.push(SemanticValidationIssue::error(
-                        SemanticValidationCategory::Expression,
-                        format!(
-                            "variable reference {id} resolves to unknown variable {}",
-                            variable_id.as_str()
-                        ),
                         Some(id),
                     ));
                 }
@@ -1094,6 +1157,38 @@ impl JavaSemanticModelValidator {
                     &statement.origin,
                 ));
             }
+            // §8.3 statement shape rules that must be evaluated before the
+            // generic arity gate. They used to sit behind it, and because
+            // `Empty`/`Break`/`Continue` all expect exactly zero children the
+            // gate rejected the same shape first with a `continue` — neither rule
+            // could ever fire, and an `Empty` statement that only carried
+            // expressions passed the StatementValidator unnoticed (F-007, closed by
+            // M7-WF-01's rule-by-rule injection matrix).
+            if matches!(statement.statement_kind, JavaStatementKind::Empty)
+                && (!statement.children.is_empty() || !statement.expressions.is_empty())
+            {
+                issues.push(SemanticValidationIssue::error(
+                    SemanticValidationCategory::Statement,
+                    format!("empty statement {id} carries content"),
+                    Some(id.clone()),
+                ));
+                continue;
+            }
+            if matches!(
+                statement.statement_kind,
+                JavaStatementKind::Break | JavaStatementKind::Continue
+            ) && !statement.children.is_empty()
+            {
+                issues.push(SemanticValidationIssue::error(
+                    SemanticValidationCategory::Statement,
+                    format!(
+                        "{} statement {id} nests statements",
+                        statement.statement_kind.tag()
+                    ),
+                    Some(id.clone()),
+                ));
+                continue;
+            }
             let expected = expected_child_count(&statement.statement_kind);
             if !expected.contains(&statement.children.len()) {
                 issues.push(SemanticValidationIssue::error(
@@ -1104,7 +1199,7 @@ impl JavaSemanticModelValidator {
                         statement.children.len(),
                         describe_arities(&expected)
                     ),
-                    Some(id),
+                    Some(id.clone()),
                 ));
                 continue;
             }
@@ -1127,30 +1222,6 @@ impl JavaSemanticModelValidator {
                 issues.push(SemanticValidationIssue::error(
                     SemanticValidationCategory::Statement,
                     format!("statement {id} carries more expressions than the form allows"),
-                    Some(id.clone()),
-                ));
-            }
-            if matches!(statement.statement_kind, JavaStatementKind::Empty)
-                && !statement.children.is_empty()
-                && !statement.expressions.is_empty()
-            {
-                issues.push(SemanticValidationIssue::error(
-                    SemanticValidationCategory::Statement,
-                    format!("empty statement {id} carries content"),
-                    Some(id.clone()),
-                ));
-            }
-            if matches!(
-                statement.statement_kind,
-                JavaStatementKind::Break | JavaStatementKind::Continue
-            ) && !statement.children.is_empty()
-            {
-                issues.push(SemanticValidationIssue::error(
-                    SemanticValidationCategory::Statement,
-                    format!(
-                        "{} statement {id} nests statements",
-                        statement.statement_kind.tag()
-                    ),
                     Some(id.clone()),
                 ));
             }

@@ -7,11 +7,11 @@ description: >
   inspect compiled Java bytecode, recover Java source from a .class/.jar/
   directory, track a decompilation task, read recovery results or diagnostics,
   or export source and reports.
-skill_version: 1.1.0
-workflow_version: 1.1.0
+skill_version: 1.2.0
+workflow_version: 1.2.0
 json_schema_version: "1"
-min_cli_version: 0.1.0
-recommended_cli_version: ">=0.1.0 <0.2.0"
+min_cli_version: 1.0.0-rc.1
+recommended_cli_version: ">=1.0.0-rc.1 <2.0.0"
 cli_command: classveil
 ---
 

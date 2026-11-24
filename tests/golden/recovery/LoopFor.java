@@ -1,5 +1,4 @@
-public final 
-class LoopFor {
+public final class LoopFor {
     private /*constructor*/() {
         /* classveil: unknown expression: expression statement */;
     }

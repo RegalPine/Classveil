@@ -101,7 +101,15 @@ These are the actual serialised shapes (ids and timestamps are illustrative;
 timestamps are Unix milliseconds as numbers):
 
 ### version
-`data`: `{ product_version, target, profile, channel, rustc_version, git_commit, git_tag, git_dirty }`
+`data`: `{ product_version, component, component_version, build_identifier, build_timestamp, target, profile, channel, rustc_version, git_commit, git_tag, git_dirty }`
+`component` names the running artifact (`classveil-cli` / `classveil-desktop`);
+`build_identifier` is the unique per-build id (`yyyymmdd-<short commit>-<target>`
+or a release-pipeline override) and `build_timestamp` is UTC RFC 3339
+(`YYYY-MM-DDTHH:MM:SSZ`). `channel` is `stable`, `preview` or `nightly` for
+release builds and `dev` for non-distributable ones; `git_commit`, `git_tag`,
+`git_dirty`, `build_timestamp` and `rustc_version` may be `null` when the build
+carried no such metadata. These are the JRX-TECH-018 §3.4 identification fields:
+quote them when reporting a defect so the exact build is reproducible.
 
 ### doctor
 `data`: `{ healthy: true, platform: { os, architecture, target }, schema_version: <number>, paths: { data_root, config_dir, database, artifacts, logs } }`

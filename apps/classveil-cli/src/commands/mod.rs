@@ -157,7 +157,7 @@ pub fn dispatch(
 
 /// `classveil version` — the shared build metadata (§3.1).
 fn version(_ctx: &ApplicationContext) -> HandlerResult {
-    let info = classveil_infrastructure::build_info();
+    let info = crate::build_info();
     Ok(CommandOutput::success(to_data(&info), info.to_display()))
 }
 
@@ -165,7 +165,7 @@ fn version(_ctx: &ApplicationContext) -> HandlerResult {
 fn doctor(ctx: &ApplicationContext) -> HandlerResult {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let target = classveil_infrastructure::build_info().target;
+    let target = crate::build_info().target;
     let data = json!({
         "healthy": true,
         "platform": { "os": os, "architecture": arch, "target": target },

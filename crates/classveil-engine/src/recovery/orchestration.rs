@@ -12,7 +12,7 @@
 //! Unsupported`（§8.4）；确定性双跑一致（§21）。
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::orchestration::{AnalysisOptions, MethodAnalyzer};
 use crate::classfile::parser::{ClassParser, ParseOptions};
@@ -20,8 +20,8 @@ use crate::classfile::parser::{ClassParser, ParseOptions};
 use super::adapter::{adapt_method_analysis, build_model};
 use super::ast::{AstConstructionRequest, AstValidationStatus, JavaAstStatus, construct_ast};
 use super::control_flow::{
-    ControlFlowRecoveryRequest, RegionId, RegionKind, RegionStatus, StructuredRegion,
-    recover_control_flow,
+    ControlCondition, ControlFlowRecoveryRequest, LoopShape, RegionId, RegionKind, RegionStatus,
+    StructuredControlFlow, StructuredRegion, TransferResolutionKind, recover_control_flow,
 };
 use super::exception::{ExceptionRecoveryRequest, recover_exceptions};
 use super::expression::{ExpressionRecoveryRequest, recover_expressions};
@@ -31,15 +31,20 @@ use super::generator::{
 };
 use super::limits::CancellationToken;
 use super::model::{
-    JavaMethodBodySemantic, JavaMethodId, JavaStatementId, JavaStatementKind,
-    JavaStatementSemantic, JavaTypeTable, SemanticNodeStatus, SemanticOrigin,
+    ControlTransferKind, JavaControlId, JavaControlKind, JavaControlSemantic, JavaControlTransfer,
+    JavaExpressionId, JavaMethodBodySemantic, JavaMethodId, JavaScopeSemantic, JavaStatementId,
+    JavaStatementKind, JavaStatementSemantic, JavaTypeTable, JavaVariableKind,
+    JavaVariableSemantic, SemanticNodeStatus, SemanticOrigin,
 };
 use super::quality::{
     EvaluationScope, EvaluationTarget, QualityAssessmentRequest, QualityAssessmentResult,
     QualityScoringPolicy, assess_quality,
 };
 use super::statement::{StatementRecoveryRequest, recover_statements};
-use super::variable::{VariableRecoveryRequest, recover_variables};
+use super::variable::{
+    JavaVariable, VariableRecoveryRequest, VariableRecoveryResult, VariableRecoveryStatus,
+    VariableRole, recover_variables,
+};
 use super::{
     RecoveryBudget, RecoveryDiagnostic, RecoveryLimits, RecoveryOutcome, RecoveryStage,
     RecoveryStatus, codes,
@@ -334,10 +339,13 @@ pub fn recover_with_cancellation(
 // ---------------------------------------------------------------------------
 
 /// 单方法恢复产物。
-struct MethodOutcome {
-    body: Option<JavaMethodBodySemantic>,
-    status: RecoveryStatus,
-    diagnostics: Vec<RecoveryDiagnostic>,
+pub struct MethodOutcome {
+    /// 装配好的方法体；`None` 表示该方法没有可恢复的体。
+    pub body: Option<JavaMethodBodySemantic>,
+    /// 该方法链的聚合状态。
+    pub status: RecoveryStatus,
+    /// 结构化发现，非 Complete 时不为空（ADR-087）。
+    pub diagnostics: Vec<RecoveryDiagnostic>,
 }
 
 fn run_recovery(
@@ -567,7 +575,11 @@ fn run_recovery(
 }
 
 /// 单方法恢复链：expression → statement → control → exception → variable → body 装配。
-fn recover_method(
+///
+/// 同时作为 R5/R6 的阶段级公开入口：M7-WF-01 的 `tests/semantic_model.rs` 需要按
+/// 生产顺序装配 body，再对完整模型运行 JRX-M4-002 §15 的九族 Validator；放开可见性
+/// 不改变行为，`run_recovery` 仍是唯一的发布路径。
+pub fn recover_method(
     input: &super::adapter::MethodSemanticInput,
     method_id: &JavaMethodId,
     is_abstract: bool,
@@ -715,16 +727,28 @@ fn recover_method(
     }
     all_statements.extend(structural);
 
+    // Arena assembly（JRX-M4-002 §3.1）：恢复阶段已经产出变量/作用域与
+    // 控制/转移事实，body 必须承载它们。`RegionId` 就是 `JavaControlId`
+    // （JRX-M4-005 §6.1）、variable 阶段直接复用 model 的 `JavaScopeSemantic`，
+    // 因此投影不新造任何身份。M7-WF-01 之前这四个 arena 恒为空，§14.1 的
+    // 跨 arena 闭包检查因此全部退化为永真（F-005）。
+    let published: BTreeSet<String> = all_statements
+        .iter()
+        .map(|statement| statement.statement_id.as_str().to_string())
+        .collect();
+    let (arena_controls, arena_transfers) = project_controls(structure.as_ref(), &published);
+    let (arena_scopes, arena_variables) = project_variables(variables.result.as_ref());
+
     let body = JavaMethodBodySemantic {
         method_id: method_id.clone(),
         entry_block,
         blocks: statements.blocks.clone(),
         statements: all_statements,
         expressions,
-        controls: Vec::new(),
-        scopes: Vec::new(),
-        variables: Vec::new(),
-        transfers: Vec::new(),
+        controls: arena_controls,
+        scopes: arena_scopes,
+        variables: arena_variables,
+        transfers: arena_transfers,
         origin: SemanticOrigin::from_analysis(Vec::new()),
         status: body_status(control_status, exception_status, variable_status),
         uncertainty: Vec::new(),
@@ -879,6 +903,210 @@ fn region_node_status(status: RegionStatus) -> SemanticNodeStatus {
         RegionStatus::Valid => SemanticNodeStatus::Complete,
         RegionStatus::Invalid => SemanticNodeStatus::Approximate,
         _ => SemanticNodeStatus::Partial,
+    }
+}
+
+/// 把恢复出的结构投影到 body 的 control / transfer arena（JRX-M4-002 §9.1、§9.4）。
+///
+/// 只有本身*就是* Java 控制结构的 region 才登记为 control：
+/// `Sequence`/`Irreducible`/`Unstructured`/`Unknown` 渲染为普通块，
+/// `Exception` 区域归 JRX-M4-006 所有，把它们称为控制结构等于伪造（§4.3 规则 4）。
+/// 转移只在其宿主 region 与发布语句都进入了 arena 时才登记，这让 §14.1 的闭包
+/// 检查成为真实约束而不是自我制造的空洞告警。
+fn project_controls(
+    structure: Option<&StructuredControlFlow>,
+    published: &BTreeSet<String>,
+) -> (Vec<JavaControlSemantic>, Vec<JavaControlTransfer>) {
+    let Some(structure) = structure else {
+        return (Vec::new(), Vec::new());
+    };
+    let projected: BTreeSet<String> = structure
+        .regions
+        .iter()
+        .filter(|region| region_control_kind(region).is_some())
+        .map(|region| region.region_id.as_str().to_string())
+        .collect();
+    let parent_of: BTreeMap<String, Option<String>> = structure
+        .regions
+        .iter()
+        .map(|region| {
+            (
+                region.region_id.as_str().to_string(),
+                region.parent.as_ref().map(|id| id.as_str().to_string()),
+            )
+        })
+        .collect();
+    let controls: Vec<JavaControlSemantic> = structure
+        .regions
+        .iter()
+        .filter_map(|region| {
+            let control_kind = region_control_kind(region)?;
+            Some(JavaControlSemantic {
+                control_id: region.region_id.clone(),
+                control_kind,
+                condition: control_condition(region.condition.as_ref()),
+                body: region
+                    .statements
+                    .iter()
+                    .filter(|statement| published.contains(statement.as_str()))
+                    .cloned()
+                    .collect(),
+                parent_control: nearest_control_ancestor(&parent_of, &projected, region),
+                source_blocks: region
+                    .blocks
+                    .iter()
+                    .map(|block| block.0.to_string())
+                    .collect(),
+                origin: region.provenance.clone(),
+                status: region_node_status(region.status),
+            })
+        })
+        .collect();
+    let transfers: Vec<JavaControlTransfer> = structure
+        .transfers
+        .iter()
+        .filter_map(|transfer| {
+            let statement = transfer.statement.as_ref()?;
+            if !published.contains(statement.as_str()) {
+                return None;
+            }
+            let target = transfer.owner.as_ref()?;
+            if !projected.contains(target.as_str()) {
+                return None;
+            }
+            let transfer_kind = match transfer.resolution {
+                TransferResolutionKind::Break | TransferResolutionKind::LabelledBreak => {
+                    ControlTransferKind::Break
+                }
+                TransferResolutionKind::Continue | TransferResolutionKind::LabelledContinue => {
+                    ControlTransferKind::Continue
+                }
+                _ => return None,
+            };
+            Some(JavaControlTransfer {
+                transfer_kind,
+                target_control_id: target.clone(),
+                label: transfer.label.clone(),
+                statement_id: statement.clone(),
+            })
+        })
+        .collect();
+    (controls, transfers)
+}
+
+/// 一个 Java 控制结构对应的 region；非结构区域返回 `None`。
+fn region_control_kind(region: &StructuredRegion) -> Option<JavaControlKind> {
+    match region.kind {
+        RegionKind::Conditional | RegionKind::IfElse => Some(JavaControlKind::Conditional),
+        RegionKind::Switch => Some(JavaControlKind::Switch),
+        RegionKind::Loop => Some(
+            match region
+                .loop_region
+                .as_ref()
+                .map(|loop_region| loop_region.shape)
+            {
+                Some(LoopShape::For) => JavaControlKind::ForLoop,
+                Some(LoopShape::DoWhile) => JavaControlKind::DoWhileLoop,
+                Some(LoopShape::EnhancedFor) => JavaControlKind::EnhancedForLoop,
+                // §11.6 形态不可判：保留语句树已经采用的 while 记法。
+                _ => JavaControlKind::WhileLoop,
+            },
+        ),
+        RegionKind::Sequence
+        | RegionKind::Exception
+        | RegionKind::Irreducible
+        | RegionKind::Unstructured
+        | RegionKind::Unknown => None,
+    }
+}
+
+/// 结构的控制条件。短路条件没有单一表达式节点指代整个条件，`Unknown` 不猜测，
+/// 两者都留空（§8、§4.3 规则 4）。
+fn control_condition(condition: Option<&ControlCondition>) -> Option<JavaExpressionId> {
+    match condition? {
+        ControlCondition::Simple { nodes, .. } => nodes.first().cloned(),
+        ControlCondition::ShortCircuit { .. } | ControlCondition::Unknown { .. } => None,
+    }
+}
+
+/// 沿 region 父链上溯到最近的*控制结构*祖先；中间的非结构 region 不是控制祖先。
+fn nearest_control_ancestor(
+    parent_of: &BTreeMap<String, Option<String>>,
+    projected: &BTreeSet<String>,
+    region: &StructuredRegion,
+) -> Option<JavaControlId> {
+    let mut cursor = region.parent.as_ref().map(|id| id.as_str().to_string());
+    let mut depth = 0;
+    while let Some(parent) = cursor.take() {
+        if !projected.contains(&parent) {
+            cursor = parent_of.get(&parent).cloned().flatten();
+            depth += 1;
+            if depth > projected.len() + 1 {
+                return None;
+            }
+            continue;
+        }
+        return Some(JavaControlId::from(parent));
+    }
+    None
+}
+
+/// 把 variable 阶段（JRX-M4-007）投影到 body 的 scope / variable arena。
+///
+/// `scopes` 已经是 model 节点，原样携带；`JavaVariable` 是该阶段自己的形态，按
+/// 身份/名称/类型/角色/作用域/证据映射。`declaration_id` 保持为空：M4-F 不产出
+/// 声明节点，声明归属由 §9.2 的 `statement.declared` 表达。
+fn project_variables(
+    result: Option<&VariableRecoveryResult>,
+) -> (Vec<JavaScopeSemantic>, Vec<JavaVariableSemantic>) {
+    let Some(result) = result else {
+        return (Vec::new(), Vec::new());
+    };
+    let variables = result
+        .variables
+        .iter()
+        .map(variable_node_of)
+        .collect::<Vec<JavaVariableSemantic>>();
+    (result.scopes.clone(), variables)
+}
+
+fn variable_node_of(variable: &JavaVariable) -> JavaVariableSemantic {
+    let mut node = JavaVariableSemantic::new(
+        variable.variable_id.clone(),
+        variable_kind_of(variable.role),
+        variable.variable_type.clone(),
+        variable.provenance.clone(),
+        variable_node_status(variable.status),
+    );
+    node.name = variable.name.clone();
+    node.scope_id = variable.scope.clone();
+    node
+}
+
+fn variable_kind_of(role: VariableRole) -> JavaVariableKind {
+    match role {
+        VariableRole::InstanceParameter | VariableRole::StaticParameter => {
+            JavaVariableKind::Parameter
+        }
+        VariableRole::CatchParameter => JavaVariableKind::CatchParameter,
+        VariableRole::ResourceVariable => JavaVariableKind::Resource,
+        VariableRole::EnhancedForVariable => JavaVariableKind::EnhancedFor,
+        VariableRole::PatternVariable => JavaVariableKind::Pattern,
+        VariableRole::Synthetic | VariableRole::CompilerTemporary => JavaVariableKind::Synthetic,
+        // §6.2 的循环变量与未判定角色都是词法局部变量；不映射到猜测性的形态。
+        VariableRole::Local | VariableRole::LoopVariable | VariableRole::Unknown => {
+            JavaVariableKind::Local
+        }
+    }
+}
+
+fn variable_node_status(status: VariableRecoveryStatus) -> SemanticNodeStatus {
+    match status {
+        VariableRecoveryStatus::Complete => SemanticNodeStatus::Complete,
+        VariableRecoveryStatus::Partial => SemanticNodeStatus::Partial,
+        VariableRecoveryStatus::Approximate => SemanticNodeStatus::Approximate,
+        VariableRecoveryStatus::Unsupported => SemanticNodeStatus::Unsupported,
+        VariableRecoveryStatus::Failed => SemanticNodeStatus::Invalid,
     }
 }
 

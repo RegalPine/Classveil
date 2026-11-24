@@ -25,7 +25,7 @@ pub use artifact::{
     SqliteArtifactPublicationRepository, SqliteArtifactReferenceCheck,
 };
 pub use bootstrap::{ApplicationBootstrap, ApplicationContext, BootstrapError};
-pub use build_info::{BuildInfo, build_info};
+pub use build_info::{BuildInfo, build_info, channel_for_version};
 pub use database::{DatabaseError, SqliteDatabase};
 pub use diagnostics::{SqliteDiagnosticError, SqliteDiagnosticRepository};
 pub use error::InfrastructureError;

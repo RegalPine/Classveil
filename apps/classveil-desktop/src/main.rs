@@ -14,16 +14,22 @@ use std::sync::Arc;
 use classveil_desktop::app::ClassveilApp;
 use classveil_desktop::bootstrap::DesktopBootstrap;
 
+/// The shared build metadata, labelled as the Desktop component (JRX-TECH-018 §3.4).
+fn build_info() -> classveil_infrastructure::BuildInfo {
+    classveil_infrastructure::build_info()
+        .with_component("classveil-desktop", env!("CARGO_PKG_VERSION"))
+}
+
 fn main() -> ExitCode {
     // Version queries are answered without bootstrapping any resource.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("{}", classveil_infrastructure::build_info().to_display());
+            println!("{}", build_info().to_display());
             return ExitCode::SUCCESS;
         }
         Some("--version-json") => {
-            println!("{}", classveil_infrastructure::build_info().to_json());
+            println!("{}", build_info().to_json());
             return ExitCode::SUCCESS;
         }
         _ => {}
