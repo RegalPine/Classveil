@@ -26,6 +26,11 @@ allow = [
     # license compatible with the allowlist policy. Recorded in
     # docs/engineering/dependency-registry.md.
     "Zlib",
+    # Reviewed exception: error-code (transitive via clipboard-win/arboard,
+    # pulled by egui-winit/eframe) is BSL-1.0, an OSI-approved, FSF-free
+    # permissive license whose only distribution duty is preserving notices in
+    # the licensed source. Recorded in docs/engineering/dependency-registry.md.
+    "BSL-1.0",
 ]
 confidence-threshold = 0.8
 # Reviewed per-crate exception: option-ext (via directories/dirs-sys) is
@@ -34,6 +39,12 @@ confidence-threshold = 0.8
 # registry. Do not generalize MPL-2.0 to the global allowlist.
 exceptions = [
     { name = "option-ext", allow = ["MPL-2.0"] },
+    # Reviewed per-crate exception: epaint_default_fonts (egui embedded fonts)
+    # licenses the font *content* under OFL-1.1 and Ubuntu-font-1.0; both are
+    # permissive font licenses that place no obligation on the embedding
+    # application as long as the fonts ship unmodified (they do). Code part
+    # stays MIT OR Apache-2.0. Do not generalize to a global allow.
+    { name = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
 ]
 
 [bans]

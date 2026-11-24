@@ -15,9 +15,13 @@ use std::path::Path;
 
 use classveil_application::artifact::{ArtifactQuery, ArtifactStatus, ArtifactType};
 use classveil_application::assembly::ApplicationServices;
-use classveil_application::common::{ArtifactId, PageRequest, ProjectId, TaskId, TaskStatus};
+use classveil_application::common::{
+    ArtifactId, InputId, PageRequest, ProjectId, TaskId, TaskStatus,
+};
 use classveil_application::diagnostics::{DiagnosticFilter, DiagnosticQuery, DiagnosticSeverity};
-use classveil_application::dto::{InputSource, RegisterInputRequest, TaskProgress};
+use classveil_application::dto::{
+    CreateProjectRequest, InputSource, RegisterInputRequest, TaskProgress,
+};
 use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputScanOptions, InputScanStatus, ScanInputRequest};
 use classveil_application::result::TaskResultDto;
@@ -246,7 +250,42 @@ pub struct ConfigView {
     pub file_enabled: bool,
 }
 
+/// One row in the Input browser (M6-WF-01, §5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputItem {
+    /// Input id text.
+    pub id: String,
+    /// Classified source kind (Class/Jar/Zip/Directory).
+    pub kind: String,
+    /// Source file/dir name.
+    pub name: String,
+    /// Class count from the scan, once known.
+    pub class_count: Option<u64>,
+    /// Registration/scan status name.
+    pub status: String,
+}
+
 // --- Presenters (§8) -------------------------------------------------------
+
+/// Creates a project through the Project Service (M6-WF-01, §5.2). Mirrors the
+/// CLI `project create` path; no desktop-side defaulting of business fields.
+pub fn create_project(
+    services: &ApplicationServices,
+    name: String,
+    description: Option<String>,
+    path: Option<std::path::PathBuf>,
+) -> ViewResult<ProjectItem> {
+    let dto = services.project.create_project(CreateProjectRequest {
+        name,
+        description,
+        workspace_path: path,
+    })?;
+    Ok(ProjectItem {
+        id: dto.id.to_string(),
+        name: dto.name,
+        description: dto.description,
+    })
+}
 
 /// Lists projects (§5.2).
 pub fn present_projects(
@@ -406,6 +445,70 @@ pub fn present_artifacts(
             readable: a.status == ArtifactStatus::Available,
         })
         .collect())
+}
+
+/// Lists a project's registered inputs (M6-WF-01, §5.3).
+pub fn present_inputs(
+    services: &ApplicationServices,
+    project_id: &ProjectId,
+    limit: u32,
+) -> ViewResult<Vec<InputItem>> {
+    let page = services
+        .input
+        .list_inputs(project_id, PageRequest::first(limit))?;
+    Ok(page
+        .items
+        .iter()
+        .map(|i| InputItem {
+            id: i.id.to_string(),
+            kind: format!("{:?}", i.source_kind),
+            name: i.source_name.clone(),
+            class_count: i.class_count,
+            status: format!("{:?}", i.status),
+        })
+        .collect())
+}
+
+/// Removes one registered input (M6-WF-01, §5.3).
+pub fn remove_input(services: &ApplicationServices, input_id: &InputId) -> ViewResult<()> {
+    services.input.remove_input(input_id)?;
+    Ok(())
+}
+
+/// Lists every *available* generated-source artifact of a task as
+/// (artifact id, display name) — the source of Source Viewer tabs and of the
+/// class outline view (M6-WF-01, §5.7).
+pub fn source_artifacts(
+    services: &ApplicationServices,
+    task_id: &TaskId,
+) -> ViewResult<Vec<(ArtifactId, String)>> {
+    let page = services
+        .artifact_application
+        .list(task_id, ArtifactQuery::default())?;
+    Ok(page
+        .items
+        .iter()
+        .filter(|a| {
+            a.artifact_type == ArtifactType::SourceCode && a.status == ArtifactStatus::Available
+        })
+        .map(|a| (a.id.clone(), a.display_name.as_str().to_string()))
+        .collect())
+}
+
+/// Whether a source artifact's display name belongs to a binary class name
+/// (`com.example.Foo` ↔ `Foo.java`). A class matches the artifact named after
+/// any segment of its inner-class chain; a miss is a miss — nothing is
+/// guessed (§5.7).
+#[must_use]
+pub fn source_matches_class(display_name: &str, class_id: &str) -> bool {
+    let stem = display_name
+        .rsplit_once('.')
+        .map_or(display_name, |(s, _)| s);
+    if stem.is_empty() {
+        return false;
+    }
+    let simple = class_id.rsplit('.').next().unwrap_or(class_id);
+    simple.split('$').any(|segment| segment == stem)
 }
 
 /// Reads a source artifact through the Artifact Service (§5.7, DT-011). The
@@ -647,6 +750,14 @@ mod tests {
         assert_eq!(view.classes.len(), 1);
         assert_eq!(view.classes[0].method_partial, 1);
         assert_eq!(view.classes[0].status, "Partial");
+    }
+
+    #[test]
+    fn source_matching_binds_classes_to_their_artifacts() {
+        assert!(source_matches_class("Foo.java", "com.example.Foo"));
+        assert!(source_matches_class("Bar.java", "com.example.Foo$Bar"));
+        assert!(!source_matches_class("Baz.java", "com.example.Foo"));
+        assert!(!source_matches_class(".java", "com.example.Foo"));
     }
 
     #[test]

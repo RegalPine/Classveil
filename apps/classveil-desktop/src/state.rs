@@ -105,6 +105,28 @@ impl<T> ViewState<T> {
     }
 }
 
+/// One open Java Source Viewer tab (M6-WF-01, TECH-013 §13.2). The tab is
+/// identified by its artifact id; content lives behind the app's per-tab
+/// view states, never here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTab {
+    /// Artifact the tab shows.
+    pub artifact_id: String,
+    /// User-visible tab label (artifact display name).
+    pub label: String,
+}
+
+/// UI theme preference (M6-WF-01, TECH-013 §14.1). Persistence of the choice
+/// is a registered M7 follow-up; within a session it applies immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// egui dark visuals (default).
+    #[default]
+    Dark,
+    /// egui light visuals.
+    Light,
+}
+
 /// The global, cross-page UI state (§4.3).
 #[derive(Debug, Clone)]
 pub struct DesktopState {
@@ -117,6 +139,12 @@ pub struct DesktopState {
     /// Whether a long-running action is in flight (drives the busy indicator,
     /// never a fake progress bar — §7.4).
     pub busy: bool,
+    /// Open Source Viewer tabs, in open order (TECH-013 §13.2).
+    pub tabs: Vec<SourceTab>,
+    /// The active tab's artifact id, when any tab is open.
+    pub active_tab: Option<String>,
+    /// Theme preference for this session (§14.1).
+    pub theme: Theme,
 }
 
 impl Default for DesktopState {
@@ -126,6 +154,9 @@ impl Default for DesktopState {
             selected_project: None,
             selected_task: None,
             busy: false,
+            tabs: Vec::new(),
+            active_tab: None,
+            theme: Theme::default(),
         }
     }
 }
@@ -147,6 +178,46 @@ impl DesktopState {
         let next = (current + delta).rem_euclid(len);
         self.active_page = Page::ALL[next as usize];
         self.active_page
+    }
+
+    /// Opens (or focuses) a source tab (§13.2). Returns `true` when the tab
+    /// was newly created, so the caller knows to load its content.
+    pub fn open_tab(&mut self, artifact_id: &str, label: &str) -> bool {
+        if self.tabs.iter().any(|t| t.artifact_id == artifact_id) {
+            self.active_tab = Some(artifact_id.to_string());
+            return false;
+        }
+        self.tabs.push(SourceTab {
+            artifact_id: artifact_id.to_string(),
+            label: label.to_string(),
+        });
+        self.active_tab = Some(artifact_id.to_string());
+        true
+    }
+
+    /// Closes a tab and focuses a neighbour. Returns the new active id (or
+    /// `None` when no tabs remain); the caller drops the closed tab's content.
+    pub fn close_tab(&mut self, artifact_id: &str) -> Option<String> {
+        let Some(index) = self.tabs.iter().position(|t| t.artifact_id == artifact_id) else {
+            return self.active_tab.clone();
+        };
+        self.tabs.remove(index);
+        if self.active_tab.as_deref() == Some(artifact_id) {
+            let fallback = self
+                .tabs
+                .get(index)
+                .or_else(|| index.checked_sub(1).and_then(|i| self.tabs.get(i)))
+                .map(|t| t.artifact_id.clone());
+            self.active_tab = fallback;
+        }
+        self.active_tab.clone()
+    }
+
+    /// Focuses an existing tab; unknown ids are ignored honestly.
+    pub fn select_tab(&mut self, artifact_id: &str) {
+        if self.tabs.iter().any(|t| t.artifact_id == artifact_id) {
+            self.active_tab = Some(artifact_id.to_string());
+        }
     }
 }
 
@@ -191,5 +262,38 @@ mod tests {
         assert!(error.is_error());
         assert!(!error.is_ready());
         assert_eq!(ViewState::<Vec<u8>>::Empty.data(), None);
+    }
+
+    #[test]
+    fn opening_an_existing_tab_focuses_it_without_duplicating() {
+        let mut state = DesktopState::default();
+        assert!(state.open_tab("a-1", "Foo.java"));
+        assert!(!state.open_tab("a-1", "Foo.java"));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab.as_deref(), Some("a-1"));
+    }
+
+    #[test]
+    fn closing_a_tab_focuses_a_neighbour_and_the_last_close_empties() {
+        let mut state = DesktopState::default();
+        state.open_tab("a-1", "Foo.java");
+        state.open_tab("a-2", "Bar.java");
+        // Active is a-2; closing it falls back to a-1.
+        assert_eq!(state.close_tab("a-2").as_deref(), Some("a-1"));
+        assert_eq!(state.close_tab("a-1").as_deref(), None);
+        assert!(state.tabs.is_empty());
+        // Closing a non-active tab keeps the active focus.
+        state.open_tab("a-1", "Foo.java");
+        state.open_tab("a-2", "Bar.java");
+        state.select_tab("a-1");
+        assert_eq!(state.close_tab("a-2").as_deref(), Some("a-1"));
+    }
+
+    #[test]
+    fn select_tab_ignores_unknown_ids() {
+        let mut state = DesktopState::default();
+        state.open_tab("a-1", "Foo.java");
+        state.select_tab("missing");
+        assert_eq!(state.active_tab.as_deref(), Some("a-1"));
     }
 }

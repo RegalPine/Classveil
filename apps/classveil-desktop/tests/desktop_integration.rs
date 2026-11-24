@@ -506,3 +506,179 @@ fn dt020_desktop_presenters_agree_with_the_shared_services() {
     assert_eq!(view_model.partial_classes, flat.partial_class_count);
     assert_eq!(view_model.failed_classes, flat.failed_class_count);
 }
+
+// ===========================================================================
+// M6-WF-01: Desktop workflow completion (DT-021..DT-024)
+// ===========================================================================
+
+/// Same background drive as [`run_decompile`] but for any classified
+/// [`InputSource`] (directory / archive / single class), mirroring what the
+/// Inputs and Decompile pages submit after `detect_input_source` (M6-WF-01).
+fn run_decompile_source(
+    services: &Arc<ApplicationServices>,
+    project: &str,
+    source: InputSource,
+) -> (String, Vec<DesktopMessage>) {
+    let (tx, rx) = std::sync::mpsc::channel::<DesktopMessage>();
+    let runner = TaskRunner::new(Arc::clone(services), tx);
+    let handle = runner.submit_decompile(DecompileSpec {
+        project_id: project.to_string(),
+        source,
+        options: DecompileOptions::default(),
+    });
+    let mut task_id = None;
+    let mut messages = Vec::new();
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(120) {
+            panic!("decompile did not finish within 120s");
+        }
+        let Ok(message) = rx.recv_timeout(Duration::from_millis(200)) else {
+            continue;
+        };
+        let done = matches!(
+            message,
+            DesktopMessage::TaskFinished(_) | DesktopMessage::ActionFailed { .. }
+        );
+        if let DesktopMessage::TaskSubmitted { task_id: t } = &message {
+            task_id = Some(t.clone());
+        }
+        messages.push(message);
+        if done {
+            break;
+        }
+    }
+    handle.join();
+    (
+        task_id.expect("TaskSubmitted precedes completion"),
+        messages,
+    )
+}
+
+// --- DT-021: Project create + open through the presenter layer ---
+
+#[test]
+fn dt021_project_create_and_open_round_trip() {
+    let session = session();
+    let created = view::create_project(
+        &session.services,
+        "m6-project".into(),
+        Some("created from the desktop".into()),
+        None,
+    )
+    .expect("create project");
+    assert_eq!(created.name, "m6-project");
+    let list = view::present_projects(&session.services, 100).expect("list");
+    assert!(
+        list.iter().any(|p| p.id == created.id),
+        "a created project must appear in the list"
+    );
+    // "Open" reads the authoritative record back through the same service.
+    let opened = session
+        .services
+        .project
+        .get_project(&ProjectId::from(created.id.as_str()))
+        .expect("open project");
+    assert_eq!(opened.name, "m6-project");
+}
+
+// --- DT-022: Directory input register → scan → list → remove ---
+
+#[test]
+fn dt022_directory_input_scan_list_and_remove() {
+    let session = session();
+    let pid = ProjectId::from(session.project.as_str());
+    let dir = session._tmp.path().join("inputs");
+    std::fs::create_dir(&dir).expect("mkdir");
+    std::fs::copy(corpus_class("Constants"), dir.join("Constants.class")).expect("copy");
+
+    let source = classveil_desktop::runtime::detect_input_source(&dir);
+    assert!(
+        matches!(source, InputSource::Directory(_)),
+        "a directory path must classify as Directory"
+    );
+    let scan = view::present_input_scan(&session.services, &pid, source).expect("scan");
+    assert_eq!(scan.class_entries, 1);
+
+    let items = view::present_inputs(&session.services, &pid, 100).expect("list");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, "Directory");
+    assert_eq!(items[0].class_count, Some(1));
+
+    view::remove_input(
+        &session.services,
+        &classveil_application::common::InputId::from(items[0].id.as_str()),
+    )
+    .expect("remove");
+    let after = view::present_inputs(&session.services, &pid, 100).expect("list after");
+    assert!(after.is_empty(), "removal must take the input off the list");
+}
+
+// --- DT-023: Directory decompile end-to-end through the background runner ---
+
+#[test]
+fn dt023_directory_decompile_publishes_results() {
+    let session = session();
+    let dir = session._tmp.path().join("batch");
+    std::fs::create_dir(&dir).expect("mkdir");
+    std::fs::copy(corpus_class("Constants"), dir.join("Constants.class")).expect("copy");
+
+    let (task_id, messages) = run_decompile_source(
+        &session.services,
+        &session.project,
+        classveil_desktop::runtime::detect_input_source(&dir),
+    );
+    let status = outcome_status(&messages);
+    assert!(
+        matches!(status, TaskStatus::Completed | TaskStatus::Partial),
+        "directory submission reached {status:?}"
+    );
+    let tid = TaskId::from(task_id.as_str());
+    let index = view::source_artifacts(&session.services, &tid).expect("artifact index");
+    assert!(
+        !index.is_empty(),
+        "a directory run publishes source artifacts"
+    );
+}
+
+// --- DT-024: Source index → class match → real artifact outline ---
+
+#[test]
+fn dt024_source_artifacts_match_classes_and_yield_outlines() {
+    let session = session();
+    let (task_id, _messages) = run_decompile(
+        &session.services,
+        &session.project,
+        &corpus_class("Constants"),
+    );
+    let tid = TaskId::from(task_id.as_str());
+    let index = view::source_artifacts(&session.services, &tid).expect("index");
+    let (artifact_id, display_name) = &index[0];
+
+    // The class-result row finds its artifact through the pure matcher.
+    let result = view::present_result(&session.services, &tid)
+        .expect("result")
+        .expect("published");
+    let class = result
+        .classes
+        .iter()
+        .find(|c| view::source_matches_class(display_name, &c.class_id))
+        .expect("one class row matches its source artifact");
+
+    let source = view::present_source(&session.services, artifact_id).expect("source text");
+    let rows = classveil_desktop::outline::outline_of(&source.text);
+    assert!(
+        !rows.is_empty(),
+        "generated source outlines at least one type"
+    );
+    let outlined = rows
+        .iter()
+        .find(|c| !c.methods.is_empty())
+        .expect("the recovered class exposes methods");
+    assert_eq!(source.line_count, source.text.lines().count().max(1));
+    // Outlines carry real line positions into the 1..=line_count range.
+    for method in &outlined.methods {
+        assert!(method.line >= 1 && method.line <= source.line_count);
+    }
+    assert!(!class.class_id.is_empty());
+}

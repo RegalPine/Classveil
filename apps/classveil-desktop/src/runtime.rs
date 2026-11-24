@@ -8,6 +8,7 @@
 //! (DT-020) — and never fabricates progress: real counts are forwarded, absent
 //! ones stay `None` (§7.4, DT-006).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
@@ -164,6 +165,32 @@ fn drive(
     Ok(())
 }
 
+/// Classifies a user-chosen path into an [`InputSource`] (M6-WF-01): a
+/// directory is a Directory, archive extensions (jar/zip/war/ear, case
+/// insensitive) are Archives, everything else is treated as a single class
+/// file and validated by the Input Service — the desktop never guesses
+/// business semantics (§5.3, mirrors the CLI/WF-103 detection).
+#[must_use]
+pub fn detect_input_source(path: &Path) -> InputSource {
+    if path.is_dir() {
+        return InputSource::Directory(path.to_path_buf());
+    }
+    let archive = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jar" | "zip" | "war" | "ear"
+            )
+        });
+    if archive {
+        InputSource::Archive(path.to_path_buf())
+    } else {
+        InputSource::ClassFile(path.to_path_buf())
+    }
+}
+
 /// Requests cancellation through the Task Service, forwarding the accepted
 /// state so the UI can distinguish "requested" from "completed" (§5.5, DT-007).
 pub fn request_cancellation(
@@ -181,6 +208,32 @@ mod tests {
     // These tests exercise the *message plumbing and non-fabrication rules*
     // without a full engine run; DT-005/006/018 (real submission) live in
     // `tests/desktop_integration.rs` against the shared services.
+
+    #[test]
+    fn path_detection_matches_the_input_taxonomy() {
+        // Directory vs archive vs single class (case-insensitive extension).
+        let dir = std::env::temp_dir();
+        assert!(matches!(
+            detect_input_source(&dir),
+            InputSource::Directory(_)
+        ));
+        assert!(matches!(
+            detect_input_source(Path::new("/x/y.jar")),
+            InputSource::Archive(_)
+        ));
+        assert!(matches!(
+            detect_input_source(Path::new("/x/Y.ZIP")),
+            InputSource::Archive(_)
+        ));
+        assert!(matches!(
+            detect_input_source(Path::new("/x/Y.class")),
+            InputSource::ClassFile(_)
+        ));
+        assert!(matches!(
+            detect_input_source(Path::new("/x/noextension")),
+            InputSource::ClassFile(_)
+        ));
+    }
 
     #[test]
     fn terminal_status_set_matches_runtime_expectation() {

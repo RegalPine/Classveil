@@ -8,19 +8,22 @@
 //! (§7.1, §13.3, DT-018). Rendering itself is not unit-tested (headless CI has
 //! no display); the tested surface is `view`/`runtime`/`state`/`bootstrap`.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use classveil_application::common::{ArtifactId, ProjectId, TaskId};
-use classveil_application::dto::{DecompileOptions, InputSource};
+use classveil_application::common::{ArtifactId, InputId, ProjectId, TaskId};
+use classveil_application::dto::DecompileOptions;
 use classveil_infrastructure::ApplicationContext;
 
 use crate::message::DesktopMessage;
-use crate::runtime::{DecompileSpec, TaskRunner};
-use crate::state::{DesktopState, Page, ViewState};
+use crate::outline::{self, ClassOutline};
+use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
+use crate::state::{DesktopState, Page, Theme, ViewState};
 use crate::view::{
-    self, ArtifactItem, ClassView, ConfigView, CountsView, DiagnosticItem, IntegrityView,
-    ProjectItem, ResultView, SourceView, TaskItem, ViewError, ViewResult,
+    self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
+    IntegrityView, ProjectItem, ResultView, SourceView, TaskItem, ViewResult,
 };
 
 /// The application context id used when none is selected yet (§4.3). The UI
@@ -34,9 +37,15 @@ pub type Job = Box<dyn FnOnce() -> Loaded + Send>;
 #[derive(Debug)]
 pub enum Loaded {
     Projects(ViewResult<Vec<ProjectItem>>),
+    Created(ViewResult<ProjectItem>),
+    Inputs(ViewResult<Vec<InputItem>>),
+    Scan(ViewResult<InputScanView>),
+    Removed(ViewResult<InputId>),
     Tasks(ViewResult<Vec<TaskItem>>),
     Result(ViewResult<Option<ResultView>>),
-    Source(ViewResult<SourceView>),
+    ArtifactIndex(ViewResult<Vec<(ArtifactId, String)>>),
+    /// A source tab resolved for one artifact id (M6-WF-01 tabs).
+    Source(String, ViewResult<SourceView>),
     Artifacts(ViewResult<Vec<ArtifactItem>>),
     Diagnostics(ViewResult<Vec<DiagnosticItem>>),
     Counts(ViewResult<CountsView>),
@@ -58,9 +67,14 @@ pub struct ClassveilApp {
     _loader: std::thread::JoinHandle<()>,
     // Per-page view state (§6.2). Kept as explicit states, never parallel bools.
     projects: ViewState<Vec<ProjectItem>>,
+    inputs: ViewState<Vec<InputItem>>,
+    scan: ViewState<InputScanView>,
     tasks: ViewState<Vec<TaskItem>>,
     result: ViewState<Option<ResultView>>,
-    source: ViewState<SourceView>,
+    artifact_index: ViewState<Vec<(ArtifactId, String)>>,
+    /// Per-tab source content and the outline derived from it (M6-WF-01).
+    tab_content: HashMap<String, ViewState<SourceView>>,
+    tab_outlines: HashMap<String, Vec<ClassOutline>>,
     artifacts: ViewState<Vec<ArtifactItem>>,
     diagnostics: ViewState<Vec<DiagnosticItem>>,
     counts: ViewState<CountsView>,
@@ -68,6 +82,11 @@ pub struct ClassveilApp {
     integrity: ViewState<IntegrityView>,
     notice: Option<String>,
     decompile_path: String,
+    input_path: String,
+    export_dir: String,
+    project_name: String,
+    project_desc: String,
+    project_path: String,
 }
 
 impl ClassveilApp {
@@ -102,9 +121,13 @@ impl ClassveilApp {
             jobs_tx,
             _loader,
             projects: ViewState::Idle,
+            inputs: ViewState::Idle,
+            scan: ViewState::Idle,
             tasks: ViewState::Idle,
             result: ViewState::Idle,
-            source: ViewState::Idle,
+            artifact_index: ViewState::Idle,
+            tab_content: HashMap::new(),
+            tab_outlines: HashMap::new(),
             artifacts: ViewState::Idle,
             diagnostics: ViewState::Idle,
             counts: ViewState::Idle,
@@ -112,6 +135,11 @@ impl ClassveilApp {
             integrity: ViewState::Idle,
             notice: None,
             decompile_path: String::new(),
+            input_path: String::new(),
+            export_dir: String::new(),
+            project_name: String::new(),
+            project_desc: String::new(),
+            project_path: String::new(),
         }
     }
 
@@ -193,6 +221,26 @@ impl ClassveilApp {
                 self.projects = list_or_empty(items);
             }
             Loaded::Projects(Err(e)) => self.projects = ViewState::Error(e.display()),
+            Loaded::Created(Ok(project)) => {
+                self.notice = Some(format!("created project {}", project.id));
+                self.state.selected_project = Some(project.id);
+                self.reload_projects();
+            }
+            Loaded::Created(Err(e)) => self.notice = Some(e.display()),
+            Loaded::Inputs(Ok(items)) => {
+                self.inputs = list_or_empty(items);
+            }
+            Loaded::Inputs(Err(e)) => self.inputs = ViewState::Error(e.display()),
+            Loaded::Scan(Ok(scan)) => {
+                self.scan = ViewState::Ready(scan);
+                self.reload_inputs();
+            }
+            Loaded::Scan(Err(e)) => self.scan = ViewState::Error(e.display()),
+            Loaded::Removed(Ok(id)) => {
+                self.notice = Some(format!("removed input {id}"));
+                self.reload_inputs();
+            }
+            Loaded::Removed(Err(e)) => self.notice = Some(e.display()),
             Loaded::Tasks(Ok(items)) => {
                 self.tasks = list_or_empty(items);
             }
@@ -200,8 +248,28 @@ impl ClassveilApp {
             Loaded::Result(Ok(Some(view))) => self.result = ViewState::Ready(Some(view)),
             Loaded::Result(Ok(None)) => self.result = ViewState::Empty,
             Loaded::Result(Err(e)) => self.result = ViewState::Error(e.display()),
-            Loaded::Source(Ok(view)) => self.source = ViewState::Ready(view),
-            Loaded::Source(Err(e)) => self.source = ViewState::Error(e.display()),
+            Loaded::ArtifactIndex(Ok(list)) => {
+                let auto_open = list.first().cloned();
+                self.artifact_index = list_or_empty(list);
+                // First index load on the viewer page focuses the first
+                // source, so "open a class" is one click from a task (M6-WF-01).
+                if self.state.tabs.is_empty()
+                    && self.state.active_page == Page::SourceViewer
+                    && let Some((id, name)) = auto_open
+                {
+                    self.open_source_tab(id.as_str(), &name);
+                }
+            }
+            Loaded::ArtifactIndex(Err(e)) => self.artifact_index = ViewState::Error(e.display()),
+            Loaded::Source(artifact_id, Ok(src)) => {
+                let outlines = outline::outline_of(&src.text);
+                self.tab_outlines.insert(artifact_id.clone(), outlines);
+                self.tab_content.insert(artifact_id, ViewState::Ready(src));
+            }
+            Loaded::Source(artifact_id, Err(e)) => {
+                self.tab_content
+                    .insert(artifact_id, ViewState::Error(e.display()));
+            }
             Loaded::Artifacts(Ok(items)) => {
                 self.artifacts = list_or_empty(items);
             }
@@ -252,35 +320,131 @@ impl ClassveilApp {
         self.result = ViewState::Loading;
         let services = Arc::clone(&self.services);
         self.spawn(move || Loaded::Result(view::present_result(&services, &task_id)));
+        self.load_artifact_index();
     }
 
-    fn load_source(&mut self) {
+    /// Loads the (artifact id, display name) index of the selected task's
+    /// available sources — the join key for class → source tabs (M6-WF-01).
+    fn load_artifact_index(&mut self) {
         let Some(task_id) = self.task_id() else {
-            self.source = ViewState::Error("no task selected".into());
+            self.artifact_index = ViewState::Error("no task selected".into());
             return;
         };
-        self.source = ViewState::Loading;
+        self.artifact_index = ViewState::Loading;
         let services = Arc::clone(&self.services);
-        self.spawn(
-            move || match view::find_source_artifact(&services, &task_id) {
-                Ok(Some(id)) => Loaded::Source(view::present_source(&services, &id)),
-                Ok(None) => Loaded::Source(Err(ViewError::new(
-                    "CV-APP-NOT-001",
-                    "no source artifact for this task",
-                ))),
-                Err(e) => Loaded::Source(Err(e)),
-            },
-        );
+        self.spawn(move || Loaded::ArtifactIndex(view::source_artifacts(&services, &task_id)));
     }
 
-    fn load_artifacts(&mut self) {
-        let Some(task_id) = self.task_id() else {
-            self.artifacts = ViewState::Error("no task selected".into());
+    /// Opens (or focuses) a source tab and makes the viewer active; loading a
+    /// tab the first time runs off the UI thread (M6-WF-01, TECH-013 §13.2).
+    fn open_source_tab(&mut self, artifact_id: &str, label: &str) {
+        let created = self.state.open_tab(artifact_id, label);
+        self.state.navigate(Page::SourceViewer);
+        if created || !self.tab_content.contains_key(artifact_id) {
+            self.ensure_tab_loaded(artifact_id);
+        }
+    }
+
+    fn ensure_tab_loaded(&mut self, artifact_id: &str) {
+        let already = self
+            .tab_content
+            .get(artifact_id)
+            .is_some_and(|s| matches!(s, ViewState::Loading | ViewState::Ready(_)));
+        if already {
             return;
-        };
-        self.artifacts = ViewState::Loading;
+        }
+        self.tab_content
+            .insert(artifact_id.to_string(), ViewState::Loading);
         let services = Arc::clone(&self.services);
-        self.spawn(move || Loaded::Artifacts(view::present_artifacts(&services, &task_id)));
+        let id = ArtifactId::from(artifact_id);
+        let key = artifact_id.to_string();
+        self.spawn(move || Loaded::Source(key, view::present_source(&services, &id)));
+    }
+
+    fn reload_inputs(&mut self) {
+        self.inputs = ViewState::Loading;
+        let services = Arc::clone(&self.services);
+        let project_id = self.project_id();
+        self.spawn(move || Loaded::Inputs(view::present_inputs(&services, &project_id, 100)));
+    }
+
+    fn scan_input(&mut self) {
+        let raw = self.input_path.trim().to_string();
+        if raw.is_empty() {
+            self.scan = ViewState::Error("enter a class, jar, zip or directory path".into());
+            return;
+        }
+        self.scan = ViewState::Loading;
+        let services = Arc::clone(&self.services);
+        let project_id = self.project_id();
+        self.spawn(move || {
+            let source = detect_input_source(Path::new(&raw));
+            Loaded::Scan(view::present_input_scan(&services, &project_id, source))
+        });
+    }
+
+    fn remove_input_row(&mut self, input_id: String) {
+        let services = Arc::clone(&self.services);
+        self.spawn(move || {
+            Loaded::Removed(
+                view::remove_input(&services, &InputId::from(input_id.as_str()))
+                    .map(move |_| InputId::from(input_id.as_str())),
+            )
+        });
+    }
+
+    fn create_new_project(&mut self) {
+        let name = self.project_name.trim().to_string();
+        if name.is_empty() {
+            self.notice = Some("project name is required".into());
+            return;
+        }
+        let description =
+            (!self.project_desc.trim().is_empty()).then(|| self.project_desc.trim().to_string());
+        let path =
+            (!self.project_path.trim().is_empty()).then(|| PathBuf::from(self.project_path.trim()));
+        let services = Arc::clone(&self.services);
+        self.spawn(move || {
+            Loaded::Created(view::create_project(&services, name, description, path))
+        });
+    }
+
+    fn cancel_one(&mut self, task_id: String) {
+        self.tasks = ViewState::Loading;
+        let services = Arc::clone(&self.services);
+        let project_id = self.project_id();
+        self.spawn(move || {
+            // "Requested" is not "completed": re-read the list afterwards so
+            // the row shows the authoritative state (§5.5, DT-007).
+            let _ = view::cancel_task(&services, &TaskId::from(task_id.as_str()));
+            Loaded::Tasks(view::present_tasks(&services, &project_id, 100))
+        });
+    }
+
+    fn export_one(&mut self, artifact_id: String, display_name: String) {
+        let dir = self.export_dir.trim().to_string();
+        if dir.is_empty() {
+            self.notice = Some("set an export directory first".into());
+            return;
+        }
+        let services = Arc::clone(&self.services);
+        self.spawn(move || {
+            let target = Path::new(&dir).join(&display_name);
+            Loaded::Exported(view::export_artifact(
+                &services,
+                &ArtifactId::from(artifact_id.as_str()),
+                &target,
+            ))
+        });
+    }
+
+    fn submit_decompile(&mut self, source_path: String) {
+        let spec = DecompileSpec {
+            project_id: self.project_id().to_string(),
+            source: detect_input_source(Path::new(&source_path)),
+            options: DecompileOptions::default(),
+        };
+        self.runner.submit_decompile(spec);
     }
 
     fn load_diagnostics(&mut self) {
@@ -318,26 +482,28 @@ impl ClassveilApp {
         self.spawn(move || Loaded::Integrity(view::verify_artifact(&services, &artifact_id)));
     }
 
-    fn submit_decompile(&mut self, source_path: String) {
-        let spec = DecompileSpec {
-            project_id: self.project_id().to_string(),
-            source: InputSource::ClassFile(std::path::PathBuf::from(source_path)),
-            options: DecompileOptions::default(),
+    fn load_artifacts(&mut self) {
+        let Some(task_id) = self.task_id() else {
+            self.artifacts = ViewState::Error("no task selected".into());
+            return;
         };
-        self.runner.submit_decompile(spec);
+        self.artifacts = ViewState::Loading;
+        let services = Arc::clone(&self.services);
+        self.spawn(move || Loaded::Artifacts(view::present_artifacts(&services, &task_id)));
     }
 
     /// Loads a page's data when it becomes active, off the UI thread (§6.3).
     fn on_enter(&mut self, page: Page) {
         match page {
             Page::Projects => self.reload_projects(),
+            Page::Inputs => self.reload_inputs(),
             Page::Tasks => self.reload_tasks(),
             Page::Settings => self.load_config(),
             Page::Results => self.load_result(),
-            Page::SourceViewer => self.load_source(),
+            Page::SourceViewer => self.load_artifact_index(),
             Page::Artifacts => self.load_artifacts(),
             Page::Diagnostics => self.load_diagnostics(),
-            Page::Dashboard | Page::Inputs | Page::Decompile => {}
+            Page::Dashboard | Page::Decompile => {}
         }
     }
 
@@ -395,6 +561,12 @@ impl eframe::App for ClassveilApp {
             self.render_page(ui, page);
         });
 
+        // Session theme (M6-WF-01, TECH-013 §14.1).
+        ctx.set_visuals(match self.state.theme {
+            Theme::Dark => egui::Visuals::dark(),
+            Theme::Light => egui::Visuals::light(),
+        });
+
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
@@ -406,6 +578,24 @@ impl ClassveilApp {
     fn render_page(&mut self, ui: &mut egui::Ui, page: Page) {
         match page {
             Page::Projects => {
+                ui.group(|ui| {
+                    ui.label("Create project:");
+                    ui.horizontal(|ui| {
+                        ui.label("name");
+                        ui.text_edit_singleline(&mut self.project_name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("desc");
+                        ui.text_edit_singleline(&mut self.project_desc);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("path");
+                        ui.text_edit_singleline(&mut self.project_path);
+                    });
+                    if ui.button("Create").clicked() {
+                        self.create_new_project();
+                    }
+                });
                 if ui.button("Reload").clicked() {
                     self.reload_projects();
                 }
@@ -415,12 +605,67 @@ impl ClassveilApp {
                         for item in items {
                             let selected =
                                 self.state.selected_project.as_deref() == Some(item.id.as_str());
-                            if ui
-                                .selectable_label(selected, format!("{} — {}", item.id, item.name))
-                                .clicked()
-                            {
-                                self.state.selected_project = Some(item.id.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        format!("{} — {}", item.id, item.name),
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.selected_project = Some(item.id.clone());
+                                }
+                                if ui.button("open").clicked() {
+                                    self.state.selected_project = Some(item.id.clone());
+                                    self.notice = Some(format!("project {} open", item.id));
+                                }
+                            });
+                        }
+                    }
+                    other => render_placeholder(ui, &other),
+                }
+            }
+            Page::Inputs => {
+                ui.horizontal(|ui| {
+                    ui.label("Class / JAR / ZIP / directory path:");
+                    ui.text_edit_singleline(&mut self.input_path);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Scan & register").clicked() {
+                        self.scan_input();
+                    }
+                    if ui.button("Reload list").clicked() {
+                        self.reload_inputs();
+                    }
+                });
+                let scan_snapshot = self.scan.clone();
+                ui.group(|ui| match scan_snapshot {
+                    ViewState::Ready(s) => {
+                        ui.label(format!(
+                            "scan {} · entries {} · classes {} · rejected {} · warnings {} · errors {}",
+                            s.status,
+                            s.total_entries,
+                            s.class_entries,
+                            s.rejected_entries,
+                            s.warning_count,
+                            s.error_count
+                        ));
+                    }
+                    other => render_placeholder(ui, &other),
+                });
+                let list = self.inputs.clone();
+                match list {
+                    ViewState::Ready(items) => {
+                        for item in items {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}  {}  {}  classes {:?}  [{}]",
+                                    item.id, item.kind, item.name, item.class_count, item.status
+                                ));
+                                if ui.button("remove").clicked() {
+                                    self.remove_input_row(item.id.clone());
+                                }
+                            });
                         }
                     }
                     other => render_placeholder(ui, &other),
@@ -433,6 +678,7 @@ impl ClassveilApp {
                 let snapshot = self.tasks.clone();
                 match snapshot {
                     ViewState::Ready(items) => {
+                        let mut cancel: Option<String> = None;
                         for item in items {
                             let selected =
                                 self.state.selected_task.as_deref() == Some(item.id.as_str());
@@ -442,9 +688,17 @@ impl ClassveilApp {
                                 item.status,
                                 progress_line(&item.progress)
                             );
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.state.selected_task = Some(item.id.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.state.selected_task = Some(item.id.clone());
+                                }
+                                if !item.status.is_terminal() && ui.button("cancel").clicked() {
+                                    cancel = Some(item.id.clone());
+                                }
+                            });
+                        }
+                        if let Some(id) = cancel {
+                            self.cancel_one(id);
                         }
                     }
                     other => render_placeholder(ui, &other),
@@ -455,48 +709,136 @@ impl ClassveilApp {
                     self.load_result();
                 }
                 let snapshot = self.result.clone();
+                let index = self.artifact_index.clone();
+                let mut open_class: Option<String> = None;
                 match snapshot {
-                    ViewState::Ready(Some(view)) => render_result(ui, &view),
+                    ViewState::Ready(Some(view)) => {
+                        open_class = render_result(ui, &view, &index);
+                    }
                     ViewState::Ready(None) => {
                         ui.label("No result.");
                     }
                     other => render_placeholder(ui, &other),
                 }
+                if let Some(class_id) = open_class {
+                    let matched = match &self.artifact_index {
+                        ViewState::Ready(list) => list
+                            .iter()
+                            .find(|(_, name)| view::source_matches_class(name, &class_id))
+                            .map(|(id, name)| (id.to_string(), name.clone())),
+                        _ => None,
+                    };
+                    match matched {
+                        Some((id, name)) => self.open_source_tab(&id, &name),
+                        None => {
+                            self.notice =
+                                Some(format!("no available source artifact for {class_id}"));
+                        }
+                    }
+                }
             }
             Page::SourceViewer => {
-                if ui.button("Load source").clicked() {
-                    self.load_source();
+                let tabs = self.state.tabs.clone();
+                let active = self.state.active_tab.clone();
+                let mut select: Option<String> = None;
+                let mut close: Option<String> = None;
+                if !tabs.is_empty() {
+                    ui.horizontal(|ui| {
+                        for tab in &tabs {
+                            let is_active = active.as_deref() == Some(tab.artifact_id.as_str());
+                            if ui.selectable_label(is_active, &tab.label).clicked() {
+                                select = Some(tab.artifact_id.clone());
+                            }
+                            if ui.button("×").clicked() {
+                                close = Some(tab.artifact_id.clone());
+                            }
+                            ui.separator();
+                        }
+                    });
                 }
-                let snapshot = self.source.clone();
-                match snapshot {
-                    ViewState::Ready(src) => {
-                        ui.label(format!("{} ({} lines)", src.display_name, src.line_count));
-                        egui::ScrollArea::both().show(ui, |ui| {
-                            ui.monospace(&src.text);
-                        });
+                if let Some(id) = select {
+                    self.state.select_tab(&id);
+                    self.ensure_tab_loaded(&id);
+                }
+                if let Some(id) = close {
+                    self.tab_content.remove(&id);
+                    self.tab_outlines.remove(&id);
+                    self.state.close_tab(&id);
+                }
+                if ui.button("Reload sources of selected task").clicked() {
+                    self.load_artifact_index();
+                }
+                let active = self.state.active_tab.clone();
+                match active {
+                    None => {
+                        ui.label(
+                            "No source open. Select a task, then Result Explorer → open source.",
+                        );
                     }
-                    other => render_placeholder(ui, &other),
+                    Some(id) => {
+                        let content = self
+                            .tab_content
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or(ViewState::Idle);
+                        match content {
+                            ViewState::Ready(src) => {
+                                ui.label(format!(
+                                    "{} ({} lines)",
+                                    src.display_name, src.line_count
+                                ));
+                                let outlines = self.tab_outlines.get(&id);
+                                if let Some(rows) = outlines {
+                                    render_outline(ui, rows);
+                                }
+                                egui::ScrollArea::both().show(ui, |ui| {
+                                    ui.monospace(&src.text);
+                                });
+                            }
+                            other => render_placeholder(ui, &other),
+                        }
+                    }
                 }
             }
             Page::Artifacts => {
                 if ui.button("Reload").clicked() {
                     self.load_artifacts();
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Export directory:");
+                    ui.text_edit_singleline(&mut self.export_dir);
+                });
                 let snapshot = self.artifacts.clone();
                 match snapshot {
                     ViewState::Ready(items) => {
+                        let mut view_source: Option<(String, String)> = None;
+                        let mut export: Option<(String, String)> = None;
                         for item in items {
                             let id = item.id.clone();
                             let readable = item.readable;
+                            let name = item.display_name.clone();
+                            let is_source = item.artifact_type == "SourceCode";
                             ui.horizontal(|ui| {
                                 ui.label(format!(
                                     "{}  {}  {}  {}",
-                                    id, item.artifact_type, item.status, item.display_name
+                                    id, item.artifact_type, item.status, name
                                 ));
+                                if readable && ui.button("verify").clicked() {
+                                    self.verify_artifact(ArtifactId::from(id.as_str()));
+                                }
+                                if readable && is_source && ui.button("view").clicked() {
+                                    view_source = Some((id.clone(), name.clone()));
+                                }
+                                if readable && ui.button("export").clicked() {
+                                    export = Some((id.clone(), name.clone()));
+                                }
                             });
-                            if readable && ui.button(format!("verify {id}")).clicked() {
-                                self.verify_artifact(ArtifactId::from(id.as_str()));
-                            }
+                        }
+                        if let Some((id, name)) = view_source {
+                            self.open_source_tab(&id, &name);
+                        }
+                        if let Some((id, name)) = export {
+                            self.export_one(id, name);
                         }
                     }
                     other => render_placeholder(ui, &other),
@@ -542,6 +884,18 @@ impl ClassveilApp {
             }
             Page::Settings => {
                 ui.horizontal(|ui| {
+                    ui.label("Theme:");
+                    if ui.radio(self.state.theme == Theme::Dark, "Dark").clicked() {
+                        self.state.theme = Theme::Dark;
+                    }
+                    if ui
+                        .radio(self.state.theme == Theme::Light, "Light")
+                        .clicked()
+                    {
+                        self.state.theme = Theme::Light;
+                    }
+                });
+                ui.horizontal(|ui| {
                     if ui.button("Load config").clicked() {
                         self.load_config();
                     }
@@ -562,7 +916,9 @@ impl ClassveilApp {
                 }
             }
             Page::Decompile => {
-                ui.label("Enter an absolute .class path; the task runs on a background worker:");
+                ui.label(
+                    "Enter an absolute .class / .jar / .zip path or directory; the task runs on a background worker:",
+                );
                 ui.label(format!("project: {:?}", self.state.selected_project));
                 let mut path = self.decompile_path.clone();
                 ui.text_edit_singleline(&mut path);
@@ -574,7 +930,7 @@ impl ClassveilApp {
                     }
                 }
             }
-            Page::Inputs | Page::Dashboard => {
+            Page::Dashboard => {
                 ui.label(placeholder_for(page));
             }
         }
@@ -610,7 +966,14 @@ fn list_or_empty<T>(items: Vec<T>) -> ViewState<Vec<T>> {
     }
 }
 
-fn render_result(ui: &mut egui::Ui, view: &ResultView) {
+/// Renders the result tree and returns the class id whose source the user
+/// asked to open (M6-WF-01). Partial/Unsupported/Failed stay separate rows —
+/// never averaged, never collapsed (§5.6, DT-010).
+fn render_result(
+    ui: &mut egui::Ui,
+    view: &ResultView,
+    index: &ViewState<Vec<(ArtifactId, String)>>,
+) -> Option<String> {
     ui.label(format!(
         "status {} · total {} · completed {} · partial {} · unsupported {} · failed {}",
         view.status,
@@ -620,21 +983,59 @@ fn render_result(ui: &mut egui::Ui, view: &ResultView) {
         view.unsupported_classes,
         view.failed_classes
     ));
+    let mut open = None;
     for class in &view.classes {
-        render_class(ui, class);
+        ui.indent(class.id.as_str(), |ui| {
+            ui.label(format!(
+                "{}  [{}]  methods {} (partial {}, failed {})",
+                class.class_id,
+                class.status,
+                class.method_total,
+                class.method_partial,
+                class.method_failed
+            ));
+            let has_source = matches!(
+                index,
+                ViewState::Ready(list)
+                    if list.iter().any(|(_, name)| view::source_matches_class(name, &class.class_id))
+            );
+            if has_source && ui.button("open source").clicked() {
+                open = Some(class.class_id.clone());
+            }
+        });
     }
+    open
 }
 
-fn render_class(ui: &mut egui::Ui, class: &ClassView) {
-    ui.indent(class.id.as_str(), |ui| {
-        ui.label(format!(
-            "{}  [{}]  methods {} (partial {}, failed {})",
-            class.class_id,
-            class.status,
-            class.method_total,
-            class.method_partial,
-            class.method_failed
-        ));
+/// Class/method/field outline panel above the source text (M6-WF-01, the
+/// Class Explorer view over a loaded source tab).
+fn render_outline(ui: &mut egui::Ui, rows: &[ClassOutline]) {
+    ui.group(|ui| {
+        ui.label("Structure:");
+        if rows.is_empty() {
+            ui.label("no types detected in this source");
+            return;
+        }
+        for class in rows {
+            let qualified = if class.package.is_empty() {
+                class.name.clone()
+            } else {
+                format!("{}.{}", class.package, class.name)
+            };
+            ui.label(format!(
+                "{} {} (line {})",
+                class.kind, qualified, class.line
+            ));
+            for field in &class.fields {
+                ui.label(format!("    field  {}  (line {})", field.name, field.line));
+            }
+            for method in &class.methods {
+                ui.label(format!(
+                    "    method {}  (line {})",
+                    method.name, method.line
+                ));
+            }
+        }
     });
 }
 
@@ -650,7 +1051,6 @@ fn progress_line(progress: &classveil_application::dto::TaskProgress) -> String 
 
 fn placeholder_for(page: Page) -> &'static str {
     match page {
-        Page::Inputs => "Select a project, then register an input (scanner-backed).",
         Page::Dashboard => "Recent projects and tasks, live counts (see other pages).",
         _ => "",
     }
