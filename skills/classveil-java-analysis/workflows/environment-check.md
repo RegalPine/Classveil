@@ -28,7 +28,10 @@ the resolved environment honestly. (M6-WF-05, JRX-TECH-014 §4.2)
    ```
 
    Expect `status: "success"` and `data.initialized == true`, plus
-   `data.schema_version` and the resolved `data.paths`.
+   `data.schema_version` and the resolved `data.paths`. `data.schema_version` is
+   the **storage migration level** (an integer); the output contract version is
+   the envelope's own top-level `schema_version` (`"1"`). Never treat the two as
+   the same number.
 
 3. Run the health probe:
 
@@ -38,7 +41,8 @@ the resolved environment honestly. (M6-WF-05, JRX-TECH-014 §4.2)
    ```
 
    `data.healthy == true` plus `data.platform { os, architecture, target }`,
-   `data.schema_version` and `data.paths`. A non-zero exit or `status: "error"`
+   `data.schema_version` (the storage level `init` just reported) and
+   `data.paths`. A non-zero exit or `status: "error"`
    here means the installation is broken — report the `error.code` and stop.
 
 4. Verify configuration resolves and is valid:

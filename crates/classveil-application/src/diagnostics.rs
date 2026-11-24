@@ -27,7 +27,7 @@ use crate::common::{
     ArtifactId, DiagnosticId, IdGenerator, Page, PageRequest, ResultId, TaskId, Timestamp,
 };
 use crate::error::ApplicationError;
-use crate::ports::ClockPort;
+use crate::ports::{ClockPort, PipelineDiagnostic};
 
 // --- Severity --------------------------------------------------------------
 
@@ -872,6 +872,74 @@ pub fn from_engine_class_diagnostic(
         category: category_for_source(component),
         title: engine.code.clone(),
         message: engine.message.clone(),
+        origin: DiagnosticOrigin::of(component),
+        context,
+        location: if location.is_empty() {
+            None
+        } else {
+            Some(location)
+        },
+        evidence: evidence.into_iter().collect(),
+        status: DiagnosticStatus::Active,
+        fingerprint: String::new(),
+        created_at: Timestamp::from_unix_millis(0),
+        version: 0,
+    }
+}
+
+/// Maps a pipeline stage name to the component that owns its findings (§4.2).
+/// Source generation and quality assessment report under their own component;
+/// every other recovery stage belongs to Source Recovery. Unknown stage names
+/// stay with Source Recovery rather than being attributed to a random owner.
+#[must_use]
+pub fn source_for_stage(stage: &str) -> DiagnosticSource {
+    match stage {
+        "gen" => DiagnosticSource::SourceGenerator,
+        "qual" => DiagnosticSource::QualityAssessment,
+        _ => DiagnosticSource::SourceRecovery,
+    }
+}
+
+/// Adapts one pipeline-carried engine finding into a unified [`Diagnostic`]
+/// with its Task/Class/Method/Stage context (§6.3, §7.1, §15.2). The severity
+/// was already normalized by the pipeline adapter and is carried through
+/// untouched (§5.3); only the offsets the engine actually reported become
+/// locations, so a stored finding never claims precision it does not have
+/// (§8.3). The id and fingerprint are left empty on purpose — `ingest` assigns
+/// both, which is what makes a retried run deduplicate instead of doubling.
+pub fn from_pipeline_diagnostic(finding: &PipelineDiagnostic, task_id: &TaskId) -> Diagnostic {
+    let component = source_for_stage(&finding.stage);
+    let context = DiagnosticContext {
+        task_id: Some(task_id.clone()),
+        class_id: Some(finding.class_id.clone()),
+        method_id: finding.method_id.clone(),
+        stage_id: Some(finding.stage.clone()),
+        ..DiagnosticContext::default()
+    };
+    let location = DiagnosticLocation {
+        class_name: Some(finding.class_id.clone()),
+        method_name: finding.method_id.clone(),
+        bytecode_offset: finding.bytecode_offset,
+        ..DiagnosticLocation::default()
+    };
+    // A translated finding names the upstream rule it came from; that is
+    // traceable provenance, so it is kept as evidence (§16.1).
+    let evidence = finding
+        .source_code
+        .as_ref()
+        .map(|upstream| DiagnosticEvidence {
+            evidence_type: EvidenceType::ValidationRule,
+            description: format!("translated from upstream diagnostic {upstream}"),
+            reference: None,
+            confidence: EvidenceConfidence::Certain,
+        });
+    Diagnostic {
+        id: DiagnosticId::from(String::new()),
+        code: DiagnosticCode(finding.code.clone()),
+        severity: finding.severity,
+        category: category_for_source(component),
+        title: finding.code.clone(),
+        message: finding.message.clone(),
         origin: DiagnosticOrigin::of(component),
         context,
         location: if location.is_empty() {

@@ -371,6 +371,7 @@ pub struct DecompileServiceImpl {
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
     result_rich: Arc<dyn crate::result::ResultApplicationService>,
+    diagnostics: Arc<dyn crate::diagnostics::DiagnosticsApplicationService>,
 }
 
 impl DecompileServiceImpl {
@@ -385,6 +386,7 @@ impl DecompileServiceImpl {
         clock: Arc<dyn ClockPort>,
         ids: Arc<dyn IdGeneratorPort>,
         result_rich: Arc<dyn crate::result::ResultApplicationService>,
+        diagnostics: Arc<dyn crate::diagnostics::DiagnosticsApplicationService>,
     ) -> Self {
         Self {
             inputs,
@@ -395,6 +397,7 @@ impl DecompileServiceImpl {
             clock,
             ids,
             result_rich,
+            diagnostics,
         }
     }
 }
@@ -450,6 +453,7 @@ impl DecompileService for DecompileServiceImpl {
         let clock = Arc::clone(&self.clock);
         let ids = Arc::clone(&self.ids);
         let result_rich = Arc::clone(&self.result_rich);
+        let diagnostics = Arc::clone(&self.diagnostics);
         let job_task = task_id.clone();
         let input_path = input.source_path.clone();
         let options = request.options;
@@ -461,6 +465,7 @@ impl DecompileService for DecompileServiceImpl {
                 &clock,
                 &ids,
                 &result_rich,
+                &diagnostics,
                 &job_task,
                 input_path,
                 options,
@@ -494,6 +499,7 @@ fn run_pipeline_job(
     clock: &Arc<dyn ClockPort>,
     ids: &Arc<dyn IdGeneratorPort>,
     result_rich: &Arc<dyn crate::result::ResultApplicationService>,
+    diagnostics: &Arc<dyn crate::diagnostics::DiagnosticsApplicationService>,
     task_id: &TaskId,
     input_path: std::path::PathBuf,
     options: crate::dto::DecompileOptions,
@@ -544,6 +550,23 @@ fn run_pipeline_job(
             Vec::new(),
         ),
     };
+
+    // WF-108 §15.2: the engine findings this run produced become queryable
+    // diagnostics. This happens *before* the task reaches its terminal state,
+    // so any caller that observes `Partial`/`Failed`/`Completed` also sees the
+    // complete finding set — a query can never race a half-written report
+    // (§15.1). A persistence failure never turns a finished run into a failed
+    // one; the task and its result stay authoritative (§16.3).
+    if let Ok(outcome) = &outcome {
+        let findings: Vec<_> = outcome
+            .diagnostics
+            .iter()
+            .map(|finding| crate::diagnostics::from_pipeline_diagnostic(finding, task_id))
+            .collect();
+        if !findings.is_empty() {
+            let _ = diagnostics.ingest(crate::diagnostics::DiagnosticIngestRequest::new(findings));
+        }
+    }
 
     if let Ok(Some(mut record)) = tasks.find(task_id) {
         record.status = status;

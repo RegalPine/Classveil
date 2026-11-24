@@ -103,6 +103,19 @@ impl PipelineExecutionPort for FakePipeline {
                     artifact_id: Some(classveil_application::common::ArtifactId::from("art-foo")),
                 }],
                 metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
+                // One engine finding survives the run so the pipeline ingestion
+                // path (WF-108 §15.2) is exercised by the harness itself rather
+                // than only through direct repository writes.
+                diagnostics: vec![classveil_application::ports::PipelineDiagnostic {
+                    class_id: "Foo".into(),
+                    method_id: Some("Foo.run:()V".into()),
+                    stage: "expr".into(),
+                    code: "CV-RCV-EXP-001".into(),
+                    severity: classveil_application::diagnostics::DiagnosticSeverity::Warning,
+                    message: "expression recovery incomplete".into(),
+                    bytecode_offset: Some(12),
+                    source_code: None,
+                }],
                 pipeline_result: classveil_application::pipeline::PipelineResult {
                     task_id: job.task_id.clone(),
                     input_id: classveil_application::common::InputId::from(job.task_id.as_str()),
@@ -691,4 +704,83 @@ fn app_svc_015_shared_services_are_consistent() {
         .expect("get");
     assert_eq!(via_desktop.status, TaskStatus::Completed);
     assert_eq!(via_desktop.id, submission.task_id);
+}
+
+// --- APP-SVC-016: a run's engine findings reach the diagnostics store -------
+
+/// JRX-M5-WF-108 §15.2 / §19.3 "Pipeline Diagnostic Ingestion" and its core
+/// acceptance (§20): after a decompile the findings the engine reported are
+/// queryable by Task/Class/Method/Stage. The service — not a caller — assigns
+/// the id and fingerprint, and the severity is carried through unchanged (§5.3)
+/// with only the offsets the engine really reported turned into a location
+/// (§8.3). Without this link every product surface (CLI `diagnostic …`, the
+/// Desktop Diagnostics page, the JSONL `diagnostic` event) would query an empty
+/// store after a real run.
+#[test]
+fn app_svc_016_run_findings_are_ingested_with_context() {
+    let harness = harness(QueueMode::RunNow, false);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+
+    let submission = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit");
+    let task_id = submission.task_id;
+
+    let page = harness
+        .services
+        .diagnostics_application
+        .query(classveil_application::diagnostics::DiagnosticQuery {
+            filter: classveil_application::diagnostics::DiagnosticFilter {
+                task_id: Some(task_id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("query diagnostics");
+    assert_eq!(
+        page.items.len(),
+        1,
+        "the finding the run produced must be persisted, not dropped with the counts"
+    );
+    let stored = &page.items[0];
+    assert_eq!(stored.code.as_str(), "CV-RCV-EXP-001");
+    assert_eq!(
+        stored.severity,
+        classveil_application::diagnostics::DiagnosticSeverity::Warning,
+        "severity is never lowered on the way into the store (§5.3)"
+    );
+    assert_eq!(stored.context.task_id.as_ref(), Some(&task_id));
+    assert_eq!(stored.context.class_id.as_deref(), Some("Foo"));
+    assert_eq!(stored.context.method_id.as_deref(), Some("Foo.run:()V"));
+    assert_eq!(
+        stored.context.stage_id.as_deref(),
+        Some("expr"),
+        "the producing stage stays attributable (§7.1)"
+    );
+    assert_eq!(
+        stored.origin.component,
+        classveil_application::diagnostics::DiagnosticSource::SourceRecovery
+    );
+    let location = stored.location.as_ref().expect("a real offset is kept");
+    assert_eq!(location.bytecode_offset, Some(12));
+    assert_eq!(location.line, None, "no source line is invented (§8.3)");
+    assert!(
+        !stored.fingerprint.is_empty() && !stored.id.as_str().is_empty(),
+        "ingest assigns identity (§15.2)"
+    );
+
+    // §10.2: re-ingesting the same run (a retry) does not double the report.
+    let counts = harness
+        .services
+        .diagnostics_application
+        .count(classveil_application::diagnostics::DiagnosticFilter {
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        })
+        .expect("count");
+    assert_eq!(counts.warning, 1);
+    assert_eq!(counts.total, 1);
 }

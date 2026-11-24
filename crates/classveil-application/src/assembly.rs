@@ -139,6 +139,28 @@ impl ApplicationServices {
                 Arc::clone(&dependencies.result_queries),
                 Arc::clone(&dependencies.clock),
             ));
+        // The unified diagnostics service reuses the WF-107 artifact service so
+        // a diagnostic report export lands as a first-class publication (§17);
+        // the standard code registry backfills titles (§11). Built before the
+        // decompile service, which ingests the engine findings a run produced
+        // (JRX-M5-WF-108 §15.2), so both share one diagnostics store.
+        let artifact_application: Arc<dyn ArtifactApplicationService> =
+            Arc::new(DefaultArtifactApplicationService::new(
+                Arc::clone(&dependencies.artifact_lifecycle),
+                Arc::clone(&dependencies.artifact_publications),
+                Arc::clone(&dependencies.artifact_storage_adapter),
+                Arc::clone(&dependencies.artifact_references),
+                Arc::clone(&dependencies.ids_concrete),
+                Arc::clone(&dependencies.clock),
+            ));
+        let diagnostics_application: Arc<dyn DiagnosticsApplicationService> =
+            Arc::new(DefaultDiagnosticApplicationService::new(
+                Arc::clone(&dependencies.diagnostics_rich),
+                DiagnosticCodeRegistry::standard(),
+                Arc::clone(&artifact_application),
+                Arc::clone(&dependencies.ids_concrete),
+                Arc::clone(&dependencies.clock),
+            ));
         let decompile: Arc<dyn DecompileService> = Arc::new(DecompileServiceImpl::new(
             Arc::clone(&dependencies.inputs),
             Arc::clone(&dependencies.tasks),
@@ -148,6 +170,7 @@ impl ApplicationServices {
             Arc::clone(&dependencies.clock),
             Arc::clone(&dependencies.ids),
             Arc::clone(&rich_service),
+            Arc::clone(&diagnostics_application),
         ));
         let task: Arc<dyn TaskService> = Arc::new(TaskServiceImpl::new(
             Arc::clone(&dependencies.tasks),
@@ -167,26 +190,6 @@ impl ApplicationServices {
         let configuration: Arc<dyn ConfigurationService> = Arc::new(ConfigurationServiceImpl::new(
             Arc::clone(&dependencies.configuration),
         ));
-        let artifact_application: Arc<dyn ArtifactApplicationService> =
-            Arc::new(DefaultArtifactApplicationService::new(
-                Arc::clone(&dependencies.artifact_lifecycle),
-                Arc::clone(&dependencies.artifact_publications),
-                Arc::clone(&dependencies.artifact_storage_adapter),
-                Arc::clone(&dependencies.artifact_references),
-                Arc::clone(&dependencies.ids_concrete),
-                Arc::clone(&dependencies.clock),
-            ));
-        // The unified diagnostics service reuses the WF-107 artifact service
-        // so a diagnostic report export lands as a first-class publication
-        // (§17); the standard code registry backfills titles (§11).
-        let diagnostics_application: Arc<dyn DiagnosticsApplicationService> =
-            Arc::new(DefaultDiagnosticApplicationService::new(
-                Arc::clone(&dependencies.diagnostics_rich),
-                DiagnosticCodeRegistry::standard(),
-                Arc::clone(&artifact_application),
-                Arc::clone(&dependencies.ids_concrete),
-                Arc::clone(&dependencies.clock),
-            ));
 
         Self {
             project,

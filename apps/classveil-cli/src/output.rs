@@ -204,6 +204,23 @@ pub fn ev_task_completed(task_id: &str, status: &str, success: bool) -> Value {
     json!({"type": "task_completed", "task_id": task_id, "status": status, "success": success})
 }
 
+/// The single rule behind `task_completed.success` (§7.4, frozen by M6-WF-04 and
+/// corrected by M6-WF-07): it reports whether the run produced a usable,
+/// published outcome — so it is deliberately independent of the exit code, which
+/// answers "did the caller ask for more than the run delivered".
+///
+/// `Completed`, `CompletedWithWarnings` (the warnings are advisory) and `Partial`
+/// (the partial result is the honest, published one) are all usable. `Failed`,
+/// `Cancelled`, `ResourceLimited` and the non-terminal states are not.
+#[must_use]
+pub fn status_success(status: classveil_application::common::TaskStatus) -> bool {
+    use classveil_application::common::TaskStatus;
+    matches!(
+        status,
+        TaskStatus::Completed | TaskStatus::CompletedWithWarnings | TaskStatus::Partial
+    )
+}
+
 /// Writes one progress line to stderr (§16.3); stdout is never touched.
 pub fn progress(message: &str) {
     eprintln!("[Running] {message}");

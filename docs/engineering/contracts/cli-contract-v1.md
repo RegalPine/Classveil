@@ -94,14 +94,21 @@ meta           : { request_id, …允许加法字段 }
 |---|---|---|
 | `task_started` | `task_id`, `input` | 任务被接受进入运行时 |
 | `progress` | `task_id`, `stage?`, `completed?`, `total?` | 运行时快照变化时；未知字段省略、绝不估算 |
-| `diagnostic` | `code`, `severity`, `message` | 终态后逐条（首批诊断） |
-| `task_completed` | `task_id`, `status`, `success` | 终态；`success` 镜像任务状态而非进程退出码 |
+| `diagnostic` | `code`, `severity`, `message` | 终态后逐条（首批诊断）；与 `diagnostic count/list` **同源**（均为已落库记录） |
+| `task_completed` | `task_id`, `status`, `success` | 终态；`success` = `status ∈ {Completed, CompletedWithWarnings, Partial}`，镜像任务状态而非进程退出码 |
 
 流式模式序列契约（CT-004 断言）：首行 `task_started`，尾行
 `task_completed`，中间仅允许 `progress`/`diagnostic`；流式命令**不再**追加
 最终 envelope（事件行已携带结局）。失败时任务命令以 `task_completed`
 后跟单行 error envelope 结束，退出码 6。非流式命令的 jsonl 输出即单行
 envelope。进度人话与日志一律 stderr（§7.2、§16.3）。
+
+M6-WF-07 补充两项约束（TECH-014 §7.4 修订说明）：其一，`progress` 的
+`completed` 语义是**已成功处理的单元数**，因此 `Partial` 运行报 `0/1` 是诚实值
+而非缺陷，流末进度必等于运行时存储的进度；其二，`diagnostic` 事件来自
+Application Pipeline 在写终态**之前** ingest 的诊断记录，故观测到终态即观测到
+完整诊断集。两项均由 `cross_entry_consistency.rs` CE-005 对同一次运行的
+「流 vs Services 记录」逐项比对锁定。
 
 ## 5. 退出码（TECH-014 §8.2，冻结）
 
@@ -156,8 +163,14 @@ Application Error → 退出码映射集中在 `error.rs::app_exit_code`，按�
 回归联动：`agent_skill.rs`、`cli_integration.rs`、`cross_entry_consistency.rs`
 断言与 §5 退出码表同步（NotFound=10、Input=3、Partial=9）。
 
+三形态一致性联动（M6-WF-07）：`cross_entry_consistency.rs` 的 CE-005 断言本契约
+§4 的事件序列与 Services 侧记录同源，CE-006 逐块解析七个 Skill workflow 文档的
+`Executable:`/`Arguments:` 块并真跑二进制，要求无一因参数解析失败退出 2，且文档
+驱动的业务结论与直接执行、Application Services 路径完全相等。
+
 ## 8. 版本历史
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v1 | 2026-11-24 | M6-WF-04 首次冻结：新增 init/import/inspect/analyze/report 与 `--output jsonl`；退出码按 §8.2 重排（3=INPUT、4=CONFIG、5=STORAGE、6=ANALYSIS、9=PARTIAL、10=NOT_FOUND、11=INTEGRITY、12=INTERNAL）；envelope 形状保留 M5 基线并登记偏差 |
+| v1（WF-07 修订） | 2026-11-24 | M6-WF-07 一致性验收：冻结 `task_completed.success` 的显式状态集合（补上 `CompletedWithWarnings`）；明确 `diagnostic` 事件与 `diagnostic count/list` 同源（终态前 ingest）；明确 `progress.completed` 为成功单元计数；新增 CE-005/CE-006 作为契约回归锁定 |

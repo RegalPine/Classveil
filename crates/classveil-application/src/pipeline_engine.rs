@@ -40,6 +40,7 @@ use crate::artifact::{
 };
 use crate::cancellation::CancellationRegistry;
 use crate::common::{InputId, TaskStatus};
+use crate::diagnostics::DiagnosticSeverity;
 use crate::dto::{DecompileOptions, InputSource};
 use crate::error::ApplicationError;
 use crate::input::{
@@ -49,7 +50,10 @@ use crate::pipeline::{
     ClassPipelineResult, ClassPipelineStatus, MethodPipelineResult, PipelineExecutionMetrics,
     PipelineStatus, StageStatus, roll_up_pipeline_status,
 };
-use crate::ports::{PipelineCompilationUnit, PipelineExecutionPort, PipelineJob, PipelineOutcome};
+use crate::ports::{
+    PipelineCompilationUnit, PipelineDiagnostic, PipelineExecutionPort, PipelineJob,
+    PipelineOutcome,
+};
 
 /// The engine-backed M1–M4 pipeline adapter.
 pub struct EnginePipeline {
@@ -117,6 +121,7 @@ impl EnginePipeline {
         let mut units: Vec<PipelineCompilationUnit> = Vec::new();
         let mut metrics = PipelineExecutionMetrics::default();
         let mut cancelled = false;
+        let mut diagnostics: Vec<PipelineDiagnostic> = Vec::new();
         let mut totals = (0u64, 0u64, 0u64, 0u64); // total, completed, partial, failed
 
         for (index, entry) in manifest.entries.iter().enumerate() {
@@ -162,11 +167,17 @@ impl EnginePipeline {
                 // No consistent result and not cancelled: a failed class.
                 metrics.stage_failure_count += 1;
                 totals.3 += 1;
+                let class_id = entry
+                    .binary_name
+                    .clone()
+                    .unwrap_or_else(|| format!("entry-{index}"));
+                // The findings that made this class fail are carried out too —
+                // a failed run is exactly when a user needs them (WF-108 §15.2).
+                for finding in &outcome.diagnostics {
+                    diagnostics.push(recovery_diagnostic(finding, &class_id, None));
+                }
                 class_results.push(ClassPipelineResult {
-                    class_id: entry
-                        .binary_name
-                        .clone()
-                        .unwrap_or_else(|| format!("entry-{index}")),
+                    class_id,
                     status: class_status_from_recovery(outcome.status),
                     method_results: Vec::new(),
                     artifacts: Vec::new(),
@@ -188,15 +199,27 @@ impl EnginePipeline {
 
             // Per-class results feed the tested roll-up (§15.4).
             for class in &result.classes {
-                let method_results = class
-                    .methods
-                    .iter()
-                    .map(|method| MethodPipelineResult {
-                        method_id: method.method_id.as_str().to_string(),
+                let mut method_results = Vec::with_capacity(class.methods.len());
+                // Class-level findings first, then the method-level ones, so the
+                // carried order matches the report order (§15.2).
+                for finding in &class.diagnostics {
+                    diagnostics.push(recovery_diagnostic(finding, &class.class_id, None));
+                }
+                for method in &class.methods {
+                    let method_id = method.method_id.as_str().to_string();
+                    for finding in &method.diagnostics {
+                        diagnostics.push(recovery_diagnostic(
+                            finding,
+                            &class.class_id,
+                            Some(method_id.clone()),
+                        ));
+                    }
+                    method_results.push(MethodPipelineResult {
+                        method_id,
                         status: stage_status_from_recovery(method.status),
                         has_body: method.has_body,
-                    })
-                    .collect();
+                    });
+                }
                 class_results.push(ClassPipelineResult {
                     class_id: class.class_id.clone(),
                     status: class_status_from_recovery(class.status),
@@ -262,8 +285,42 @@ impl EnginePipeline {
             failed_class_count: totals.3,
             compilation_units: units,
             metrics: pipeline_result.metrics,
+            diagnostics,
             pipeline_result,
         })
+    }
+}
+
+/// Translates one engine recovery finding into the transport form the
+/// decompile job ingests (JRX-M5-WF-108 §15.2, §19.3 "Pipeline Diagnostic
+/// Ingestion"). The mapping is purely nominal: severity is lifted onto the
+/// unified scale without ever being lowered, and the code, message, stage and
+/// bytecode offset are copied verbatim so a stored finding still says exactly
+/// what the engine said (§5.3, M4-012 No False Pass).
+fn recovery_diagnostic(
+    finding: &classveil_engine::recovery::RecoveryDiagnostic,
+    class_id: &str,
+    method_id: Option<String>,
+) -> PipelineDiagnostic {
+    use classveil_engine::classfile::DiagnosticSeverity as Engine;
+    let severity = match finding.severity {
+        Engine::Fatal => DiagnosticSeverity::Fatal,
+        Engine::Error => DiagnosticSeverity::Error,
+        Engine::Warning => DiagnosticSeverity::Warning,
+        Engine::Info => DiagnosticSeverity::Info,
+        // The unified scale's lowest bucket: a hint is below `Info` but above
+        // nothing, so it lands on `Trace` rather than being dropped.
+        Engine::Hint => DiagnosticSeverity::Trace,
+    };
+    PipelineDiagnostic {
+        class_id: class_id.to_string(),
+        method_id,
+        stage: finding.stage.name().to_string(),
+        code: finding.code.clone(),
+        severity,
+        message: finding.message.clone(),
+        bytecode_offset: finding.bytecode_offset,
+        source_code: finding.source_code.clone(),
     }
 }
 

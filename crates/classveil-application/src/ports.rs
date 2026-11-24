@@ -52,6 +52,32 @@ pub struct PipelineCompilationUnit {
     pub artifact_id: Option<crate::common::ArtifactId>,
 }
 
+/// One engine finding observed during a run, carried in transport form so the
+/// decompile job can hand it to the Diagnostics Application Service
+/// (JRX-M5-WF-108 §15.2 "Pipeline Diagnostic Ingestion": after a decompile the
+/// M1–M4 findings must be queryable by task/class/method). The adapter inside
+/// the pipeline only translates — severity, code, message and offsets are
+/// preserved exactly, nothing is summarized away (§5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineDiagnostic {
+    /// Class the finding was reported against.
+    pub class_id: String,
+    /// Method label, when the finding is method-scoped.
+    pub method_id: Option<String>,
+    /// Recovery stage that produced it (the engine's stable stage name).
+    pub stage: String,
+    /// Stable diagnostic code (`CV-RCV-*`, or a preserved upstream code).
+    pub code: String,
+    /// Severity on the unified scale.
+    pub severity: crate::diagnostics::DiagnosticSeverity,
+    /// Human-readable description.
+    pub message: String,
+    /// Bytecode offset of the originating instruction, when the engine gave one.
+    pub bytecode_offset: Option<u32>,
+    /// Upstream code preserved verbatim when this finding is a translation.
+    pub source_code: Option<String>,
+}
+
 /// The outcome of one pipeline execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOutcome {
@@ -73,6 +99,9 @@ pub struct PipelineOutcome {
     pub compilation_units: Vec<PipelineCompilationUnit>,
     /// Execution metrics (§17.2).
     pub metrics: crate::pipeline::PipelineExecutionMetrics,
+    /// Engine findings observed during the run, in report order (class-level
+    /// first, then the methods of that class).
+    pub diagnostics: Vec<PipelineDiagnostic>,
     /// The structured per-class/per-method pipeline result that the Result
     /// subsystem maps into the Task/Class/Method hierarchy
     /// (JRX-M5-WF-106 §6.3). Carries the roll-up the adapter computed so no
@@ -93,6 +122,7 @@ impl PipelineOutcome {
             failed_class_count: 0,
             compilation_units: Vec::new(),
             metrics: crate::pipeline::PipelineExecutionMetrics::default(),
+            diagnostics: Vec::new(),
             pipeline_result: crate::pipeline::PipelineResult {
                 task_id: task_id.clone(),
                 input_id: input_id.clone(),

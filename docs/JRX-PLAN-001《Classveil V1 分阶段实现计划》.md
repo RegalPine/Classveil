@@ -495,12 +495,13 @@ M6-WF-04 与 M6-WF-01～03 可并行。
 
 ### 10.4 Exit Criteria（M6 Accepted）
 
-- [ ] Desktop 十项 MVP 能力全部可演示且通过 UI 冒烟测试。
-- [ ] CLI Contract Test 通过，JSON/JSONL Schema 冻结并文档化。
-- [ ] Skill Workflow Test 通过（七类工作流）。
-- [ ] 三平台 UI 验证通过，平台差异不泄漏到 Application 层。
-- [ ] 三形态一致性测试通过并纳入 CI。
-- [ ] 对外契约（CLI Contract、Skill 接口、Artifact Format）版本化归档。
+- [x] Desktop 十项 MVP 能力全部可演示且通过 UI 冒烟测试（DT-001…028，28 passed + lib 61 passed）。
+- [x] CLI Contract Test 通过，JSON/JSONL Schema 冻结并文档化（CT-001…006 + contracts/ 三份文件）。
+- [x] Skill Workflow Test 通过（七类工作流；SK-001…024，24 passed，CE-006 逐块真跑文档命令）。
+- [x] 三平台 UI 验证通过，平台差异不泄漏到 Application 层（m6-crossplatform-checklist.md + DT-027/028 + 架构门禁 PASS）。
+- [x] 三形态一致性测试通过并纳入 CI（CE-001…006，由 ci.yml quality Test 与三平台 matrix 覆盖）。
+- [x] 对外契约（CLI Contract、Skill 接口、Artifact Format）版本化归档（contracts/ + skills/ schemas/references）。
+- [x] 按 JRX-PLAN-001 §10.4 / JRX-TECH-020 §10.6 完成验收归档（docs/engineering/m6-acceptance-report.md；本地 Verified + Conditional Go，与 M0…M5 同口径）。
 
 ---
 
@@ -635,12 +636,36 @@ engine 内 analysis 子系统（CFG/Basic Block 模型与不变量、Leader 发�
 性能基线（PERF S1～S7，全流水线 11 类批处理含 ~5k 指令压力样本中位 1.89 ms）与 M4 Contract（九节 + 10 项测试）归档；全量本地门禁通过，M1/M2 全部测试不回归。未新增依赖。
 剩余条件：远端 CI 证据（KI-001）；外部工具对照（ASM/CFR 类）登记为后续增强，不入依赖树。
 
+M4 已完成本地实施与验证（M4-A～M4-L，见 docs/engineering/m4-acceptance-report.md）：
+engine 内同步恢复管线（语义模型/表达式恢复/语句恢复/结构化控制流/异常结构/变量与作用域
+/AST 构建/源码生成/保真度与质量评估/编排），686 项 lib 单测 + golden 与 corpus 基线、
+M5 Contract 归档；全量本地门禁通过，M1/M2/M3 不回归。剩余条件：表达式文本化与
+try/catch/finally 子句源码保真度（已登记 Known Limitations，由 M5 诚实透传 Partial）。
+
+M5 已完成本地实施与验证（WF-101～112，12 个提交，见 docs/engineering/m5-acceptance-report.md）：
+统一 Composition Root（ApplicationBootstrap）+ 八大 Application Services + Input 管理 +
+串联 M1–M4 的 Pipeline + Task Runtime（执行/取消/重试/启动恢复）+ Result/Artifact/Diagnostics
+与 CLI/Desktop/Agent Skill 三入口；SQLite schema 升至 v6；1085 passed / 0 failed；
+CE-001..004 给出跨入口业务等价与不越层证据。剩余条件：远端 CI 证据（KI-001）；
+诊断落库链路在真实运行上闭合（由 M6-WF-07 DEF-M6-001 修复）。
+
+M6 已完成本地实施与验证（M6-WF-01～07，7 个提交，见 docs/engineering/m6-acceptance-report.md）：
+Desktop 十项 MVP（项目创建/打开、JAR/Class/目录导入、Class Explorer、outline、源码阅读
+高亮/行号/搜索/标记/多标签、任务状态与取消、诊断与质量报告 UI、导出与 Artifact 管理）、
+CLI 契约 v1 冻结（31 叶命令树 / 13 档退出码 / envelope 与 JSONL Schema 版本化归档）、
+Agent Skill 七类工作流文档可执行化、三平台 UI 规则（快捷键/字体回退/路径/文件对话框 rfd
+决策）登记、三形态一致性 CE-001…006（新增 CE-005 流 vs Services 记录、CE-006 文档驱动路径
+与直接执行/Services 路径三方收敛）；1157 passed / 0 failed，全量本地门禁通过，未新增依赖。
+本包同时修复 M5 遗留 DEF-M6-001（引擎诊断未落库）与 DEF-M6-002（`task_completed.success`
+与退出码不自洽）并回写 TECH-014 / cli-contract-v1.md 修订说明。
+剩余条件：远端 CI 证据（KI-001）；三平台像素级人工回归与真实 LLM Agent 宿主抽检（属 M7）。
+
 立即执行顺序：
 
-1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含 fuzz-smoke Job 覆盖 22 target），设置 Branch Protection Required Checks；补齐三平台证据后 M0/M1/M2/M3 转正式 Accepted。
-2. **启动 M4（准入已给出）**：按 JRX-M4 系列推进语义恢复与源码生成，消费 M3 冻结接口（docs/engineering/m3-m4-contract.md）；不确定性传递约定不得破坏。
-3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别；扩充 JDK 核心元数据索引（缓解 M2-KI-001/M3-KI-005）。
-4. **M4 验收前**：确认 M0/M1/M2/M3 远程 CI 证据已归档。
+1. **关闭 KI-001**：配置 GitHub 远端并推送，触发 CI（含 fuzz-smoke Job 覆盖 22 target），设置 Branch Protection Required Checks；补齐远端与三平台证据后 M0…M6 转正式 Accepted。
+2. **启动 M7（准入已给出）**：按 §11 十个工作包推进全量测试收口、性能与稳定性、安全验证、三平台打包签名与正式发布；消费 M6 冻结契约（docs/engineering/contracts/）作为发布入参。
+3. **并行 Corpus 扩充**：多 JDK（11/17/21/25）真实编译产物与主流框架 JAR 样本，替换/补充合成样本证据级别；扩充 JDK 核心元数据索引（缓解 M2-KI-001/M3-KI-005），并为 M6 登记的 `CompletedWithWarnings` 端到端样本提供输入。
+4. **M7 发布前**：执行 `docs/engineering/m6-crossplatform-checklist.md` 第 6 节手测清单（三平台像素级 DPI/字体/对话框/剪贴板回归），并完成真实 LLM Agent 宿主抽检。
 
 ### 14.3 里程碑准入检查单（通用）
 

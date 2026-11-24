@@ -164,10 +164,9 @@ pub fn run_with_options(
         output::emit_event(ev_task_completed(
             &task_id.to_string(),
             &format!("{:?}", final_task.status),
-            matches!(
-                final_task.status,
-                TaskStatus::Completed | TaskStatus::Partial
-            ),
+            // `success` mirrors the status only — never the exit code this run
+            // will return under `--require-complete` (§7.4, M6-WF-07).
+            output::status_success(final_task.status),
         ));
     }
 

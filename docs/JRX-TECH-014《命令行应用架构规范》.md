@@ -601,6 +601,19 @@ V1 支持：
 > 不使用示例中的 `progress: 25` 百分比字段。流式命令以 `task_completed`
 > 收尾且不再追加最终 envelope。权威结构以
 > `docs/engineering/contracts/jsonl-event.schema.json` 为准。
+>
+> **修订说明（M6-WF-07 三形态一致性验收，2026-11-24）**：
+>
+> 1. `task_completed.success` 的判定规则冻结为「镜像任务状态」的显式集合：
+>    `Completed` / `CompletedWithWarnings` / `Partial` 为 `true`，其余终态为 `false`。
+>    该集合与 §8.2 中退出码 0（SUCCESS）/9（PARTIAL_SUCCESS）的成功面一致，
+>    实现单点为 `output::status_success`；此前实现遗漏 `CompletedWithWarnings`，
+>    会出现「exit 0 但 `success: false`」的自相矛盾，已修正。
+> 2. `diagnostic` 事件的数据源明确为**已落库的诊断记录**：Application Pipeline 在
+>    写出终态之前将 M1–M4 产生的恢复诊断 ingest 进 Diagnostics 存储（JRX-M5-WF-108
+>    §15.2/§20），因此「观测到终态即观测到完整诊断集」，CLI 流式诊断与
+>    `diagnostic count/list` 查询、Desktop 诊断页必然一致（回归断言见
+>    `cross_entry_consistency.rs` CE-005）。此前该链路只保留计数，事件与查询恒为空。
 
 适合：
 
