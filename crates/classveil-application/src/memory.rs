@@ -16,6 +16,11 @@ use crate::repo::{
     DiagnosticRepository, InputRecord, InputRepository, ProjectRecord, ProjectRepository,
     ResultRecord, ResultRepository, TaskRecord, TaskRepository,
 };
+use crate::result::{
+    ClassResult, ClassResultQuery, ClassResultSummary, MethodResult, MethodResultQuery,
+    ResultQuery, ResultQueryRepository, ResultRepository as RichResultRepository,
+    TaskResultSnapshot,
+};
 
 /// Lock helper: a poisoned lock still holds valid data.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -290,6 +295,143 @@ impl ConfigurationRepository for MemoryConfigurationRepository {
             })?;
         *lock(&self.config) = config;
         Ok(())
+    }
+}
+
+/// In-memory structured result repository (JRX-M5-WF-106 §8). Keyed by the
+/// producing task id so distinct tasks never overwrite one another (§14.3) and
+/// a re-publish of the same task is idempotent (§15.3).
+#[derive(Debug, Default)]
+pub struct MemoryRichResultRepository {
+    snapshots: Mutex<BTreeMap<String, TaskResultSnapshot>>,
+}
+
+impl RichResultRepository for MemoryRichResultRepository {
+    fn save(&self, snapshot: &TaskResultSnapshot) -> Result<(), ApplicationError> {
+        let mut stored = snapshot.clone();
+        let key = stored.result.task_id.as_str().to_string();
+        let mut rows = lock(&self.snapshots);
+        // Optimistic version: a re-publish bumps the stored version (§9.1).
+        stored.result.version = rows.get(&key).map(|s| s.result.version + 1).unwrap_or(0);
+        rows.insert(key, stored);
+        Ok(())
+    }
+    fn find_task_result(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<crate::result::TaskResult>, ApplicationError> {
+        Ok(lock(&self.snapshots)
+            .get(task_id.as_str())
+            .map(|s| s.result.clone()))
+    }
+    fn find_class_result(
+        &self,
+        id: &crate::common::ClassResultId,
+    ) -> Result<Option<ClassResult>, ApplicationError> {
+        Ok(lock(&self.snapshots)
+            .values()
+            .find_map(|snapshot| snapshot.class_results.iter().find(|c| &c.id == id).cloned()))
+    }
+    fn find_method_result(
+        &self,
+        id: &crate::common::MethodResultId,
+    ) -> Result<Option<MethodResult>, ApplicationError> {
+        Ok(lock(&self.snapshots).values().find_map(|snapshot| {
+            snapshot
+                .class_results
+                .iter()
+                .find_map(|class| class.method_results.iter().find(|m| &m.id == id))
+                .cloned()
+        }))
+    }
+}
+
+impl ResultQueryRepository for MemoryRichResultRepository {
+    fn search(
+        &self,
+        query: ResultQuery,
+    ) -> Result<Page<crate::result::TaskResult>, ApplicationError> {
+        let rows = lock(&self.snapshots);
+        let mut items: Vec<crate::result::TaskResult> = rows
+            .values()
+            .map(|s| s.result.clone())
+            .filter(|result| {
+                query
+                    .task_id
+                    .as_ref()
+                    .is_none_or(|task| result.task_id == *task)
+                    && query.status.is_none_or(|status| result.status == status)
+                    && query
+                        .created_after
+                        .is_none_or(|after| result.created_at >= after)
+                    && query
+                        .created_before
+                        .is_none_or(|before| result.created_at <= before)
+            })
+            .collect();
+        // Stable sort: newest first, ties broken by id (§10.5, §11).
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(paginate(&items, query.page))
+    }
+    fn list_classes(
+        &self,
+        query: ClassResultQuery,
+    ) -> Result<Page<ClassResultSummary>, ApplicationError> {
+        let rows = lock(&self.snapshots);
+        let mut items: Vec<ClassResultSummary> = rows
+            .values()
+            .find(|snapshot| snapshot.result.id == query.task_result_id)
+            .map(|snapshot| snapshot.result.class_results.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|class| {
+                query
+                    .class_name
+                    .as_ref()
+                    .is_none_or(|name| class.class_name.as_deref() == Some(name.as_str()))
+                    && query.package_name.as_ref().is_none_or(|package| {
+                        class.package_name.as_deref() == Some(package.as_str())
+                    })
+                    && query.status.is_none_or(|status| class.status == status)
+            })
+            .collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(paginate(&items, query.page))
+    }
+    fn list_methods(
+        &self,
+        query: MethodResultQuery,
+    ) -> Result<Page<MethodResult>, ApplicationError> {
+        let rows = lock(&self.snapshots);
+        let mut items: Vec<MethodResult> = rows
+            .values()
+            .find_map(|snapshot| {
+                snapshot
+                    .class_results
+                    .iter()
+                    .find(|class| class.id == query.class_result_id)
+            })
+            .map(|class| class.method_results.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|method| {
+                query
+                    .method_name
+                    .as_ref()
+                    .is_none_or(|name| method.identity.method_name == *name)
+                    && query
+                        .descriptor
+                        .as_ref()
+                        .is_none_or(|descriptor| method.identity.descriptor == *descriptor)
+                    && query.status.is_none_or(|status| method.status == status)
+            })
+            .collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(paginate(&items, query.page))
     }
 }
 

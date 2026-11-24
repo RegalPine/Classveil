@@ -72,11 +72,16 @@ pub struct PipelineOutcome {
     pub compilation_units: Vec<PipelineCompilationUnit>,
     /// Execution metrics (§17.2).
     pub metrics: crate::pipeline::PipelineExecutionMetrics,
+    /// The structured per-class/per-method pipeline result that the Result
+    /// subsystem maps into the Task/Class/Method hierarchy
+    /// (JRX-M5-WF-106 §6.3). Carries the roll-up the adapter computed so no
+    /// re-analysis is needed downstream.
+    pub pipeline_result: crate::pipeline::PipelineResult,
 }
 
 impl PipelineOutcome {
     /// A failed outcome carrying no units (used on hard pipeline errors).
-    pub fn failed() -> Self {
+    pub fn failed(task_id: &TaskId, input_id: &InputId) -> Self {
         Self {
             status: crate::common::TaskStatus::Failed,
             completed_units: None,
@@ -87,6 +92,13 @@ impl PipelineOutcome {
             failed_class_count: 0,
             compilation_units: Vec::new(),
             metrics: crate::pipeline::PipelineExecutionMetrics::default(),
+            pipeline_result: crate::pipeline::PipelineResult {
+                task_id: task_id.clone(),
+                input_id: input_id.clone(),
+                status: crate::pipeline::PipelineStatus::Failed,
+                class_results: Vec::new(),
+                metrics: crate::pipeline::PipelineExecutionMetrics::default(),
+            },
         }
     }
 }

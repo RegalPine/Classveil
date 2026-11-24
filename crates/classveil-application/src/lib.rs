@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod pipeline_engine;
 pub mod ports;
 pub mod repo;
+pub mod result;
 pub mod services;
 pub mod task;
 
@@ -41,6 +42,17 @@ pub use pipeline::{
     roll_up_pipeline_status,
 };
 pub use pipeline_engine::EnginePipeline;
+pub use result::{
+    ArtifactReference, ArtifactReferenceDto, ArtifactRole, ClassResult, ClassResultDto,
+    ClassResultQuery, ClassResultStatus, ClassResultSummary, DefaultResultMapper,
+    DiagnosticsSummary, DiagnosticsSummaryDto, MethodIdentity, MethodResult, MethodResultDto,
+    MethodResultQuery, MethodResultStatus, MethodSummary, PersistPipelineResultRequest,
+    QualitySummary, QualitySummaryDto, ResultApplicationService, ResultApplicationServiceImpl,
+    ResultMapper, ResultMappingError, ResultOwnerType, ResultQuery, ResultRepository,
+    ResultSummary, ResultSummaryDto, TaskResult, TaskResultDto, TaskResultSnapshot,
+    aggregate_summary, class_status_from_pipeline, method_status_from_stage, method_summary_of,
+    role_for_kind, roll_up_result_status,
+};
 pub use services::{
     ArtifactService, ConfigurationService, DecompileService, DiagnosticsService, InputService,
     ProjectService, ResultService, TaskService,

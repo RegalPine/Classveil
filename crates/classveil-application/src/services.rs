@@ -370,6 +370,7 @@ pub struct DecompileServiceImpl {
     pipeline: Arc<dyn crate::ports::PipelineExecutionPort>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
+    result_rich: Arc<dyn crate::result::ResultApplicationService>,
 }
 
 impl DecompileServiceImpl {
@@ -383,6 +384,7 @@ impl DecompileServiceImpl {
         pipeline: Arc<dyn crate::ports::PipelineExecutionPort>,
         clock: Arc<dyn ClockPort>,
         ids: Arc<dyn IdGeneratorPort>,
+        result_rich: Arc<dyn crate::result::ResultApplicationService>,
     ) -> Self {
         Self {
             inputs,
@@ -392,6 +394,7 @@ impl DecompileServiceImpl {
             pipeline,
             clock,
             ids,
+            result_rich,
         }
     }
 }
@@ -446,12 +449,21 @@ impl DecompileService for DecompileServiceImpl {
         let results = Arc::clone(&self.results);
         let clock = Arc::clone(&self.clock);
         let ids = Arc::clone(&self.ids);
+        let result_rich = Arc::clone(&self.result_rich);
         let job_task = task_id.clone();
         let input_path = input.source_path.clone();
         let options = request.options;
         let job = Box::new(move || {
             run_pipeline_job(
-                &pipeline, &tasks, &results, &clock, &ids, &job_task, input_path, options,
+                &pipeline,
+                &tasks,
+                &results,
+                &clock,
+                &ids,
+                &result_rich,
+                &job_task,
+                input_path,
+                options,
             );
         });
 
@@ -481,6 +493,7 @@ fn run_pipeline_job(
     results: &Arc<dyn ResultRepository>,
     clock: &Arc<dyn ClockPort>,
     ids: &Arc<dyn IdGeneratorPort>,
+    result_rich: &Arc<dyn crate::result::ResultApplicationService>,
     task_id: &TaskId,
     input_path: std::path::PathBuf,
     options: crate::dto::DecompileOptions,
@@ -552,21 +565,27 @@ fn run_pipeline_job(
         artifact_ids,
     };
     let _ = results.create(result_record);
+
+    // WF-106 §15: also publish the structured Task/Class/Method result so it
+    // is queryable. A publication failure must never fail the task or delete
+    // already-published artifacts (§16.3); the best-effort persist is guarded
+    // by the mapper, which refuses to fabricate a result with no class detail.
+    if let Ok(outcome) = &outcome {
+        let request = crate::result::PersistPipelineResultRequest {
+            task_id: task_id.clone(),
+            pipeline_result: outcome.pipeline_result.clone(),
+            // Derived from the task id so a retried job re-publishes idempotently
+            // rather than duplicating history (§15.3).
+            publication_id: crate::common::PublicationId::from(format!("pub-{task_id}").as_str()),
+        };
+        let _ = result_rich.persist_pipeline_result(request);
+    }
 }
 
 fn result_status_from_task(status: TaskStatus) -> ResultStatus {
-    match status {
-        TaskStatus::Completed => ResultStatus::Complete,
-        TaskStatus::CompletedWithWarnings => ResultStatus::CompleteWithWarnings,
-        TaskStatus::Partial => ResultStatus::Partial,
-        TaskStatus::Failed | TaskStatus::ResourceLimited => ResultStatus::Failed,
-        TaskStatus::Cancelled => ResultStatus::Failed,
-        TaskStatus::Created
-        | TaskStatus::Queued
-        | TaskStatus::Dispatching
-        | TaskStatus::Running
-        | TaskStatus::Cancelling => ResultStatus::Partial,
-    }
+    // Honest mapping (JRX-M5-WF-106 §3.5): cancellation and resource limits are
+    // never disguised as a failure.
+    ResultStatus::from_task_status(status)
 }
 
 // ===========================================================================

@@ -223,6 +223,17 @@ impl EnginePipeline {
             roll_up_pipeline_status(&class_results)
         };
 
+        // The structured result feeds the WF-106 Result subsystem; it reuses
+        // the per-class/method roll-up already computed here so no engine
+        // re-analysis happens downstream (§6.4).
+        let pipeline_result = crate::pipeline::PipelineResult {
+            task_id: job.task_id.clone(),
+            input_id: input_id.clone(),
+            status: pipeline_status,
+            class_results,
+            metrics,
+        };
+
         Ok(PipelineOutcome {
             status: task_status_from_pipeline(pipeline_status),
             completed_units: Some(totals.1),
@@ -232,7 +243,8 @@ impl EnginePipeline {
             partial_class_count: totals.2,
             failed_class_count: totals.3,
             compilation_units: units,
-            metrics,
+            metrics: pipeline_result.metrics,
+            pipeline_result,
         })
     }
 }

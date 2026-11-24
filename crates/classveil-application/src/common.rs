@@ -84,6 +84,22 @@ define_id!(
     DiagnosticId,
     "diag"
 );
+define_id!(
+    /// Class result identifier (JRX-M5-WF-106 §3.3); distinct from `ResultId`.
+    ClassResultId,
+    "cres"
+);
+define_id!(
+    /// Method result identifier (JRX-M5-WF-106 §3.3).
+    MethodResultId,
+    "mres"
+);
+define_id!(
+    /// Publication identifier (JRX-M5-WF-106 §15.3); identifies one result
+    /// publication so a retry is idempotent.
+    PublicationId,
+    "pub"
+);
 
 /// A UTC instant as Unix epoch milliseconds (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -232,7 +248,9 @@ impl TaskStatus {
     }
 }
 
-/// Result publication status (§9.4), managed separately from `TaskStatus`.
+/// Result publication status (JRX-M5-WF-106 §3.5, §9.4), managed separately
+/// from `TaskStatus`. The status comes from the final Task/Pipeline outcome;
+/// the Result layer never re-infers it (§3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResultStatus {
     /// All units recovered completely.
@@ -243,6 +261,31 @@ pub enum ResultStatus {
     Partial,
     /// No publishable result.
     Failed,
+    /// Cancelled by the user (never a failure, §7.2).
+    Cancelled,
+    /// Stopped by a global resource limit (§7.2).
+    ResourceLimited,
+}
+
+impl ResultStatus {
+    /// Maps a terminal task status onto the honest result status (§3.5): a
+    /// cancellation is `Cancelled` and a resource stop is `ResourceLimited`,
+    /// never a disguised `Failed`.
+    pub fn from_task_status(status: TaskStatus) -> Self {
+        match status {
+            TaskStatus::Completed => Self::Complete,
+            TaskStatus::CompletedWithWarnings => Self::CompleteWithWarnings,
+            TaskStatus::Partial => Self::Partial,
+            TaskStatus::Failed => Self::Failed,
+            TaskStatus::ResourceLimited => Self::ResourceLimited,
+            TaskStatus::Cancelled => Self::Cancelled,
+            TaskStatus::Created
+            | TaskStatus::Queued
+            | TaskStatus::Dispatching
+            | TaskStatus::Running
+            | TaskStatus::Cancelling => Self::Partial,
+        }
+    }
 }
 
 /// Input source classification (JRX-M5-WF-103 §3.2).

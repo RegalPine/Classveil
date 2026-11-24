@@ -37,6 +37,7 @@ use crate::artifact::FileArtifactStorage;
 use crate::database::{DatabaseError, SqliteDatabase};
 use crate::input::LocalInputAdapter;
 use crate::logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
+use crate::result::SqliteResultRepository;
 use crate::runtime::{PipelineRuntime, TaskRuntime};
 use crate::task::SqliteTaskRepository;
 
@@ -259,6 +260,11 @@ impl ApplicationBootstrap {
         let input_adapter = Arc::new(LocalInputAdapter::new());
         let scanner: Arc<dyn InputScannerPort> = input_adapter.clone();
         let content: Arc<dyn InputContentProviderPort> = input_adapter.clone();
+        // The structured result store persists Task/Class/Method results and
+        // their Artifact/Diagnostic/Provenance associations on SQLite (v3).
+        // One adapter backs both the persistence and query ports so a
+        // published result is immediately readable (JRX-M5-WF-106 §8).
+        let result_store = Arc::new(SqliteResultRepository::new(Arc::clone(&database)));
         // One registry shared between the pipeline adapter (registers the
         // in-flight token) and the task service (signals cancellation) so a
         // cancel reaches the exact running pipeline cooperatively (§14.2).
@@ -283,6 +289,10 @@ impl ApplicationBootstrap {
             queue,
             pipeline,
             scanner,
+            rich_results: Arc::clone(&result_store)
+                as Arc<dyn classveil_application::ResultRepository>,
+            result_queries: Arc::clone(&result_store)
+                as Arc<dyn classveil_application::result::ResultQueryRepository>,
             cancellation,
         }));
         let lifecycle = Arc::new(ApplicationLifecycle::new());

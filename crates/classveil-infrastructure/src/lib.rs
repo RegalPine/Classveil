@@ -14,6 +14,7 @@ pub mod database;
 pub mod error;
 pub mod input;
 pub mod logging;
+pub mod result;
 pub mod runtime;
 pub mod task;
 
@@ -24,6 +25,7 @@ pub use database::{DatabaseError, SqliteDatabase};
 pub use error::InfrastructureError;
 pub use input::{LocalInputAdapter, sha256_hex};
 pub use logging::{LoggingConfig, LoggingGuard, LoggingInitError, init_logging};
+pub use result::{ResultError, SqliteResultRepository};
 pub use runtime::{PipelineRuntime, RuntimeError, TaskRuntime};
 pub use task::{
     RecoveryReport, SqliteTaskDispatchRepository, SqliteTaskEventRepository, SqliteTaskRepository,

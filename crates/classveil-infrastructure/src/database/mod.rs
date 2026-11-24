@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 /// Current schema version applied by this build.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Database adapter failures.
 #[derive(Debug, Error)]
@@ -180,6 +180,118 @@ impl DatabasePort for SqliteDatabase {
                 .execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                     rusqlite::params![2, "task-management"],
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+        }
+
+        if current < 3 {
+            // Migration v3 (JRX-M5-WF-106 §9): the hierarchical Result store.
+            // `task_results` is the aggregate header keyed uniquely by the
+            // producing task (so distinct tasks never overwrite history,
+            // §14.3), `class_results` / `method_results` carry per-unit status
+            // and summaries, and the three association tables cross-reference
+            // Artifacts, Diagnostics and Provenance by reference only (§9.4–
+            // §9.6). Large source/AST/IR content is never stored here (§2.2);
+            // it lives in Artifact Storage and is reached via `result_artifacts`.
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS task_results (
+                         id                       TEXT PRIMARY KEY,
+                         task_id                  TEXT NOT NULL UNIQUE,
+                         input_snapshot_id        TEXT NOT NULL,
+                         status                   TEXT NOT NULL,
+                         summary_json             TEXT NOT NULL,
+                         diagnostics_summary_json TEXT NOT NULL,
+                         pipeline_version         TEXT NOT NULL,
+                         engine_version           TEXT NOT NULL,
+                         created_at               INTEGER NOT NULL,
+                         completed_at             INTEGER,
+                         version                  INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_task_results_status_created
+                         ON task_results (status, created_at);
+                     CREATE TABLE IF NOT EXISTS class_results (
+                         id                       TEXT PRIMARY KEY,
+                         task_result_id           TEXT NOT NULL,
+                         class_id                 TEXT NOT NULL,
+                         class_name               TEXT,
+                         package_name             TEXT,
+                         status                   TEXT NOT NULL,
+                         summary_json             TEXT NOT NULL,
+                         diagnostics_summary_json TEXT NOT NULL,
+                         quality_json             TEXT,
+                         created_at               INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_class_result_name
+                         ON class_results (task_result_id, class_name);
+                     CREATE INDEX IF NOT EXISTS idx_class_result_status
+                         ON class_results (task_result_id, status);
+                     CREATE INDEX IF NOT EXISTS idx_class_result_package
+                         ON class_results (package_name);
+                     CREATE TABLE IF NOT EXISTS method_results (
+                         id                       TEXT PRIMARY KEY,
+                         class_result_id          TEXT NOT NULL,
+                         method_id                TEXT NOT NULL,
+                         method_name              TEXT NOT NULL,
+                         descriptor               TEXT NOT NULL,
+                         status                   TEXT NOT NULL,
+                         diagnostics_summary_json TEXT NOT NULL,
+                         quality_json             TEXT
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_method_result_name
+                         ON method_results (class_result_id, method_name);
+                     CREATE INDEX IF NOT EXISTS idx_method_result_descriptor
+                         ON method_results (class_result_id, descriptor);
+                     CREATE INDEX IF NOT EXISTS idx_method_result_status
+                         ON method_results (class_result_id, status);
+                     CREATE TABLE IF NOT EXISTS result_artifacts (
+                         id            TEXT PRIMARY KEY,
+                         result_id     TEXT NOT NULL,
+                         owner_type    TEXT NOT NULL,
+                         owner_id      TEXT NOT NULL,
+                         artifact_id   TEXT NOT NULL,
+                         artifact_kind TEXT NOT NULL,
+                         artifact_role TEXT NOT NULL,
+                         created_at    INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_result_artifact_owner
+                         ON result_artifacts (owner_type, owner_id);
+                     CREATE INDEX IF NOT EXISTS idx_result_artifact_result
+                         ON result_artifacts (result_id);
+                     CREATE TABLE IF NOT EXISTS result_diagnostics (
+                         id            TEXT PRIMARY KEY,
+                         result_id     TEXT NOT NULL,
+                         owner_type    TEXT NOT NULL,
+                         owner_id      TEXT NOT NULL,
+                         diagnostic_id TEXT NOT NULL,
+                         sequence      INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_result_diagnostic_owner
+                         ON result_diagnostics (owner_type, owner_id);
+                     CREATE TABLE IF NOT EXISTS result_provenance (
+                         id            TEXT PRIMARY KEY,
+                         result_id     TEXT NOT NULL,
+                         owner_type    TEXT NOT NULL,
+                         owner_id      TEXT NOT NULL,
+                         provenance_id TEXT NOT NULL,
+                         artifact_id   TEXT
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_result_provenance_result
+                         ON result_provenance (result_id);
+                     CREATE INDEX IF NOT EXISTS idx_result_provenance_owner
+                         ON result_provenance (owner_type, owner_id);",
+                )
+                .map_err(|source| ApplicationError::PortFailed {
+                    operation: "database.migrate".into(),
+                    source: Box::new(DatabaseError::Open(source)),
+                })?;
+            connection
+                .execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    rusqlite::params![3, "result-management"],
                 )
                 .map_err(|source| ApplicationError::PortFailed {
                     operation: "database.migrate".into(),

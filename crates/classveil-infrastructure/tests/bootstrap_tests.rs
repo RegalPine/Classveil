@@ -37,8 +37,8 @@ fn boot_001_default_startup_reaches_ready() {
     assert!(context.paths.data.is_dir());
     assert!(context.paths.artifacts.join("tasks").is_dir());
     assert!(context.paths.database.exists());
-    // v2 adds the WF-105 task/event/dispatch tables on top of the v1 baseline.
-    assert_eq!(context.database.schema_version(), 2);
+    // v3 adds the WF-106 result tables on top of the v2 task/event/dispatch set.
+    assert_eq!(context.database.schema_version(), 3);
     assert_eq!(context.task_runtime.worker_count(), 4);
     assert!(context.pipeline_runtime.recovery_enabled());
     context.shutdown(Default::default()).expect("shutdown");
@@ -162,12 +162,12 @@ fn boot_008_009_desktop_and_cli_share_context() {
 fn boot_012_013_repeated_startup_is_safe() {
     let tmp = tempfile::tempdir().expect("temp");
     let first = ApplicationBootstrap::build(test_options(tmp.path())).expect("first");
-    assert_eq!(first.database.schema_version(), 2);
+    assert_eq!(first.database.schema_version(), 3);
     first.shutdown(Default::default()).expect("shutdown");
 
     // A restart reopens the same database and re-applies migrations safely.
     let second = ApplicationBootstrap::build(test_options(tmp.path())).expect("second");
-    assert_eq!(second.database.schema_version(), 2);
+    assert_eq!(second.database.schema_version(), 3);
     assert_eq!(second.lifecycle.state(), ApplicationState::Ready);
     second.shutdown(Default::default()).expect("shutdown");
 }

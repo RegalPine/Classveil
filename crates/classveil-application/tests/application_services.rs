@@ -24,7 +24,8 @@ use classveil_application::input::{
 };
 use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
-    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository, MemoryTaskRepository,
+    MemoryInputRepository, MemoryProjectRepository, MemoryResultRepository,
+    MemoryRichResultRepository, MemoryTaskRepository,
 };
 use classveil_application::ports::{
     FixedClock, PipelineCompilationUnit, PipelineExecutionPort, PipelineJob, PipelineOutcome,
@@ -81,7 +82,7 @@ struct FakePipeline {
 }
 
 impl PipelineExecutionPort for FakePipeline {
-    fn execute(&self, _job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
+    fn execute(&self, job: PipelineJob) -> Result<PipelineOutcome, ApplicationError> {
         if self.fail {
             Err(ApplicationError::Internal {
                 reason: "engine boom".into(),
@@ -102,6 +103,25 @@ impl PipelineExecutionPort for FakePipeline {
                     artifact_key: Some("tasks/t/Foo.java".into()),
                 }],
                 metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
+                pipeline_result: classveil_application::pipeline::PipelineResult {
+                    task_id: job.task_id.clone(),
+                    input_id: classveil_application::common::InputId::from(job.task_id.as_str()),
+                    status: classveil_application::pipeline::PipelineStatus::Completed,
+                    class_results: vec![classveil_application::pipeline::ClassPipelineResult {
+                        class_id: "Foo".into(),
+                        status: classveil_application::pipeline::ClassPipelineStatus::Completed,
+                        method_results: vec![
+                            classveil_application::pipeline::MethodPipelineResult {
+                                method_id: "Foo.run:()V".into(),
+                                status: classveil_application::pipeline::StageStatus::Completed,
+                                has_body: true,
+                            },
+                        ],
+                        artifacts: vec!["tasks/t/Foo.java".into()],
+                        diagnostic_count: 0,
+                    }],
+                    metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
+                },
             })
         }
     }
@@ -174,6 +194,9 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
     let artifacts = Arc::new(MemoryArtifactRepository::default());
     let diagnostics = Arc::new(MemoryDiagnosticRepository::default());
     let cancelled = Arc::new(Mutex::new(Vec::new()));
+    // One store backs both the persistence and query ports so a published
+    // result is visible to readers (JRX-M5-WF-106 §8).
+    let rich = Arc::new(MemoryRichResultRepository::default());
     let services = Arc::new(ApplicationServices::assemble(ServiceDependencies {
         projects: Arc::new(MemoryProjectRepository::default()),
         inputs: Arc::new(MemoryInputRepository::default()),
@@ -199,6 +222,9 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
             fail: pipeline_fail,
         }),
         scanner: Arc::new(FakeScanner),
+        rich_results: Arc::clone(&rich) as Arc<dyn classveil_application::ResultRepository>,
+        result_queries: Arc::clone(&rich)
+            as Arc<dyn classveil_application::result::ResultQueryRepository>,
         cancellation: classveil_application::CancellationRegistry::new(),
     }));
     Harness {
@@ -333,6 +359,43 @@ fn app_svc_004_005_007_submit_query_result() {
         .expect("result")
         .expect("published");
     assert_eq!(result.status, ResultStatus::Complete);
+
+    // WF-106 core acceptance: the structured Task/Class/Method result is
+    // queryable from the same submission, each status honest.
+    let task_result = harness
+        .services
+        .result_rich
+        .get_task_result(&submission.task_id)
+        .expect("rich result")
+        .expect("rich published");
+    assert_eq!(task_result.status, ResultStatus::Complete);
+    assert_eq!(task_result.summary.total_classes, 1);
+    assert_eq!(task_result.summary.total_methods, 1);
+    assert_eq!(task_result.class_results.len(), 1);
+    let class_id = task_result.class_results[0].id.clone();
+    let class_result = harness
+        .services
+        .result_rich
+        .get_class_result(&class_id)
+        .expect("class result")
+        .expect("class published");
+    assert_eq!(
+        class_result.status,
+        classveil_application::ClassResultStatus::Complete
+    );
+    let method_id = class_result.method_results[0].id.clone();
+    let method_result = harness
+        .services
+        .result_rich
+        .get_method_result(&method_id)
+        .expect("method result")
+        .expect("method published");
+    assert_eq!(
+        method_result.status,
+        classveil_application::MethodResultStatus::Complete
+    );
+    assert_eq!(method_result.identity.method_name, "run");
+    assert_eq!(method_result.identity.descriptor, "()V");
 }
 
 // --- APP-SVC-006/013: cancel and idempotent re-cancel ----------------------

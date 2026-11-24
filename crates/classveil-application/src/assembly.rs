@@ -14,6 +14,10 @@ use crate::repo::{
     ArtifactRepository, ArtifactStorageReader, ConfigurationRepository, DiagnosticRepository,
     InputRepository, ProjectRepository, ResultRepository, TaskRepository,
 };
+use crate::result::{
+    DefaultResultMapper, ResultApplicationService, ResultApplicationServiceImpl,
+    ResultQueryRepository, ResultRepository as RichResultRepository,
+};
 use crate::services::{
     ArtifactService, ArtifactServiceImpl, ConfigurationService, ConfigurationServiceImpl,
     DecompileService, DecompileServiceImpl, DiagnosticsService, DiagnosticsServiceImpl,
@@ -39,6 +43,9 @@ pub struct ApplicationServices {
     pub diagnostics: Arc<dyn DiagnosticsService>,
     /// Configuration queries/updates.
     pub configuration: Arc<dyn ConfigurationService>,
+    /// Structured Task/Class/Method result queries and publication
+    /// (JRX-M5-WF-106 §15).
+    pub result_rich: Arc<dyn ResultApplicationService>,
 }
 
 /// Every port the services need, supplied by the composition root (§16.2).
@@ -69,6 +76,10 @@ pub struct ServiceDependencies {
     pub pipeline: Arc<dyn PipelineExecutionPort>,
     /// Input scanning (JRX-M5-WF-103).
     pub scanner: Arc<dyn InputScannerPort>,
+    /// Structured result persistence (JRX-M5-WF-106 §8.1).
+    pub rich_results: Arc<dyn RichResultRepository>,
+    /// Structured result queries (JRX-M5-WF-106 §8.2).
+    pub result_queries: Arc<dyn ResultQueryRepository>,
     /// In-flight cancellation registry shared with the pipeline adapter
     /// (JRX-M5-WF-105 §14).
     pub cancellation: CancellationRegistry,
@@ -89,6 +100,17 @@ impl ApplicationServices {
             Arc::clone(&dependencies.ids),
             Arc::clone(&dependencies.scanner),
         ));
+        // The structured result service wires the mapper to the rich result
+        // repositories; it is shared by the decompile job (publication) and
+        // callers (query) so both views stay consistent (§15). Built first so
+        // the decompile service can capture it.
+        let rich_service: Arc<dyn ResultApplicationService> =
+            Arc::new(ResultApplicationServiceImpl::new(
+                Arc::new(DefaultResultMapper::new()),
+                Arc::clone(&dependencies.rich_results),
+                Arc::clone(&dependencies.result_queries),
+                Arc::clone(&dependencies.clock),
+            ));
         let decompile: Arc<dyn DecompileService> = Arc::new(DecompileServiceImpl::new(
             Arc::clone(&dependencies.inputs),
             Arc::clone(&dependencies.tasks),
@@ -97,6 +119,7 @@ impl ApplicationServices {
             Arc::clone(&dependencies.pipeline),
             Arc::clone(&dependencies.clock),
             Arc::clone(&dependencies.ids),
+            Arc::clone(&rich_service),
         ));
         let task: Arc<dyn TaskService> = Arc::new(TaskServiceImpl::new(
             Arc::clone(&dependencies.tasks),
@@ -126,6 +149,7 @@ impl ApplicationServices {
             artifact,
             diagnostics,
             configuration,
+            result_rich: rich_service,
         }
     }
 }

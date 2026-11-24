@@ -287,6 +287,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-PIPE-003 | PlanError::Cycle | Pipeline Stage 依赖存在环 |
 | CV-APP-PIPE-004 | PlanError::Empty | Pipeline Definition 未声明任何 Stage |
 | CV-APP-TASK-001 | TaskTransitionError | 非法任务状态转换（状态机拒绝） |
+| CV-APP-RSLT-001 | ResultMappingError::Invalid | PipelineResult→TaskResultSnapshot 映射失败（缺少可恢复身份或空类结果被伪装为成功，拒绝伪造完整结果） |
 | CV-APP-CFG-001 | ConfigError::Io | 配置文件读取失败 |
 | CV-APP-CFG-002 | ConfigError::Parse | 配置文件格式非法 |
 | CV-APP-CFG-003 | ConfigError::Invalid | 配置校验失败（不静默回退默认） |
@@ -311,6 +312,9 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-TASK-001 | TaskError::Encode | 任务字段 JSON 编码失败（写持久化） |
 | CV-INF-TASK-002 | TaskError::Decode | 任务字段 JSON/枚举解码失败（读持久化） |
 | CV-INF-TASK-003 | 启动恢复中断标记 | Running/Dispatching 任务被意外关闭中断，标记为 Failed（绝不视为 Completed） |
+| CV-INF-RSLT-001 | ResultError::Encode | 结果字段 JSON 编码失败（写 SQLite task_results/class_results/method_results 及关联表） |
+| CV-INF-RSLT-002 | ResultError::Decode | 结果字段 JSON/枚举解码失败（读 SQLite 结果表） |
+| CV-INF-RSLT-003 | ResultError::Association | Artifact/Diagnostic/Provenance 关联引用写入失败（引用完整性拒绝） |
 | CV-INF-BOOT-001 | BootstrapError::ServiceAssembly | 应用服务装配失败（未达 Ready） |
 | CV-INF-INP-DETECT | InputDiagnostic（输入类型识别） | 内容与扩展名不符/无法识别（警告） |
 | CV-INF-INP-MAGIC | InputDiagnostic（Class 魔数） | 目录扫描中非 CAFEBABE 文件（警告，拒收） |
