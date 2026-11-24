@@ -7,8 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # Nightly fuzz smoke (JRX-M1-009 §15); definition only until the remote
-    # repository is configured (KI-001).
+    # Nightly fuzz smoke (JRX-M1-009 §15) and the performance/stability suite
+    # (JRX-TECH-017 §18, M7-WF-02); definition only until the remote repository
+    # is configured (KI-001).
     - cron: "0 3 * * *"
 
 permissions:
@@ -187,3 +188,41 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  performance:
+    name: Performance And Stability (nightly)
+    # Nightly/manual only (JRX-TECH-017 §18, M7-WF-02). The `#[ignore]`d perf and
+    # stress cases — including ST-003 (oversized method) and the four M1–M4 perf
+    # tests — run here so they never block a PR, and the stage-level baseline of
+    # §18.4 is regenerated and archived as an artifact. Definition only until
+    # KI-001 is resolved.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: performance
+
+      - name: Stability and ignored perf suites (release)
+        run: |
+          cargo test --workspace --locked --release -- --ignored
+          cargo test --workspace --locked --release --test stability
+
+      - name: Stage-level performance baseline
+        run: bash scripts/test/perf-report.sh --repeat 5
+
+      - name: Upload baseline data
+        uses: actions/upload-artifact@v4
+        with:
+          name: m7-performance-baseline
+          path: |
+            target/perf/stages.jsonl
+            target/perf/cli.jsonl
+          if-no-files-found: warn

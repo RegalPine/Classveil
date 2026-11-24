@@ -22,8 +22,9 @@ M6 结束时测试资产分散在 45 个测试二进制、7 份语料目录与 2
 | 层级 | 命令 | 说明 |
 |---|---|---|
 | 本地总门禁 | `bash scripts/check.sh` | fmt / clippy `-D warnings` / check / test / doc test / doc build / architecture-check |
-| 单元 + 集成 | `cargo test --workspace` | 一次运行全部 45 个测试二进制（含 `#[ignore]` 之外的全部） |
-| 性能基线 | `cargo test --release -- --ignored` | 4 个 `#[ignore]` 基线测试，仅 release 有意义 |
+| 单元 + 集成 | `cargo test --workspace` | 一次运行全部 47 个测试二进制（含 `#[ignore]` 之外的全部） |
+| 性能基线 | `cargo test --workspace --release -- --ignored` | 5 个 `#[ignore]` 基线用例，仅 release 有意义 |
+| 阶段级基线 | `bash scripts/test/perf-report.sh` | `stage_timing` 探针逐 23 个 Stage × 四档 + CLI 端到端时序，结果见 `m7-performance-baseline.md` |
 | 覆盖率 | `bash scripts/test/coverage.sh` | cargo-llvm-cov 插桩跑一次，按 §21.2 模块聚合，见 §8 |
 | Fuzz | `bash scripts/test/fuzz.sh` | 22 个 cargo-fuzz target，`FUZZ_BUDGET` 控制每个目标秒数（默认 120）；M7 全量结果见 `m7-fuzz-report.md` |
 | 差分 | `bash scripts/test/differential-{javap,verify,analysis}.sh` | javac/javap 对照（M1…M4 建立） |
@@ -31,9 +32,10 @@ M6 结束时测试资产分散在 45 个测试二进制、7 份语料目录与 2
 | 依赖治理 | `cargo deny check`、`cargo audit` | CI `dependency` Job |
 
 CI 阶段映射（`.github/workflows/ci.yml`）：`quality`（含 test）、`msrv`、`dependency`、
-`architecture`、`cross-platform`（macOS/Windows/Linux 矩阵）、`fuzz-smoke`。对应
-JRX-TECH-017 §20.2 的 Fast/Standard/Extended/Security 四级；**Nightly 性能与 Release 两级
-在 M7-WF-02 与 WF-04…WF-09 中补齐**，见 §7。
+`architecture`、`cross-platform`（macOS/Windows/Linux 矩阵）、`fuzz-smoke`、
+`performance`（nightly）。对应 JRX-TECH-017 §20.2 的 Fast/Standard/Extended/Security/Nightly
+五级；**Nightly 性能级已在 M7-WF-02 补齐**（`performance` Job，仅 `schedule`/`workflow_dispatch`
+触发，不阻断 PR），Release 级在 WF-04…WF-09 中补齐，见 §7。
 
 ---
 
@@ -43,25 +45,31 @@ JRX-TECH-017 §20.2 的 Fast/Standard/Extended/Security 四级；**Nightly 性�
 |---|---:|---:|---:|---|
 | `classveil-domain` | 2 | 0 | — | 领域模型不变量（薄层，语义主要由上层测试承载） |
 | `classveil-engine` | 689 | 69（+4 ignored） | 19 | 解析、语义、IR/CFG、数据流、类型、恢复、AST、生成、黄金语料、语义模型、属性、变异 |
-| `classveil-application` | 101 | 13 | 1 | 应用服务、输入管理、任务/结果/产物/诊断、流水线 |
-| `classveil-infrastructure` | 35 | 99 | 10 | SQLite 持久化、迁移、Artifact 存储、bootstrap、关闭、取消 |
+| `classveil-application` | 101 | 22（+1 ignored） | 2 | 应用服务、输入管理、任务/结果/产物/诊断、流水线、稳定性 ST-002…ST-012a |
+| `classveil-infrastructure` | 35 | 104 | 11 | SQLite 持久化、迁移、Artifact 存储、bootstrap、关闭、取消、稳定性 ST-001/007/008/012 |
 | `classveil-platform` | 19 | 0 | — | 平台抽象、路径、进程/资源边界 |
 | `classveil-cli`（apps） | 5 | 59 | 5 | CLI 契约（CT）、三形态一致性（CE）、Skill（SK）、端到端（CLI）、version（§3.4 八项）、退出码映射 |
 | `classveil-desktop`（apps） | 61 | 31 | 2 | 桌面状态机与视图（DT）、端到端、version（§3.4 八项） |
-| **合计** | **912** | **271** | **37** | — |
+| **合计** | **912** | **285** | **39** | — |
 
-`cargo test --workspace` 实测：**1183 passed / 0 failed / 4 ignored**（不含 doc 测试）。
+`cargo test --workspace` 实测：**1197 passed / 0 failed / 5 ignored**（不含 doc 测试）。
 
 engine 集成测试文件（19）：`analysis_corpus`、`analysis_golden`、`analysis_perf`、
 `analysis_properties`、`corpus`、`golden`、`m3_contract`、`m4_contract`、`m5_contract`、
 `mutation`、`recovery_corpus`、`recovery_fuzz`、`recovery_perf`、`semantic_corpus`、
 `semantic_golden`、`semantic_model`、`semantic_perf`、`semantic_properties`、`perf_baseline`。
 
-infrastructure 集成测试文件（10）：`artifact_tests`（ART-xxx）、`bootstrap`、
+infrastructure 集成测试文件（11）：`artifact_tests`（ART-xxx）、`bootstrap`、
 `bootstrap_tests`（BOOT-xxx）、`database_migration`（迁移链 v1…v5 → v6）、
-`diagnostics_tests`（DIA-xxx）、`input_tests`（14）、
+`diagnostics_tests`（DIA-xxx）、`input_tests`（14）、`stability`（ST-xxx）、
 `pipeline_tests`（PIPE-xxx）、`result_tests`（RES-xxx）、`shutdown_tests`（关闭/取消）、
 `task_tests`（TASK-xxx）。
+
+application 集成测试文件（2）：`application_services`（APP-xxx）、`stability`（ST-xxx）。
+稳定性序列跨两个 crate：`JRX-TECH-003` 不允许 application 依赖 infrastructure，而
+ST-001/007/008/012 需要真实 ZIP 读取器、SQLite 句柄与磁盘 Artifact 存储，因此这四个
+用例落在 `crates/classveil-infrastructure/tests/stability.rs`，其余八个留在
+`crates/classveil-application/tests/stability.rs`，共用同一 ST-xxx 序列号。
 
 apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract`（CT-001…006）、
 `cli_integration`（20 条端到端）、`cross_entry_consistency`（CE-001…006）、
@@ -81,14 +89,16 @@ apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract
 | M3 分析语料 | `tests/corpus/m3/` | 28 | CFG/SSA/数据流/类型推断 |
 | 畸形样本 | `tests/corpus/malformed/` | 78 | 截断、越界、非法常量池、伪造属性 |
 | 回归样本 | `tests/corpus/regression/` | 3 | 历史缺陷固化 |
+| 稳定性样本 | `tests/corpus/stability/` | 2 | `DeepNested.class`（24 层嵌套）、`HugeMethod.class`（4 × ≈ 48 004 指令，逼近 65 535 字节方法上限），由 `scripts/test/gen-stability-fixtures.py` 用 javac 生成 |
 | 合成样本 | `tests/corpus/synthetic/` | 17 | 生成器产出的边界形状 |
 | 黄金对照 | `tests/golden/classfile/` | 46 | 结构级 JSON 快照 |
 | 黄金对照 | `tests/golden/analysis/` | 10 | CFG/SSA/数据流快照 |
 | 黄金对照 | `tests/golden/semantic/` | 9 | 帧状态与验证类型快照 |
 | 黄金对照 | `tests/golden/recovery/` | 1 | 源码级快照（Thin，见 §7） |
-| Java 源夹具 | `tests/fixtures/java-src/` | 31 个 `.java` | javac 编译后驱动语料构建 |
+| Java 源夹具 | `tests/fixtures/java-src/` | 33 个 `.java` | javac 编译后驱动语料构建（含 `m7/DeepNested.java`） |
 | Fuzz target | `fuzz/targets/` | 22 | M1（4）、M2（6）、M3（12，含 `orchestrator`）；M4 无 libFuzzer target（见 GAP-14） |
 | Fuzz 语料 | `fuzz/corpus/` | 按 target 分目录 | 由 `scripts/test/fuzz.sh` 幂等播种 |
+| 阶段计时探针 | `crates/classveil-engine/examples/stage_timing.rs` | 23 stage | JRX-TECH-017 §18.4 阶段级基线载体；不属交付，不被产品 target 引用 |
 
 ---
 
@@ -102,6 +112,7 @@ apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract
 | `DT-xxx` | `apps/classveil-desktop/tests/desktop_integration.rs` | JRX-TECH-013 桌面架构 |
 | `CLI-xxx` | `apps/classveil-cli/tests/cli_integration.rs` | JRX-TECH-014 命令行架构 |
 | `APP-xxx` | `crates/classveil-application/tests/application_services.rs` | JRX-TECH-006 应用服务 |
+| `ST-001…ST-012b` | `crates/classveil-{application,infrastructure}/tests/stability.rs` | JRX-TECH-017 §18、JRX-TECH-020 §11.3（M7 WF-705 十二项必验场景） |
 | `BOOT/TASK/RES/ART/DIA/PIPE` | `crates/classveil-infrastructure/tests/*` | JRX-TECH-007/008/010/011/012/016 |
 | `M3/M4/M5 CONTRACT` | `crates/classveil-engine/tests/m{3,4,5}_contract.rs` | 里程碑间引擎输出契约 |
 | `§14.1/§14.3/§14.4/§14.5/§14.6/§12/§9/§8.3/§6.1/§5.2/§5.4`（51 例） | `crates/classveil-engine/tests/semantic_model.rs::each_integrity_rule_detects_its_own_violation` | JRX-M4-002 §14/§15（AC-010 逐规则），用例名就是它证明的规范条款 |
@@ -116,9 +127,19 @@ apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract
 | `analysis_performance_baseline` | `crates/classveil-engine/tests/analysis_perf.rs` | 同上 |
 | `semantic_performance_baseline` | `crates/classveil-engine/tests/semantic_perf.rs` | 同上 |
 | `recovery_latency_within_ceiling` | `crates/classveil-engine/tests/recovery_perf.rs` | 同上 |
+| `st_003_oversized_method_converges` | `crates/classveil-application/tests/stability.rs` | 同上（nightly `performance` Job） |
 
-四个基线覆盖 JRX-TECH-017 §18.4 "每个核心 Stage 独立基线" 的要求；M7-WF-02 在此之上补
-真实大语料（rt.jar 级）分层门禁，并把 release 性能运行接入 CI Nightly 阶段。
+四个 engine 基线覆盖 JRX-TECH-017 §18.4 "每个核心 Stage 独立基线" 的要求；
+M7-WF-02 在其上补齐：
+
+- 阶段级基线不再依赖 harness 自计时，改由 `crates/classveil-engine/examples/stage_timing.rs`
+  逐 23 个 Stage 输出 min/median/p95/max，`scripts/test/perf-report.sh` 按 Small/Medium/
+  Large/Stress 四档聚合，结果落 `docs/engineering/m7-performance-baseline.md`。
+- 真实大语料（rt.jar 级）分层门禁：`CLASSVEIL_STRESS_JAR` 未设置时回退到脚本/测试
+  自建的 2 000 条目归档，因此 nightly 不依赖任何不入库的外部产物。
+- release 性能运行接入 CI Nightly：`ci.yml` 的 `performance` Job 跑
+  `cargo test --workspace --release -- --ignored` + 两个 stability 套件 + `perf-report.sh
+  --repeat 5`，仅在 `schedule`/`workflow_dispatch` 触发，不阻断 PR。
 
 ---
 
@@ -140,6 +161,8 @@ apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract
 | GAP-12 | F-006 的后果仍在：`statement.declared` 的变量身份锚定在 store 偏移（`statement.rs:1963/1996`），而 M4-F 锚定在 LocalVariableTable 的生命周期起点（`variable.rs:991`），两者对同一变量必然错开一条指令；且 `variable.rs` **完全不消费** `StatementRecoveryResult::declarations`（M4-D §9.2 的交接），无调试信息语料的局部变量因此没有对应变量节点 | 登记为发布级已知限制：修复需要统一 M4-D/M4-F 的变量身份锚点并实现 declarations 交接，属 M4 行为变更（`var:s{slot}@{offset}` 标识会进入回退语句文本，恢复黄金与两阶段单测需重录），M7 内不改，转 M8；`semantic_model.rs` 的门禁把该 finding 类精确过滤并注明闭合条件 |
 | GAP-13 | 生产管线只在测试里调用 `JavaSemanticModel::validate`（GAP-10 已记录），因此 Validator 内部规则**永远不会影响生成输出**：`recovery/model/validate.rs` 之外没有任何 `.validate(` 调用点 | 这是 F-007 可以安全修复的前提（见 §7.1）；同时说明 Validator 目前是「模型层自证契约」而非发布闸门，接入点仍转 M8 |
 | GAP-14 | `recovery/`（M4 源码恢复层）没有任何 libFuzzer target：`fuzz/targets/` 中唯一含 orchestration 字样的 `orchestrator.rs` import 的是 `analysis::orchestration::MethodAnalyzer`（M3 分析编排），不是 `recovery::orchestration`。该层「任意输入绝不 panic」只由确定性 `recovery_fuzz.rs` 保证，而 M7-WF-01 恰恰重写了这一层 | 见 `docs/engineering/m7-fuzz-report.md` §5/§6：与 GAP-2 同批评估 `fuzz/targets/recovery_pipeline.rs`（与 `orchestrator` 共享播种逻辑）；WF-01 改动均位于 fuzz 不可达的 `recovery/` 叶子模块（`recovery::` 在 `classfile/`、`semantic/`、`analysis/` 中零调用点），因此 22-target 零崩溃结论对最终代码仍成立 |
+| GAP-15 | 真实 exception / 深嵌套语料上，`try/catch/finally` 与嵌套层级**没有落到源码**：`ST-005` 对 4 个含异常处理器类实测 0/4 输出含 `try`、3/4 带 `classveil: unknown` 占位符，并泄漏 `/*?*/ var:TryFinallyNested.nested:(I[I)I:s65535@20;`（GAP-12 的错开标识直接落到输出上）；`ST-004` 对 24 层嵌套的 `DeepNested.class` 实测只恢复出 8 空格缩进 = 2 层 | 登记为发布级已知限制，M7 不改恢复行为：AST 层是**支持** try 的（`recovery/ast.rs:326 AstNodeKind::Try(TryPayload)`、`ast.rs:1704 JavaStatementKind::Try => AstNodeKind::Try(…)`），缺口在上游 statement / control-flow 阶段未对真实 exception 语料产出 `JavaStatementKind::Try`（`grep -rln 'contains("try")'` 在 engine `src/`+`tests/` 仅命中 `recovery/exception.rs` 自身）。`ST-004`/`ST-005` 因此只断言**稳定性契约**（不 panic / 不挂起 / 全量出源 / `failed_class_count` = 0 / 预算内完成 / 状态不得伪称 Completed / 有诊断）并把实测层数与 try 计数打印出来，修复转 M8，与 GAP-12 同源 | 
+| GAP-16 | `read_entry` 失败在任务级**没有 finding**：`pipeline_engine.rs:270-300` 的读失败分支只 `metrics.stage_failure_count += 1; totals.3 += 1;` 并写 `ClassPipelineResult { diagnostic_count: 1 }`，**不 push `PipelineDiagnostic`**，且 `class_count` 不含失败项。`ST-010` 实测 12 条目被拒而 `outcome.diagnostics` 为空 | 登记为已知限制：与 `JRX-M5-WF-108`（Diagnostics Integration）的失败可诊断意图不符，但不构成假通过——失败仍通过 `stage_failure_count`、per-class `diagnostic_count` 与非 Completed 状态三个渠道外露，且不产源码。`ST-010` 断言这三个现存信号一致并打印 findings 数；补齐 `PipelineDiagnostic` 接入需改 application 层产出结构，转 M8 |
 
 ### 7.1 M7-WF-01 覆盖率盘点暴露并修复的缺陷（F-xxx）
 

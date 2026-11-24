@@ -31,3 +31,6 @@ Thumbs.db
 # Temporary files
 .tmp/
 temp/
+
+# Python bytecode from the corpus/stability generator scripts
+__pycache__/
