@@ -8,13 +8,17 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Output presentation format. Agent Skill and scripts use `json` (§5.2).
+/// Output presentation format. Agent Skill and scripts use `json` (§5.2);
+/// `jsonl` adds the line-oriented event stream of §7.4 for long tasks
+/// (M6-WF-04 contract freeze, JRX-TECH-014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     /// Human-readable text (default).
     Human,
     /// Stable machine-readable JSON (§14.2).
     Json,
+    /// One JSON object per line (§7.4); stdout stays machine-parseable.
+    Jsonl,
 }
 
 /// The `classveil` command-line application (§3.2).
@@ -47,11 +51,13 @@ pub struct Cli {
     pub command: Commands,
 }
 
-/// Top-level commands (§3.1).
+/// Top-level commands (JRX-TECH-014 §4.2/§4.3, frozen by M6-WF-04).
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Print build version information.
     Version,
+    /// Initialize the local data environment (directories + schema, §4.2).
+    Init,
     /// Report environment and startup health.
     Doctor,
     /// Manage projects.
@@ -59,15 +65,33 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Import Java inputs (register + validate + scan, §4.3).
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
     /// Inspect and validate inputs.
     Input {
         #[command(subcommand)]
         command: InputCommand,
     },
+    /// Inspect a class file's structure (header, pool, members, §4.2).
+    Inspect {
+        /// Class/JAR/ZIP/directory path to inspect.
+        path: PathBuf,
+        /// Owning project id (inputs are always attributable, §4.2 revision).
+        #[arg(long)]
+        project: String,
+    },
     /// Decompile a class, JAR or directory.
     Decompile {
         #[command(subcommand)]
         command: DecompileCommand,
+    },
+    /// Run static analysis under a named profile (§4.6).
+    Analyze {
+        #[command(subcommand)]
+        command: AnalyzeCommand,
     },
     /// Query, cancel and retry tasks.
     Task {
@@ -84,6 +108,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: ArtifactCommand,
     },
+    /// Generate and export a combined quality/diagnostic report (§4.2).
+    Report {
+        /// Report the latest task of this project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Report this specific task (wins over `--project`).
+        #[arg(long)]
+        task: Option<String>,
+        /// Materialize the published report artifact at this path.
+        #[arg(long = "output-file")]
+        output_file: Option<PathBuf>,
+    },
     /// Query, count and export diagnostics.
     Diagnostic {
         #[command(subcommand)]
@@ -94,6 +130,67 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+}
+
+/// `classveil import ...` (§4.3): registers and scans without decompiling.
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    /// Import a single `.class` file.
+    Class(ImportArgs),
+    /// Import a `.jar` / `.zip` archive.
+    Jar(ImportArgs),
+    /// Import a directory of class files.
+    Directory(ImportArgs),
+}
+
+/// Shared import arguments.
+#[derive(Debug, clap::Args)]
+pub struct ImportArgs {
+    /// Input path to register, validate and scan.
+    pub path: PathBuf,
+    /// Owning project id.
+    #[arg(long)]
+    pub project: String,
+}
+
+/// `classveil analyze ...` (§4.6). Profile names are a closed enum; analysis
+/// capability strings are never passed through to the engine verbatim.
+#[derive(Debug, Subcommand)]
+pub enum AnalyzeCommand {
+    /// Analyze a single `.class` file.
+    Class(AnalyzeArgs),
+    /// Analyze a `.jar` / `.zip` archive.
+    Jar(AnalyzeArgs),
+    /// Analyze a directory of class files.
+    Directory(AnalyzeArgs),
+}
+
+/// Shared analyze arguments; map onto the pipeline option snapshot.
+#[derive(Debug, clap::Args)]
+pub struct AnalyzeArgs {
+    /// Input path to analyze.
+    pub path: PathBuf,
+    /// Owning project id (required so the task is attributable).
+    #[arg(long)]
+    pub project: String,
+    /// Analysis profile (closed set, §4.6).
+    #[arg(long, value_enum, default_value_t = AnalysisProfile::Standard)]
+    pub profile: AnalysisProfile,
+    /// Upper bound, in seconds, to wait for the task before timing out.
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+}
+
+/// Named analysis capability profiles (JRX-TECH-014 §4.6). Each maps to a
+/// fixed pipeline option snapshot — never arbitrary strings to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AnalysisProfile {
+    /// Structure + semantics only: no Java source, no source map.
+    Quick,
+    /// Full pipeline with source and quality report (default).
+    Standard,
+    /// Standard plus the bytecode-to-source map.
+    Deep,
 }
 
 /// `classveil project ...` (§6).

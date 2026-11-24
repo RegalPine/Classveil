@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = commands::dispatch(&context, &cli.command);
+    let result = commands::dispatch(&context, &cli.command, cli.output);
     let exit = match result {
         Ok(out) => {
             output::emit(cli.output, &label, &request_id, &out);

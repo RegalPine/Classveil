@@ -399,7 +399,7 @@ fn sk007_submit_decompile_creates_a_terminal_task() {
     let prj = create_project(home, "skill");
     let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
     assert!(
-        r.status == 0 || r.status == 11,
+        r.status == 0 || r.status == 9,
         "decompile exit {} : {}",
         r.status,
         r.stderr
@@ -490,7 +490,7 @@ fn sk010_result_retrieval_returns_summary() {
     let home = tmp.path();
     let prj = create_project(home, "skill");
     let (r, task_id) = decompile(home, &prj, &corpus_class("Constants"));
-    assert!(r.status == 0 || r.status == 11);
+    assert!(r.status == 0 || r.status == 9);
 
     let insp = classveil(
         home,
@@ -607,7 +607,7 @@ fn sk015_list_commands_expose_pagination() {
     let home = tmp.path();
     let prj = create_project(home, "skill");
     let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
-    assert!(r.status == 0 || r.status == 11);
+    assert!(r.status == 0 || r.status == 9);
 
     let projects = classveil(home, &["--output", "json", "project", "list"]);
     let pdata = projects.data();
@@ -634,12 +634,12 @@ fn sk016_exit_codes_match_the_published_policy() {
     let home = tmp.path();
     let prj = create_project(home, "skill");
 
-    // Missing artifact → NotFound → GENERAL (1) with a `CV-` business code.
+    // Missing artifact → NotFound → NOT_FOUND (10, TECH-014 §8.2) with a CV- code.
     let missing = classveil(
         home,
         &["--output", "json", "artifact", "show", "art-does-not-exist"],
     );
-    assert_eq!(missing.status, 1, "{}", missing.stdout);
+    assert_eq!(missing.status, 10, "{}", missing.stdout);
     let doc = missing.json();
     assert_eq!(doc["status"], Value::String("error".into()));
     assert!(doc["error"]["code"].as_str().unwrap().starts_with("CV-"));
@@ -658,7 +658,7 @@ fn sk016_exit_codes_match_the_published_policy() {
         ],
     );
     assert_eq!(
-        bad_input.status, 4,
+        bad_input.status, 3,
         "{}\n{}",
         bad_input.stdout, bad_input.stderr
     );
@@ -692,9 +692,9 @@ fn sk017_malicious_args_cannot_execute_commands() {
         ],
     );
 
-    // The whole string is treated as a single literal path → not found (exit 4),
+    // The whole string is treated as a single literal path → input error (exit 3),
     // and the embedded command was never interpreted: no marker file.
-    assert_eq!(r.status, 4, "path must be data, not shell: {}", r.stdout);
+    assert_eq!(r.status, 3, "path must be data, not shell: {}", r.stdout);
     assert!(!marker.exists(), "the injected command must not have run");
     assert_eq!(r.json()["status"], Value::String("error".into()));
 }

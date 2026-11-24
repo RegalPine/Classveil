@@ -7,12 +7,13 @@ use classveil_infrastructure::ApplicationContext;
 use serde_json::json;
 
 use crate::cli::{
-    ArtifactCommand, Commands, ConfigCommand, DecompileCommand, DiagnosticCommand, InputCommand,
-    ProjectCommand, ResultCommand, TaskCommand,
+    AnalyzeCommand, ArtifactCommand, Commands, ConfigCommand, DecompileCommand, DiagnosticCommand,
+    ImportCommand, InputCommand, OutputFormat, ProjectCommand, ResultCommand, TaskCommand,
 };
 use crate::error::CliError;
 use crate::output::{CommandOutput, to_data};
 
+pub mod analysis;
 pub mod artifact;
 pub mod config;
 pub mod decompile;
@@ -28,7 +29,26 @@ pub type HandlerResult = Result<CommandOutput, CliError>;
 pub fn label(command: &Commands) -> String {
     match command {
         Commands::Version => "version".into(),
+        Commands::Init => "init".into(),
         Commands::Doctor => "doctor".into(),
+        Commands::Inspect { .. } => "inspect".into(),
+        Commands::Report { .. } => "report".into(),
+        Commands::Import { command } => format!(
+            "import.{}",
+            match command {
+                ImportCommand::Class(_) => "class",
+                ImportCommand::Jar(_) => "jar",
+                ImportCommand::Directory(_) => "directory",
+            }
+        ),
+        Commands::Analyze { command } => format!(
+            "analyze.{}",
+            match command {
+                AnalyzeCommand::Class(_) => "class",
+                AnalyzeCommand::Jar(_) => "jar",
+                AnalyzeCommand::Directory(_) => "directory",
+            }
+        ),
         Commands::Project { command } => format!(
             "project.{}",
             match command {
@@ -100,16 +120,36 @@ pub fn label(command: &Commands) -> String {
 }
 
 /// Dispatches one command against a live application context.
-pub fn dispatch(ctx: &ApplicationContext, command: &Commands) -> HandlerResult {
+pub fn dispatch(
+    ctx: &ApplicationContext,
+    command: &Commands,
+    format: OutputFormat,
+) -> HandlerResult {
     match command {
         Commands::Version => version(ctx),
+        Commands::Init => analysis::init(ctx),
         Commands::Doctor => doctor(ctx),
         Commands::Project { command } => project::dispatch(ctx, command),
+        Commands::Import { command } => analysis::import(ctx, command),
         Commands::Input { command } => input::dispatch(ctx, command),
-        Commands::Decompile { command } => decompile::dispatch(ctx, command),
+        Commands::Inspect { path, project } => analysis::inspect(ctx, path, project),
+        Commands::Decompile { command } => decompile::dispatch(ctx, command, format),
+        Commands::Analyze { command } => {
+            analysis::analyze(ctx, command, format == OutputFormat::Jsonl)
+        }
         Commands::Task { command } => task::dispatch(ctx, command),
         Commands::Result { command } => result::dispatch(ctx, command),
         Commands::Artifact { command } => artifact::dispatch(ctx, command),
+        Commands::Report {
+            project,
+            task,
+            output_file,
+        } => analysis::report(
+            ctx,
+            project.as_deref(),
+            task.as_deref(),
+            output_file.as_ref(),
+        ),
         Commands::Diagnostic { command } => diagnostic(ctx, command),
         Commands::Config { command } => config::dispatch(ctx, command),
     }
@@ -245,7 +285,7 @@ fn diagnostic_show(ctx: &ApplicationContext, id: &DiagnosticId) -> HandlerResult
             CliError::new(
                 "CV-APP-NOT-001",
                 format!("diagnostic '{id}' does not exist"),
-                crate::error::exit::GENERAL,
+                crate::error::exit::NOT_FOUND,
             )
         })?;
     Ok(CommandOutput::success(

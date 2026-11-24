@@ -555,6 +555,14 @@ V1 支持：
 
 ### 7.3 JSON 输出
 
+> **修订说明（M6-WF-04 契约冻结，2026-11-24）**：实现基线的 envelope 冻结为
+> `schema_version: "1"`（字符串）、三态 `status ∈ {success, partial, error}`
+> 与恒定存在的 `data`/`error`/`meta`（含 `request_id`）键。三态 status 是
+> §8.4 PARTIAL_SUCCESS 在数据面的必要表达（`success` 布尔无法区分 partial），
+> 且 M5 Agent Skill 已按此形状发布。下方示例保留原始意图，权威形状以
+> `docs/engineering/contracts/cli-contract-v1.md` §3 与
+> `envelope.schema.json` 为准。
+
 成功示例：
 
 ```json
@@ -586,6 +594,13 @@ V1 支持：
 ```
 
 ### 7.4 JSONL 输出
+
+> **修订说明（M6-WF-04 契约冻结，2026-11-24）**：事件 `type` 冻结为闭集
+> `{task_started, progress, diagnostic, task_completed}`；`progress` 只携带
+> 真实运行时计数（`stage`/`completed`/`total`，未知即省略、绝不估算百分比），
+> 不使用示例中的 `progress: 25` 百分比字段。流式命令以 `task_completed`
+> 收尾且不再追加最终 envelope。权威结构以
+> `docs/engineering/contracts/jsonl-event.schema.json` 为准。
 
 适合：
 

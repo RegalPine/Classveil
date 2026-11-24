@@ -370,7 +370,7 @@ fn cli_009_task_cancel_is_idempotent() {
         home,
         &["--output", "json", "task", "cancel", "task-does-not-exist"],
     );
-    assert_eq!(missing.status, 1, "{}", missing.stdout);
+    assert_eq!(missing.status, 10, "{}", missing.stdout);
     assert_eq!(missing.json()["status"], Value::String("error".into()));
 }
 
@@ -548,7 +548,7 @@ fn cli_016_exit_code_mapping() {
     let home = tmp.path();
     let project = create_project(home, "code");
 
-    // Missing input path → Input error (4) with a JSON error envelope.
+    // Missing input path → INPUT_ERROR (3) with a JSON error envelope.
     let missing = classveil(
         home,
         &[
@@ -561,7 +561,7 @@ fn cli_016_exit_code_mapping() {
             &project,
         ],
     );
-    assert_eq!(missing.status, 4, "{}", missing.stdout);
+    assert_eq!(missing.status, 3, "{}", missing.stdout);
     assert_eq!(missing.json()["status"], Value::String("error".into()));
 
     // `--require-complete` turns a partial decompile into exit 11 (§15.2).
@@ -578,7 +578,7 @@ fn cli_016_exit_code_mapping() {
             "--require-complete",
         ],
     );
-    assert_eq!(partial.status, 11, "{}", partial.stdout);
+    assert_eq!(partial.status, 9, "{}", partial.stdout);
     assert_eq!(partial.json()["status"], Value::String("partial".into()));
 
     // A malformed enum argument is rejected by the parser → Invalid args (2).

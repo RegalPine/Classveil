@@ -126,7 +126,7 @@ fn get_or_missing(
         CliError::new(
             "CV-APP-NOT-001",
             format!("artifact '{id}' does not exist"),
-            exit::GENERAL,
+            exit::NOT_FOUND,
         )
     })
 }

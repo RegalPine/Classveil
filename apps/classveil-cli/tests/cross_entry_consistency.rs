@@ -245,7 +245,7 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
         ],
     );
     assert!(
-        r.status == 0 || r.status == 11,
+        r.status == 0 || r.status == 9,
         "decompile exit {}: {}",
         r.status,
         r.stderr

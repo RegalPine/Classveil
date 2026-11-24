@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://classveil.dev/schemas/jsonl-event.schema.json",
+  "title": "Classveil CLI JSONL Event Line",
+  "description": "One independently valid JSON object per stdout line under `classveil … --output jsonl` for long-task commands (JRX-TECH-014 §7.4, frozen by M6-WF-04, docs/engineering/contracts/cli-contract-v1.md §4). The `type` discriminator is a closed set; unknown fields are omitted, never estimated.",
+  "type": "object",
+  "required": ["type"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": ["task_started", "progress", "diagnostic", "task_completed"],
+      "description": "Event discriminator. Closed set for schema version 1."
+    },
+    "task_id": { "type": "string" },
+    "input": { "type": "string", "description": "task_started: the input path." },
+    "stage": { "type": "string", "description": "progress: current pipeline stage; omitted when unknown." },
+    "completed": { "type": "integer", "minimum": 0, "description": "progress: real count; only with `total`." },
+    "total": { "type": "integer", "minimum": 0, "description": "progress: real count; only with `completed`." },
+    "code": { "type": "string", "description": "diagnostic: stable diagnostic code." },
+    "severity": { "type": "string", "description": "diagnostic: normalized severity." },
+    "message": { "type": "string", "description": "diagnostic: human message." },
+    "status": { "type": "string", "description": "task_completed: terminal task status." },
+    "success": { "type": "boolean", "description": "task_completed: mirrors task status, never the process exit code." }
+  },
+  "oneOf": [
+    {
+      "properties": { "type": { "const": "task_started" } },
+      "required": ["task_id", "input"]
+    },
+    {
+      "properties": { "type": { "const": "progress" } },
+      "required": ["task_id"]
+    },
+    {
+      "properties": { "type": { "const": "diagnostic" } },
+      "required": ["code", "severity", "message"]
+    },
+    {
+      "properties": { "type": { "const": "task_completed" } },
+      "required": ["task_id", "status", "success"]
+    }
+  ]
+}

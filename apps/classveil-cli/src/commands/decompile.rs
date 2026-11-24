@@ -10,54 +10,54 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use classveil_application::artifact::{ArtifactQuery, ArtifactStatus, ArtifactType};
-use classveil_application::common::{PartialGenerationPolicy, ProjectId, TaskId, TaskStatus};
-use classveil_application::dto::{
-    DecompileOptions, DecompileRequest, InputSource, RegisterInputRequest,
+use classveil_application::common::{
+    PageRequest, PartialGenerationPolicy, ProjectId, TaskId, TaskStatus,
 };
+use classveil_application::diagnostics::{DiagnosticFilter, DiagnosticQuery};
+use classveil_application::dto::{DecompileOptions, DecompileRequest, RegisterInputRequest};
 use classveil_infrastructure::ApplicationContext;
 
 use super::HandlerResult;
-use crate::cli::{DecompileArgs, DecompileCommand};
+use super::analysis::{SourceKind, require_path, source};
+use crate::cli::{DecompileArgs, DecompileCommand, OutputFormat};
 use crate::error::{CliError, exit};
-use crate::output::{CommandOutput, to_data};
+use crate::output::{
+    self, CommandOutput, ev_diagnostic, ev_progress, ev_task_completed, ev_task_started, to_data,
+};
 
 /// Routes a decompile subcommand.
-pub fn dispatch(ctx: &ApplicationContext, command: &DecompileCommand) -> HandlerResult {
+pub fn dispatch(
+    ctx: &ApplicationContext,
+    command: &DecompileCommand,
+    format: OutputFormat,
+) -> HandlerResult {
     let (kind, args) = match command {
         DecompileCommand::Class(a) => (SourceKind::Class, a),
-        DecompileCommand::Jar(a) => (SourceKind::Jar, a),
+        DecompileCommand::Jar(a) => (SourceKind::Archive, a),
         DecompileCommand::Directory(a) => (SourceKind::Directory, a),
     };
-    run(ctx, kind, args)
+    run_with_options(ctx, kind, args, None, format == OutputFormat::Jsonl)
 }
 
-enum SourceKind {
-    Class,
-    Jar,
-    Directory,
-}
-
-fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> HandlerResult {
+/// Shared task executor for `decompile` and `analyze` (M6-WF-04): submit →
+/// follow → result → optional export, with the JSONL event stream (§7.4) when
+/// requested. `options_override` lets `analyze` pin a frozen profile.
+pub fn run_with_options(
+    ctx: &ApplicationContext,
+    kind: SourceKind,
+    args: &DecompileArgs,
+    options_override: Option<DecompileOptions>,
+    jsonl: bool,
+) -> HandlerResult {
     let services = &ctx.services;
-    if !args.path.exists() {
-        return Err(CliError::new(
-            "CV-APP-NOT-001",
-            format!("input path '{}' does not exist", args.path.display()),
-            exit::INPUT,
-        ));
-    }
+    require_path(&args.path)?;
 
     // 1. Register + validate the input so it reaches `Ready` for submission.
-    let source = match kind {
-        SourceKind::Class => InputSource::ClassFile(args.path.clone()),
-        SourceKind::Jar => InputSource::Archive(args.path.clone()),
-        SourceKind::Directory => InputSource::Directory(args.path.clone()),
-    };
     let input = services
         .input
         .register_input(RegisterInputRequest {
             project_id: ProjectId::from(args.project.as_str()),
-            source,
+            source: source(&kind, &args.path),
             options: Default::default(),
         })
         .map_err(CliError::from)?;
@@ -66,21 +66,27 @@ fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> Hand
         .validate_input(&input.id)
         .map_err(CliError::from)?;
 
-    // 2. Build the request from CLI-mapped Pipeline options (§8.4).
-    let options = DecompileOptions {
-        target_java_version: args.target_version,
-        generate_source: true,
-        generate_source_map: true,
-        generate_quality_report: args.quality_report,
-        partial_generation_policy: if args.require_complete {
-            PartialGenerationPolicy::RequireComplete
-        } else {
-            PartialGenerationPolicy::AllowPartial
+    // 2. Build the request from CLI-mapped Pipeline options (§8.4), or take
+    // the frozen analysis profile when the caller supplied one (§4.6).
+    let options = match options_override {
+        Some(options) => options,
+        None => DecompileOptions {
+            target_java_version: args.target_version,
+            generate_source: true,
+            generate_source_map: true,
+            generate_quality_report: args.quality_report,
+            partial_generation_policy: if args.require_complete {
+                PartialGenerationPolicy::RequireComplete
+            } else {
+                PartialGenerationPolicy::AllowPartial
+            },
         },
     };
 
     // 3. Submit; the background Task Runtime drives the pipeline.
-    crate::output::progress(&format!("Submitting decompile for {}", args.path.display()));
+    if !jsonl {
+        crate::output::progress(&format!("Submitting decompile for {}", args.path.display()));
+    }
     let submission = services
         .decompile
         .submit_decompile(DecompileRequest {
@@ -90,14 +96,40 @@ fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> Hand
         })
         .map_err(CliError::from)?;
     let task_id = submission.task_id.clone();
+    if jsonl {
+        output::emit_event(ev_task_started(
+            &task_id.to_string(),
+            &args.path.display().to_string(),
+        ));
+    }
 
     // 4. Poll until the task reaches a terminal state or the timeout expires.
     let deadline = Instant::now() + Duration::from_secs(args.timeout.max(1));
+    let mut last_stage: Option<(Option<String>, Option<u64>, Option<u64>)> = None;
     let final_task = loop {
         let task = services
             .task
             .get_task(&TaskId::from(task_id.as_str()))
             .map_err(CliError::from)?;
+        if jsonl {
+            // Only real, changed progress reaches the stream (§7.4, §7.6).
+            let snapshot = (
+                task.progress.current_stage.clone(),
+                task.progress.completed_units,
+                task.progress.total_units,
+            );
+            if (snapshot.0.is_some() || snapshot.1.is_some() || snapshot.2.is_some())
+                && last_stage.as_ref() != Some(&snapshot)
+            {
+                last_stage = Some(snapshot.clone());
+                output::emit_event(ev_progress(
+                    &task_id.to_string(),
+                    snapshot.0.as_deref(),
+                    snapshot.1,
+                    snapshot.2,
+                ));
+            }
+        }
         if task.status.is_terminal() {
             break task;
         }
@@ -108,6 +140,36 @@ fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> Hand
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+
+    // 4b. Stream the task's diagnostics, then the terminal event (§7.4).
+    if jsonl {
+        let page = services
+            .diagnostics_application
+            .query(DiagnosticQuery {
+                filter: DiagnosticFilter {
+                    task_id: Some(task_id.clone()),
+                    ..Default::default()
+                },
+                pagination: PageRequest::first(200),
+                ..Default::default()
+            })
+            .map_err(CliError::from)?;
+        for d in &page.items {
+            output::emit_event(ev_diagnostic(
+                d.code.as_str(),
+                &format!("{:?}", d.severity),
+                &d.message,
+            ));
+        }
+        output::emit_event(ev_task_completed(
+            &task_id.to_string(),
+            &format!("{:?}", final_task.status),
+            matches!(
+                final_task.status,
+                TaskStatus::Completed | TaskStatus::Partial
+            ),
+        ));
+    }
 
     // 5. Read the authoritative result summary from the Result Service.
     let result = services
@@ -131,12 +193,12 @@ fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> Hand
 
     let human = human_summary(&task_id, status, result.as_ref(), exported.as_ref());
 
-    // Map the terminal status onto the exit-code contract (§15).
+    // Map the terminal status onto the exit-code contract (§8.2).
     match status {
         TaskStatus::Failed => Err(CliError::new(
             "CV-APP-OPS-001",
             format!("task {task_id} failed"),
-            exit::TASK_FAILED,
+            exit::ANALYSIS,
         )),
         TaskStatus::Cancelled => Err(CliError::new(
             "CV-APP-OPS-002",
@@ -154,9 +216,13 @@ fn run(ctx: &ApplicationContext, kind: SourceKind, args: &DecompileArgs) -> Hand
             } else {
                 exit::SUCCESS
             };
-            Ok(CommandOutput::partial(data, human, code))
+            let out = CommandOutput::partial(data, human, code);
+            Ok(if jsonl { out.streamed() } else { out })
         }
-        _ => Ok(CommandOutput::success(data, human)),
+        _ => {
+            let out = CommandOutput::success(data, human);
+            Ok(if jsonl { out.streamed() } else { out })
+        }
     }
 }
 

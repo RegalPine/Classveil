@@ -4,32 +4,40 @@
 use classveil_application::error::ApplicationError;
 use classveil_infrastructure::BootstrapError;
 
-/// Exit code constants (§15.1). These are a published contract (§15.3).
+/// Exit code constants, frozen against JRX-TECH-014 §8.2 by M6-WF-04. These
+/// are the published contract (§8.3): the *numbers* are stable across V1 and
+/// carry the documented meanings — never re-purpose one for another error.
 pub mod exit {
-    /// Command succeeded.
+    /// Command succeeded (0 SUCCESS).
     pub const SUCCESS: i32 = 0;
-    /// Unclassified error.
+    /// Unclassified error (1 GENERAL_ERROR).
     pub const GENERAL: i32 = 1;
-    /// Invalid arguments.
+    /// Invalid arguments (2 ARGUMENT_ERROR).
     pub const INVALID_ARGS: i32 = 2;
-    /// Configuration error.
-    pub const CONFIG: i32 = 3;
-    /// Input error.
-    pub const INPUT: i32 = 4;
-    /// Task execution failed.
-    pub const TASK_FAILED: i32 = 5;
-    /// Task was cancelled.
-    pub const CANCELLED: i32 = 6;
-    /// Resource limit reached.
+    /// Input file or data error (3 INPUT_ERROR).
+    pub const INPUT: i32 = 3;
+    /// Configuration error (4 CONFIGURATION_ERROR).
+    pub const CONFIG: i32 = 4;
+    /// Storage / artifact read-write error (5 STORAGE_ERROR).
+    pub const STORAGE: i32 = 5;
+    /// Task execution or analysis failure (6 ANALYSIS_ERROR).
+    pub const ANALYSIS: i32 = 6;
+    /// Resource limit reached (7 RESOURCE_ERROR).
     pub const RESOURCE_LIMIT: i32 = 7;
-    /// Artifact unavailable or export failed.
-    pub const ARTIFACT: i32 = 8;
-    /// Persistence or integrity problem.
-    pub const DATA_INTEGRITY: i32 = 9;
-    /// Internal error.
-    pub const INTERNAL: i32 = 10;
-    /// Partial result under `--require-complete` (§15.2 extension).
-    pub const PARTIAL: i32 = 11;
+    /// Task was cancelled (8 CANCELLED).
+    pub const CANCELLED: i32 = 8;
+    /// Partial result under `--require-complete` (9 PARTIAL_SUCCESS).
+    pub const PARTIAL: i32 = 9;
+    /// Object does not exist (10 NOT_FOUND).
+    pub const NOT_FOUND: i32 = 10;
+    /// Integrity verification failed (11 INTEGRITY_ERROR).
+    pub const DATA_INTEGRITY: i32 = 11;
+    /// Internal error (12 INTERNAL_ERROR).
+    pub const INTERNAL: i32 = 12;
+
+    /// Deprecated alias kept so export sites read by their domain word;
+    /// resolves to the §8.2 STORAGE number above.
+    pub const ARTIFACT: i32 = STORAGE;
 }
 
 /// The stable CLI error surfaced to users and scripts (§19.1).
@@ -71,21 +79,22 @@ impl CliError {
 }
 
 /// Exit-code selection keyed on the error *category*, not the stringified
-/// message (§15.1, §19.2).
+/// message (§8.2/§8.3). Every mapping name below is documented in
+/// docs/engineering/contracts/cli-contract-v1.md.
 fn app_exit_code(error: &ApplicationError) -> i32 {
     match error {
         ApplicationError::Cancelled => exit::CANCELLED,
-        ApplicationError::TimedOut => exit::TASK_FAILED,
+        ApplicationError::TimedOut => exit::ANALYSIS,
         ApplicationError::ResourceLimited { .. } => exit::RESOURCE_LIMIT,
         ApplicationError::Validation { .. } => exit::INVALID_ARGS,
-        ApplicationError::NotFound { .. } => exit::GENERAL,
+        ApplicationError::NotFound { .. } => exit::NOT_FOUND,
         ApplicationError::Conflict { .. } => exit::GENERAL,
-        ApplicationError::Storage { .. } => exit::ARTIFACT,
+        ApplicationError::Storage { .. } => exit::STORAGE,
         ApplicationError::Repository { .. } => exit::DATA_INTEGRITY,
         ApplicationError::Internal { .. } => exit::INTERNAL,
-        ApplicationError::Engine(..) => exit::TASK_FAILED,
+        ApplicationError::Engine(..) => exit::ANALYSIS,
         ApplicationError::Domain(..) => exit::INPUT,
-        ApplicationError::Runtime { .. } => exit::GENERAL,
+        ApplicationError::Runtime { .. } => exit::ANALYSIS,
         ApplicationError::OperationFailed | ApplicationError::PortFailed { .. } => exit::GENERAL,
     }
 }

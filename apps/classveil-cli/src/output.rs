@@ -43,6 +43,9 @@ pub struct CommandOutput {
     pub human: String,
     /// Resolved exit code for this outcome.
     pub exit_code: i32,
+    /// True when the handler already streamed JSONL events to stdout; the
+    /// final envelope is then suppressed (§7.4, M6-WF-04).
+    pub streamed: bool,
 }
 
 impl CommandOutput {
@@ -53,6 +56,7 @@ impl CommandOutput {
             data,
             human: human.into(),
             exit_code: 0,
+            streamed: false,
         }
     }
 
@@ -63,7 +67,15 @@ impl CommandOutput {
             data,
             human: human.into(),
             exit_code,
+            streamed: false,
         }
+    }
+
+    /// Marks the JSONL event stream as already delivered (§7.4).
+    #[must_use]
+    pub fn streamed(mut self) -> Self {
+        self.streamed = true;
+        self
     }
 }
 
@@ -100,12 +112,20 @@ pub fn error_envelope(command: &str, request_id: &str, error: &CliError) -> Valu
     })
 }
 
-/// Emits a successful outcome on the correct stream (§14.4).
+/// Emits a successful outcome on the correct stream (§14.4). JSONL writes one
+/// compact line per document (§7.4); a streamed command suppresses the final
+/// envelope because its event lines already carry the outcome.
 pub fn emit(format: OutputFormat, command: &str, request_id: &str, output: &CommandOutput) {
     match format {
         OutputFormat::Json => {
             let doc = envelope(command, request_id, output.status, output.data.clone());
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+        }
+        OutputFormat::Jsonl => {
+            if !output.streamed {
+                let doc = envelope(command, request_id, output.status, output.data.clone());
+                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+            }
         }
         OutputFormat::Human => {
             println!("{}", output.human);
@@ -121,6 +141,10 @@ pub fn emit_error(format: OutputFormat, command: &str, request_id: &str, error: 
             let doc = error_envelope(command, request_id, error);
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         }
+        OutputFormat::Jsonl => {
+            let doc = error_envelope(command, request_id, error);
+            println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+        }
         OutputFormat::Human => {
             eprintln!(
                 "classveil: error ({}): {}{}",
@@ -130,6 +154,54 @@ pub fn emit_error(format: OutputFormat, command: &str, request_id: &str, error: 
             );
         }
     }
+}
+
+// --- JSONL event stream (JRX-TECH-014 §7.4, frozen by M6-WF-04) ----------
+
+/// Writes one JSONL event line to stdout. Every event is a single compact,
+/// independently valid JSON object carrying a `type` discriminator.
+pub fn emit_event(event: Value) {
+    println!("{}", serde_json::to_string(&event).unwrap_or_default());
+}
+
+/// `task_started` — a task was accepted and entered the runtime (§7.4).
+#[must_use]
+pub fn ev_task_started(task_id: &str, input: &str) -> Value {
+    json!({"type": "task_started", "task_id": task_id, "input": input})
+}
+
+/// `progress` — only real runtime counts; unknowns are omitted, never
+/// estimated (§7.4, §7.6).
+#[must_use]
+pub fn ev_progress(
+    task_id: &str,
+    stage: Option<&str>,
+    completed: Option<u64>,
+    total: Option<u64>,
+) -> Value {
+    let mut event = json!({"type": "progress", "task_id": task_id});
+    let obj = event.as_object_mut().expect("json object");
+    if let Some(stage) = stage {
+        obj.insert("stage".into(), json!(stage));
+    }
+    if let (Some(done), Some(all)) = (completed, total) {
+        obj.insert("completed".into(), json!(done));
+        obj.insert("total".into(), json!(all));
+    }
+    event
+}
+
+/// `diagnostic` — one normalized diagnostic of the finished task (§7.4).
+#[must_use]
+pub fn ev_diagnostic(code: &str, severity: &str, message: &str) -> Value {
+    json!({"type": "diagnostic", "code": code, "severity": severity, "message": message})
+}
+
+/// `task_completed` — the terminal event; `success` mirrors the task status,
+/// never the process exit code (§7.4, §8.4).
+#[must_use]
+pub fn ev_task_completed(task_id: &str, status: &str, success: bool) -> Value {
+    json!({"type": "task_completed", "task_id": task_id, "status": status, "success": success})
 }
 
 /// Writes one progress line to stderr (§16.3); stdout is never touched.

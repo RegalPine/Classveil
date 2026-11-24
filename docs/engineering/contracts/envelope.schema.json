@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://classveil.dev/schemas/envelope.schema.json",
+  "title": "Classveil CLI JSON Envelope",
+  "description": "Schema version 1 of the single JSON document emitted on stdout by every `classveil … --output json` command (JRX-M5-WF-111 §6.1, §6.5). Additive-compatible within major version 1.",
+  "type": "object",
+  "required": ["schema_version", "command", "status", "data", "error", "meta"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1",
+      "description": "Envelope schema version. Bumped only on breaking changes."
+    },
+    "command": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)*$",
+      "description": "Dotted command label, e.g. project.create, decompile.class, diagnostic.count, version, doctor."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["success", "partial", "error"],
+      "description": "Command outcome category. Describes the command, not the decompilation completeness."
+    },
+    "data": {
+      "description": "Command payload; object/array per command, null when status is error.",
+      "type": ["object", "array", "number", "string", "boolean", "null"]
+    },
+    "error": {
+      "description": "Null unless status is error.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["code", "message", "retryable"],
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^CV-(APP|INF|CLI|DOMAIN)-[A-Z0-9]+-?[0-9]*$",
+              "description": "Stable business code, never fabricated by the CLI."
+            },
+            "message": { "type": "string" },
+            "retryable": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "meta": {
+      "type": "object",
+      "required": ["request_id"],
+      "additionalProperties": true,
+      "properties": {
+        "request_id": { "type": "string", "description": "Correlation id for this invocation." }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "error" } } },
+      "then": {
+        "properties": {
+          "data": { "type": "null" },
+          "error": { "type": "object" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "status": { "enum": ["success", "partial"] } } },
+      "then": { "properties": { "error": { "type": "null" } } }
+    }
+  ]
+}
