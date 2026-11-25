@@ -248,10 +248,7 @@ fn loop_carried_locals_keep_their_variable() {
         "++i;",
         "return acc;",
     ] {
-        assert!(
-            source.contains(expected),
-            "lost `{expected}` in:\n{source}"
-        );
+        assert!(source.contains(expected), "lost `{expected}` in:\n{source}");
     }
     assert!(
         !source.contains("classveil:"),

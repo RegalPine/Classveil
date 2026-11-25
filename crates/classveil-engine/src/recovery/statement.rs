@@ -5530,12 +5530,18 @@ mod tests {
         );
         assert!(!kinds(&result).contains(&JavaStatementKind::Break));
         // §9.3 lists loop definitions as a placement factor: `i` is written
-        // before the loop and updated inside it, so its declaration is
-        // published as a candidate for JRX-M4-007 rather than guessed here
-        // (ADR-030, ADR-037), and both writes stay assignments.
+        // before the loop and updated inside it, so the first write carries the
+        // declaration and the later one stays an assignment (ADR-030, ADR-037).
+        // This only works when the loop-header merge is stamped with its own
+        // leader offset: while every phi claimed offset 0, the preheader's
+        // `istore` looked like it already belonged to the merge, so nothing
+        // proved slot 0 started at offset 1 and `int i = 0` degraded to `i = 0`.
         assert_eq!(
             kinds(&result),
-            vec![JavaStatementKind::Expression, JavaStatementKind::Expression],
+            vec![
+                JavaStatementKind::VariableDeclaration,
+                JavaStatementKind::Expression,
+            ],
             "candidates={:?} diag={:?}",
             result
                 .candidates
@@ -5549,7 +5555,23 @@ mod tests {
                 .collect::<Vec<(String, Option<u32>, String)>>()
         );
         assert_eq!(result.declarations.len(), 1, "{:?}", result.declarations);
-        assert!(has_code(&result, codes::RCV_STMT_004));
+        // The single candidate carries its own statement now: slot 0 is written
+        // again inside the loop, so the position is proven while the enclosing
+        // scope stays JRX-M4-007's call (§9.3), and no deferral is left to
+        // report.
+        let placed = &result.declarations[0];
+        assert_eq!(
+            placed.placement,
+            DeclarationPlacement::NeedsScopeConfirmation,
+            "{placed:?}"
+        );
+        assert!(placed.statement.is_some(), "{placed:?}");
+        assert_eq!(placed.local_slots, vec![0]);
+        assert!(
+            !has_code(&result, codes::RCV_STMT_004),
+            "the declaration is placed, not deferred: {:?}",
+            codes_of(&result)
+        );
         assert_eq!(result.elided_returns, vec![8u32], "§12.4 inside a loop");
         assert!(
             validate(&result, &graph, &input).errors.is_empty(),
