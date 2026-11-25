@@ -90,6 +90,23 @@ public class TruthConditionValues {
         return tenant;
     }
 
+    /**
+     * A chain that must <em>not</em> fold: the second test's block also runs
+     * {@code list.remove(item)}, whose result nothing reads. Nothing else looks at
+     * that value, so a premise that only asks "is this value read?" accepts the
+     * block and the absorbed statement vanishes - a condition that compiles and
+     * does something else. The shape has to stay two nested {@code if}s.
+     */
+    public static boolean drop(List<String> list, String item) {
+        if (list != null) {
+            list.remove(item);
+            if (list.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Ternary whose taken arm has a side effect (arm-purity premise). */
     public static int scale(boolean hot, int base) {
         return hot ? base * 2 : fallback(base);

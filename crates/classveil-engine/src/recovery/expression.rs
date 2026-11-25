@@ -2576,10 +2576,16 @@ fn arm_is_positionable(
         && block_carries_only(ssa, def_use, from, &[arm])
 }
 
-/// Whether every value a block defines either feeds one of `values` or is read
-/// by nothing at all (§9.2): a block that also stored a local would lose that
-/// statement, and the SSA pass leaves the load a block parameter replaced
-/// behind, which anchors no statement either.
+/// Whether every value a block defines either feeds one of `values` or is a read
+/// of state nothing else looks at (§9.2): a block that also stored a local would
+/// lose that statement, and the SSA pass leaves the load a block parameter
+/// replaced behind, which anchors no statement either.
+///
+/// "Read by nothing" only excuses an operation the block cannot have needed for
+/// its own sake. `list.remove(listener)` returns a value no one reads and is
+/// still a statement the source wrote, so absorbing the block that runs it while
+/// its tests move into one condition would print a branch that removes nothing -
+/// source that compiles and does something else.
 fn block_carries_only(
     ssa: &SsaFunction,
     def_use: &DefUseInfo,
@@ -2607,10 +2613,13 @@ fn block_carries_only(
                 .map(|value| value.0),
         );
     }
-    block
-        .operations
-        .iter()
-        .all(|value| feeds.contains(&value.0) || def_use.use_count(*value) == 0)
+    block.operations.iter().all(|value| {
+        feeds.contains(&value.0)
+            || (def_use.use_count(*value) == 0
+                && ssa
+                    .value(*value)
+                    .is_some_and(|producer| operation_is_pure(&producer.operation)))
+    })
 }
 
 /// The values one operation consumes, for the shapes a condition is built from

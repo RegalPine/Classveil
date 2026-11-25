@@ -629,6 +629,25 @@ fn truth_short_circuit_chains_fold_into_one_condition() {
     );
 }
 
+/// Phase 4c soundness premise: absorbing a test block may not absorb a statement.
+///
+/// `drop` looks like an `&&` chain - both tests leave to the same block - but the
+/// second block also calls `list.remove(item)` and throws the result away. A
+/// value nobody reads is not a value nobody evaluated, and folding it away
+/// prints a condition that compiles and removes nothing.
+#[test]
+fn truth_chain_folding_keeps_a_statement_that_discards_its_value() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("list.remove(item);"),
+        "an absorbed test block deleted a statement:\n{source}"
+    );
+    assert!(
+        !source.contains("list != null && list.isEmpty()"),
+        "a chain folded over a block that carries a statement:\n{source}"
+    );
+}
+
 /// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
 /// package is the slash-delimited one - never the enclosing class.
 ///
