@@ -1005,9 +1005,12 @@ impl Default for ExpressionRecoveryOptions {
             // have by itself; enabling it recovers only the shapes whose
             // premises are locally provable.
             allow_conditional_expression: true,
-            // P2 capability (PLAN-001 §7.1): framework present, off by
-            // default so an unrecognized dynamic site stays explicit.
-            allow_lambda_recovery: false,
+            // §14.4: method-reference and lambda sites read cleanly off the
+            // `BootstrapMethods` table, so the pipeline enables the recovery
+            // by default. A site whose implementation handle points at a
+            // synthetic method still falls back to the explicit dynamic
+            // invocation; only shapes with a real Java spelling expand.
+            allow_lambda_recovery: true,
             allow_string_concat_recovery: true,
             preserve_parentheses: true,
             max_expression_depth: 64,
