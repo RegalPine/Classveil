@@ -619,3 +619,43 @@ fn truth_well_formed_input_never_hard_fails() {
         );
     }
 }
+
+/// Phase 4b ratchet: a boolean value whose guard reads a field must still fold.
+///
+/// `chain_is_pure` treated every `IrOperation::Field` as an effect, so a guard
+/// like `tenant == null` could never enter a diamond fold and the method lost
+/// its return value entirely. §7.5 rows 4-6 mark a field read as
+/// shared-and-possibly-throwing to forbid *duplication*, not to claim it executes
+/// user code; a read of a field runs no code (JVMS 6.5 getfield/getstatic). The
+/// fold is now allowed, and the synthesized guard inherits its operand's
+/// summary so the integrity checker never sees a pure node over an impure one.
+#[test]
+fn truth_field_guard_values_still_fold() {
+    let source = truth_sources("TruthNaming");
+    assert!(
+        source.contains("return this.tenant == null;"),
+        "a field-read guard lost its boolean value:\n{source}"
+    );
+    assert!(
+        !source.contains("? 0 : 1") && !source.contains("return 0;"),
+        "an int-shaped boolean came back:\n{source}"
+    );
+}
+
+/// Phase 4b follow-up ratchet: a guard that compares against zero must keep the
+/// comparison when it is folded into a value.
+///
+/// `branch_relation` maps `0x9b..=0x9e` (iflt/ifge/ifgt/ifle) to a relation
+/// against zero, and the branch header renders it correctly. A *value* position
+/// loses it: `return limit > 0;` came back as `if (this.limit)` plus an
+/// unrecovered return, so the operand was tested for truthiness instead of
+/// against 0 (§8.3, JVMS 6.5 if<op>).
+#[test]
+#[ignore = "pending: a zero comparison folded into a value degenerates to truthiness"]
+fn truth_zero_guard_values_keep_their_comparison() {
+    let source = truth_sources("TruthNaming");
+    assert!(
+        source.contains("return this.limit > 0;"),
+        "a zero guard folded into a value lost its comparison:\n{source}"
+    );
+}

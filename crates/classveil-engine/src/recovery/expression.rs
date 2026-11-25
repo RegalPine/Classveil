@@ -2412,6 +2412,28 @@ fn chain_is_pure(ssa: &SsaFunction, start: u32) -> bool {
                 }
                 stack.extend(inputs.iter().map(|value| value.0));
             }
+            IrOperation::Field { kind, inputs, .. } => {
+                // Reading a field executes no user code (JVMS 6.5 getfield /
+                // getstatic), so a guard such as `this.content == null` is as
+                // effect-free as the local read it replaced. §7.5 still records
+                // the read as shared-and-possibly-throwing, and the guard now
+                // inherits that summary, so folding cannot duplicate it.
+                if !matches!(kind, FieldAccessKind::Get | FieldAccessKind::GetStatic) {
+                    return false;
+                }
+                stack.extend(inputs.iter().map(|value| value.0));
+            }
+            IrOperation::Array { kind, inputs } => {
+                // An element load and `arraylength` observe state without
+                // changing it (JVMS 6.5); a store or an allocation does not.
+                if !matches!(
+                    kind,
+                    ArrayOpKind::Access { store: false, .. } | ArrayOpKind::Length
+                ) {
+                    return false;
+                }
+                stack.extend(inputs.iter().map(|value| value.0));
+            }
             _ => return false,
         }
     }
@@ -3272,7 +3294,7 @@ impl<'a> Resolver<'a> {
         {
             return id.clone();
         }
-        let (kind, effects, slot) = match spec {
+        let (kind, mut effects, slot) = match spec {
             AddedSpec::LocalTarget { slot, offset, .. } => (
                 JavaExpressionKind::VariableReference {
                     variable: None,
@@ -3415,6 +3437,30 @@ impl<'a> Resolver<'a> {
             };
             if let Some(implicit) = implicit {
                 operands.push(self.added_node(parent, &implicit));
+            }
+        }
+        // §11.2 with §7.5 rows 4-6: a comparison synthesized for a branch guard
+        // is an expression over the values the branch consumed, so it may not
+        // claim more than they allow. `this.content == null` reads a field, and a
+        // field read is recorded as shared-and-possibly-throwing; leaving the
+        // guard pure while its operand is not is what `check_side_effects`
+        // rejects, and the class then degrades to `Failed` instead of reporting a
+        // partial method.
+        //
+        // Only guards aggregate. A store target is not an expression over its
+        // operands - the write's own effect is the whole story, and inheriting
+        // the stored value's flags there would suppress the target's inlining and
+        // cost entire statement chains, e.g. an enum's `<clinit>`.
+        if matches!(spec, AddedSpec::Guard { .. }) {
+            for operand in &operands {
+                if let Some(summary) = self
+                    .nodes
+                    .iter()
+                    .find(|node| &node.id == operand)
+                    .map(|node| node.side_effects.clone())
+                {
+                    effects = effects.merge(&summary);
+                }
             }
         }
         let expression_type = match spec {

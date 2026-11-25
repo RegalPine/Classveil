@@ -44,4 +44,19 @@ public class TruthNaming {
     public boolean matches(String tenant) {
         return this.tenant.equals(tenant);
     }
+
+    /**
+     * A boolean value whose guard reads a field. Ternary and diamond folding
+     * reject a guard that is not provably effect-free, and a field read was
+     * classified as an effect until §7.5's "shared, never duplicated" intent was
+     * separated from purity, so this shape used to lose its return value.
+     */
+    public boolean isUnnamed() {
+        return tenant == null;
+    }
+
+    /** Same shape through a static field, the getstatic half of the rule. */
+    public boolean isLimited() {
+        return limit > 0;
+    }
 }
