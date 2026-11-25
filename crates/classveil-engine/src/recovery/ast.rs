@@ -1329,6 +1329,11 @@ struct Builder {
     /// verification type (JVMS 2.3.6), so this is the only evidence that a
     /// returned 0 or 1 was written `false` / `true` (§8.12).
     return_is_boolean: bool,
+    /// The expression node being emitted as some declaration's initializer. That
+    /// node is what the new local names, so it has to keep rendering its
+    /// expression; every *other* read of the same value renders the name instead
+    /// (§9.3, JRX-M4-007).
+    declaring: Option<JavaExpressionId>,
 }
 
 impl Builder {
@@ -1409,6 +1414,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         method_id: None,
         class_name: None,
         return_is_boolean: false,
+        declaring: None,
     };
 
     // A1：编译单元 + package。
@@ -1803,6 +1809,15 @@ struct BodyIndex<'m> {
     /// M4-F's recovered variables, so a declaration can be spelled with the
     /// name and type the variable stage settled on rather than its identity.
     variables: BTreeMap<JavaVariableId, &'m JavaVariableSemantic>,
+    /// Expression node -> the name of the local it was stored into.
+    ///
+    /// SSA has no variables: a read of a local *is* the value the store wrote, so
+    /// one node stands for the expression and for every later read of it.
+    /// Rendering the expression at each read prints `new StringBuilder(head)`
+    /// where the source wrote `builder` - it reads wrong and runs the allocation
+    /// again. A value the source named is therefore read by its name (§9.3,
+    /// JRX-M4-007 §7).
+    materialized: BTreeMap<JavaExpressionId, String>,
 }
 
 fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> BodyIndex<'m> {
@@ -1826,10 +1841,52 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
             variables.insert(variable.variable_id.clone(), variable);
         }
     }
-    BodyIndex {
+    let mut index = BodyIndex {
         statements,
         expressions,
         variables,
+        materialized: BTreeMap::new(),
+    };
+    index.record_materialized_values();
+    index
+}
+
+impl BodyIndex<'_> {
+    /// Records which expression nodes a declaration gave a name to.
+    ///
+    /// Only a single-declarator statement whose variable actually has a name is
+    /// recorded: an unnamed synthetic slot has nothing to print, and re-rendering
+    /// its expression is the honest fallback.
+    fn record_materialized_values(&mut self) {
+        let statements: Vec<_> = self
+            .statements
+            .values()
+            .filter(|statement| {
+                matches!(
+                    statement.statement_kind,
+                    JavaStatementKind::VariableDeclaration
+                ) && statement.declared.len() == 1
+            })
+            .cloned()
+            .collect();
+        for statement in statements {
+            let Some(name) = statement
+                .declared
+                .first()
+                .and_then(|var| self.variables.get(var))
+                .and_then(|variable| variable.name.clone())
+            else {
+                continue;
+            };
+            let Some(value) = statement
+                .expressions
+                .first()
+                .and_then(|id| declaration_value(self, id))
+            else {
+                continue;
+            };
+            self.materialized.insert(value, name);
+        }
     }
 }
 
@@ -1876,7 +1933,14 @@ fn build_statement(
                     .expressions
                     .first()
                     .and_then(|id| declaration_value(index, id))
-                    .map(|id| build_expression(builder, &id, method_id, index))
+                    .map(|id| {
+                        // The declaration is the one place this value is written
+                        // out in full; the guard keeps it from naming itself.
+                        builder.declaring = Some(id.clone());
+                        let node = build_expression(builder, &id, method_id, index);
+                        builder.declaring = None;
+                        node
+                    })
             } else {
                 None
             };
@@ -2088,6 +2152,23 @@ fn build_expression(
     let Some(expression) = index.expressions.get(id) else {
         return builder.unknown_expr(format!("unresolved expression {id}"));
     };
+    // A value the source stored into a named local is read by that name, and the
+    // projection has to say so: SSA made the read and the stored expression the
+    // same node, so without this every read re-rendered the expression - a second
+    // `new StringBuilder(head)` where the method wrote `builder`, which allocates
+    // again and throws the appends away (§9.3, JRX-M4-007 §7).
+    if builder.declaring.as_ref() != Some(id)
+        && let Some(name) = index.materialized.get(id)
+    {
+        return builder.push(
+            AstNodeKind::Name(NamePayload {
+                name: name.clone(),
+                symbol: None,
+            }),
+            status_from_node(expression.status),
+            AstProvenance::synthetic(),
+        );
+    }
     let status = status_from_node(expression.status);
     let operands = &expression.operands;
     let kind = match &expression.expression_kind {
@@ -2730,6 +2811,7 @@ mod tests {
             method_id: None,
             class_name: None,
             return_is_boolean: false,
+            declaring: None,
         };
         builder.push(
             AstNodeKind::EmptyStatement,
@@ -2876,6 +2958,7 @@ mod tests {
             method_id: None,
             class_name: None,
             return_is_boolean: false,
+            declaring: None,
         };
         assert!(matches!(
             named_type_kind(&mut builder, "int"),
