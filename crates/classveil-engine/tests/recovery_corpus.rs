@@ -560,6 +560,35 @@ fn truth_static_calls_keep_their_owner_and_char_types() {
     );
 }
 
+/// Phase 4a ratchet: a boolean-valued diamond reads as Java booleans, not as the
+/// ints the JVM stores, and a conditional whose arms are the two constants
+/// collapses into its condition.
+///
+/// `iconst_0`/`iconst_1` have no boolean marker in the IR (JVMS 2.3.6 folds
+/// boolean into int), so a folded diamond rendered `return text != null ? 0 : 1;`
+/// - which does not compile - and `return 0;` inside a `boolean` method.
+#[test]
+fn truth_boolean_values_are_spelled_as_booleans() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("return text == null;"),
+        "isNull must collapse to the comparison the source wrote:\n{source}"
+    );
+    assert!(
+        source.contains("return text != null;"),
+        "isPresent must collapse to the comparison the source wrote:\n{source}"
+    );
+    assert!(
+        !source.contains("? 0 : 1") && !source.contains("? 1 : 0"),
+        "an int-shaped boolean survived:\n{source}"
+    );
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        shapes.contains("return false;") && shapes.contains("return true;"),
+        "a boolean method still returns 0/1:\n{shapes}"
+    );
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

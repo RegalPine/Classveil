@@ -1308,6 +1308,11 @@ struct Builder {
     /// current class must not gain a redundant qualifier, so the projection
     /// needs to tell the two apart (§8.8).
     class_name: Option<String>,
+    /// Whether the method being projected declares a `boolean` result. javac
+    /// materializes booleans as `iconst_0`/`iconst_1` and the JVM has no boolean
+    /// verification type (JVMS 2.3.6), so this is the only evidence that a
+    /// returned 0 or 1 was written `false` / `true` (§8.12).
+    return_is_boolean: bool,
 }
 
 impl Builder {
@@ -1387,6 +1392,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         diagnostics: Vec::new(),
         method_id: None,
         class_name: None,
+        return_is_boolean: false,
     };
 
     // A1：编译单元 + package。
@@ -1529,6 +1535,7 @@ fn build_method(
     model: &JavaSemanticModel,
 ) -> AstNodeId {
     builder.method_id = Some(method.method_id.clone());
+    builder.return_is_boolean = method.return_type.display_name.as_deref() == Some("boolean");
     let return_type = if method.method_kind == super::model::JavaMethodKind::Constructor {
         None
     } else {
@@ -1752,7 +1759,13 @@ fn build_statement(
                     statement
                         .expressions
                         .first()
-                        .map(|id| build_expression(builder, id, method_id, index))
+                        .map(|id| {
+                            let node = build_expression(builder, id, method_id, index);
+                            if builder.return_is_boolean {
+                                booleanize(builder, node);
+                            }
+                            node
+                        })
                         .unwrap_or_else(|| builder.unknown_expr("return value")),
                 )
             } else {
@@ -2209,6 +2222,166 @@ fn typed_arguments(
         .collect()
 }
 
+/// What one node of a returned expression can contribute to the §8.12 rewrite.
+enum LiteralRewrite {
+    /// A literal whose current text may be an int-shaped boolean.
+    Literal(String),
+    /// A conditional whose arms may collapse into their condition.
+    Ternary {
+        /// The tested expression.
+        condition: AstNodeId,
+        /// Arm taken when the condition holds.
+        then: AstNodeId,
+        /// Arm taken otherwise.
+        otherwise: AstNodeId,
+    },
+    /// Sub-expressions a boolean context propagates into.
+    Arms(Vec<AstNodeId>),
+}
+
+/// Current literal text of one node, if it is a literal.
+fn literal_text_of(builder: &Builder, node: AstNodeId) -> Option<String> {
+    builder
+        .nodes
+        .iter()
+        .find(|candidate| candidate.header.node_id == node)
+        .and_then(|candidate| match &candidate.kind {
+            AstNodeKind::Literal(payload) => Some(payload.text.clone()),
+            _ => None,
+        })
+}
+
+/// Clone of one node's kind, so it can be moved into another node.
+fn kind_at(builder: &Builder, node: AstNodeId) -> Option<AstNodeKind> {
+    builder
+        .nodes
+        .iter()
+        .find(|candidate| candidate.header.node_id == node)
+        .map(|candidate| candidate.kind.clone())
+}
+
+/// The comparison that holds exactly when `operator` does not (JLS §15.20.1).
+fn negate_compare(operator: &str) -> Option<&'static str> {
+    Some(match operator {
+        "==" => "!=",
+        "!=" => "==",
+        "<" => ">=",
+        ">=" => "<",
+        ">" => "<=",
+        "<=" => ">",
+        _ => return None,
+    })
+}
+
+/// Rewrites int `0`/`1` literals as `false`/`true` inside a value the enclosing
+/// method returns as `boolean`, and collapses a conditional whose arms are the
+/// two boolean constants into its (possibly negated) condition.
+///
+/// A boolean expression survives in the bytecode only as an int, so once the
+/// diamond is folded the source read `return text != null ? 0 : 1;` - a
+/// compile-time type error. The declared return type is the evidence that these
+/// constants were written as booleans (§8.12, JVMS 2.3.6). Spelling them
+/// `false`/`true` makes the value compile; folding `cond ? false : true` into
+/// `!cond` restores what the author actually wrote, so the output stops carrying
+/// a ternary that never existed in the source.
+///
+/// Only nodes this projection just built are reachable: `Builder::push` allocates
+/// a fresh id per occurrence, so no other statement shares them and the rewrite
+/// cannot leak. Replacing a kind leaves its former child unreferenced, which the
+/// §18 invariants allow - they forbid dangling child references, not unused ones.
+fn booleanize(builder: &mut Builder, node: AstNodeId) {
+    let plan = builder
+        .nodes
+        .iter()
+        .find(|candidate| candidate.header.node_id == node)
+        .and_then(|candidate| match &candidate.kind {
+            AstNodeKind::Literal(payload) => Some(LiteralRewrite::Literal(payload.text.clone())),
+            AstNodeKind::Conditional {
+                condition,
+                then,
+                else_branch,
+            } => Some(LiteralRewrite::Ternary {
+                condition: *condition,
+                then: *then,
+                otherwise: *else_branch,
+            }),
+            AstNodeKind::Parenthesized(inner) => Some(LiteralRewrite::Arms(vec![*inner])),
+            _ => None,
+        });
+    let Some(plan) = plan else { return };
+    let replacement = match plan {
+        LiteralRewrite::Literal(text) => match text.as_str() {
+            "0" => Some(AstNodeKind::Literal(LiteralPayload {
+                text: "false".to_string(),
+            })),
+            "1" => Some(AstNodeKind::Literal(LiteralPayload {
+                text: "true".to_string(),
+            })),
+            _ => None,
+        },
+        LiteralRewrite::Ternary {
+            condition,
+            then,
+            otherwise,
+        } => {
+            booleanize(builder, then);
+            booleanize(builder, otherwise);
+            let (Some(first), Some(second)) = (
+                literal_text_of(builder, then),
+                literal_text_of(builder, otherwise),
+            ) else {
+                return;
+            };
+            match (first.as_str(), second.as_str()) {
+                // `cond ? true : false` is simply `cond`.
+                ("true", "false") => kind_at(builder, condition),
+                // `cond ? false : true` is `!cond`: the comparison is inverted
+                // when it has an opposite, and parenthesized otherwise so a
+                // compound condition cannot be re-associated by precedence.
+                ("false", "true") => match kind_at(builder, condition) {
+                    Some(AstNodeKind::Binary {
+                        left,
+                        operator,
+                        right,
+                    }) => negate_compare(&operator).map(|flipped| AstNodeKind::Binary {
+                        left,
+                        operator: flipped.to_string(),
+                        right,
+                    }),
+                    Some(_) => {
+                        let guarded = builder.push(
+                            AstNodeKind::Parenthesized(condition),
+                            AstNodeStatus::Complete,
+                            AstProvenance::synthetic(),
+                        );
+                        Some(AstNodeKind::Unary {
+                            operator: "!".to_string(),
+                            prefix: true,
+                            operand: guarded,
+                        })
+                    }
+                    None => None,
+                },
+                _ => None,
+            }
+        }
+        LiteralRewrite::Arms(arms) => {
+            for arm in arms {
+                booleanize(builder, arm);
+            }
+            None
+        }
+    };
+    let Some(kind) = replacement else { return };
+    if let Some(target) = builder
+        .nodes
+        .iter_mut()
+        .find(|candidate| candidate.header.node_id == node)
+    {
+        target.kind = kind;
+    }
+}
+
 /// Renders a `char` literal with the escapes JLS §3.10.5 requires.
 fn char_literal(character: char) -> String {
     let body = match character {
@@ -2360,6 +2533,7 @@ mod tests {
             diagnostics: Vec::new(),
             method_id: None,
             class_name: None,
+            return_is_boolean: false,
         };
         builder.push(
             AstNodeKind::EmptyStatement,
@@ -2504,6 +2678,7 @@ mod tests {
             diagnostics: Vec::new(),
             method_id: None,
             class_name: None,
+            return_is_boolean: false,
         };
         assert!(matches!(
             named_type_kind(&mut builder, "int"),
