@@ -21,7 +21,8 @@ use super::adapter::{adapt_method_analysis, build_model};
 use super::ast::{AstConstructionRequest, AstValidationStatus, JavaAstStatus, construct_ast};
 use super::control_flow::{
     ControlCondition, ControlFlowRecoveryRequest, LoopShape, RegionId, RegionKind, RegionStatus,
-    StructuredControlFlow, StructuredRegion, TransferResolutionKind, recover_control_flow,
+    StructuredControlFlow, StructuredRegion, SwitchLabel, TransferResolutionKind,
+    recover_control_flow,
 };
 use super::exception::{ExceptionRecoveryRequest, recover_exceptions};
 use super::expression::{ExpressionRecoveryRequest, recover_expressions};
@@ -1282,7 +1283,13 @@ fn materialize_region(
     let Some(region) = forest.get(region_id) else {
         return JavaStatementId::from(format!("stmt-region-missing:{region_id}"));
     };
-    let items = ordered_items(forest, region, folded, dropped, out);
+    // A switch publishes its arms itself, in jump-table order below; letting
+    // `ordered_items` run first would publish each arm region a second time.
+    let mut items = Vec::new();
+    if !matches!(region.kind, RegionKind::Switch) {
+        items = ordered_items(forest, region, folded, dropped, out);
+    }
+    let items = items;
     let status = region_node_status(region.status);
     let id = JavaStatementId::from(format!("stmt-region:{region_id}"));
     // A structured `if` / loop / `switch` carries its condition (or selector) as
@@ -1324,16 +1331,92 @@ fn materialize_region(
             status,
             out,
         ),
-        RegionKind::Switch => push_statement(
-            id,
-            JavaStatementKind::Switch {
-                is_expression: false,
-            },
-            items,
-            condition,
-            status,
-            out,
-        ),
+        RegionKind::Switch => {
+            // Each case group becomes a `SwitchCase` child carrying its
+            // labels; the body is the group's own region, in jump-table order
+            // with the default arm last (§10.4).
+            let Some(switch) = region.switch_region.as_ref() else {
+                // No jump table to walk: the arms are published in region order.
+                let items = ordered_items(forest, region, folded, dropped, out);
+                return push_statement(
+                    id,
+                    JavaStatementKind::Switch {
+                        is_expression: false,
+                    },
+                    items,
+                    condition,
+                    status,
+                    out,
+                );
+            };
+            let groups = switch.cases.iter().chain(switch.default_region.as_deref());
+            let mut cases = Vec::new();
+            for (index, group) in groups.enumerate() {
+                let keys: Vec<i32> = group
+                    .labels
+                    .iter()
+                    .filter_map(|label| match label {
+                        SwitchLabel::Case { key } => Some(*key),
+                        _ => None,
+                    })
+                    .collect();
+                let unknown: Vec<u32> = group
+                    .labels
+                    .iter()
+                    .filter_map(|label| match label {
+                        SwitchLabel::Unknown { index } => Some(*index),
+                        _ => None,
+                    })
+                    .collect();
+                let body = region
+                    .children
+                    .iter()
+                    .find(|child| forest.get(*child).is_some_and(|r| r.entry == group.entry))
+                    .and_then(|child| {
+                        if is_folded_empty_branch(forest, child, folded) {
+                            collect_subtree(forest, child, MAX_REGION_DEPTH, dropped);
+                            None
+                        } else {
+                            Some(materialize_region(forest, child, folded, dropped, out))
+                        }
+                    });
+                let body = match body {
+                    Some(body) => body,
+                    None => {
+                        let empty = JavaStatementId::from(format!(
+                            "stmt-region:{region_id}:case{index}:empty"
+                        ));
+                        push_statement(
+                            empty,
+                            JavaStatementKind::Empty,
+                            Vec::new(),
+                            Vec::new(),
+                            status,
+                            out,
+                        )
+                    }
+                };
+                let case_id = JavaStatementId::from(format!("stmt-region:{region_id}:case{index}"));
+                cases.push(push_statement(
+                    case_id,
+                    JavaStatementKind::SwitchCase { keys, unknown },
+                    vec![body],
+                    Vec::new(),
+                    status,
+                    out,
+                ));
+            }
+            push_statement(
+                id,
+                JavaStatementKind::Switch {
+                    is_expression: switch.is_expression,
+                },
+                cases,
+                vec![switch.selector.clone()],
+                status,
+                out,
+            )
+        }
         RegionKind::Exception => {
             let body = block_body(&items, region_id, status, out);
             push_statement(

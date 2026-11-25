@@ -826,3 +826,81 @@ fn truth_zero_guard_values_keep_their_comparison() {
         "an int was tested for truthiness:\n{source}"
     );
 }
+
+/// javac collects the static field initializers into `<clinit>` (JLS 8.7). The
+/// real jar emitted `static void <clinit>() { log = LoggerFactory.getLogger(..); }`
+/// That is a name no source can contain, and the javac error it caused cascaded
+/// over every member after it. When the method holds nothing but assignments to this
+/// class's own static fields, each one is the declaration's initializer.
+#[test]
+fn truth_static_initializers_fold_back_onto_their_fields() {
+    let source = truth_sources("TruthStaticInit");
+    assert!(
+        source.contains(
+            "private static final String prefix = System.getProperty(\"cv.key\") + \":\";"
+        ),
+        "a static field initializer stayed in <clinit>:\n{source}"
+    );
+    assert!(
+        source.contains("private static int created = 16;"),
+        "a ConstantValue-backed initializer changed:\n{source}"
+    );
+    assert!(
+        !source.contains("<clinit>"),
+        "a <clinit> name leaked:\n{source}"
+    );
+    // A static block has no declaration to fold onto, so it stays a block -
+    // spelled as one, never as a method.
+    let block = truth_sources("TruthStaticBlock");
+    assert!(
+        block.contains("static {") && block.contains("reset();"),
+        "a real static block was lost:\n{block}"
+    );
+    assert!(
+        !block.contains("<clinit>"),
+        "a <clinit> name leaked:\n{block}"
+    );
+}
+
+/// A `lookupswitch` over a parameter (JLS 14.11). The structure stage found the
+/// switch but the orchestration never published its case groups, so every arm
+/// rendered as `default: break;` and the selector as unknown - three real
+/// methods of the user's jar lost their bodies that way.
+#[test]
+fn truth_switch_keeps_its_selector_labels_and_case_bodies() {
+    let source = truth_sources("TruthSwitch");
+    assert!(
+        source.contains("switch (code) {"),
+        "the switch selector was not recovered:\n{source}"
+    );
+    for (label, body) in [
+        ("case 403:", "return \"denied\";"),
+        ("case 503:", "return \"unavailable\";"),
+        ("default:", "return \"unknown\";"),
+    ] {
+        let arm = format!("{label}\n                {body}");
+        assert!(source.contains(&arm), "missing `{arm}` in:\n{source}");
+    }
+    assert!(
+        !source.contains("default: break;"),
+        "a case body was lost:\n{source}"
+    );
+}
+
+/// A `tableswitch` with a shared label group and `break`-terminated arms.
+#[test]
+fn truth_dense_switch_keeps_shared_labels_and_breaks() {
+    let source = truth_sources("TruthSwitchDense");
+    assert!(
+        source.contains("switch (kind) {"),
+        "the switch selector was not recovered:\n{source}"
+    );
+    assert!(
+        source.contains("case 2: case 3:"),
+        "a shared label group was split:\n{source}"
+    );
+    assert!(
+        source.matches("break;").count() == 2,
+        "the arms' breaks were lost:\n{source}"
+    );
+}

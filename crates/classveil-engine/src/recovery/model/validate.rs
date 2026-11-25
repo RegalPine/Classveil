@@ -2084,12 +2084,10 @@ fn expected_child_count(kind: &JavaStatementKind) -> Vec<usize> {
             vec![0, 1]
         }
         JavaStatementKind::For | JavaStatementKind::EnhancedFor => vec![1],
-        JavaStatementKind::Switch {
-            is_expression: false,
-        } => vec![0, 1, 2, 3, 4],
-        JavaStatementKind::Switch {
-            is_expression: true,
-        } => vec![0, 1, 2, 3, 4],
+        // A switch has one child per case group; a wide tableswitch has as
+        // many groups as it has distinct keys.
+        JavaStatementKind::Switch { .. } => (0..=256).collect(),
+        JavaStatementKind::SwitchCase { .. } => vec![1],
         JavaStatementKind::Expression
         | JavaStatementKind::VariableDeclaration
         | JavaStatementKind::Return { .. }

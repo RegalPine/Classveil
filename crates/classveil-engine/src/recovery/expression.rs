@@ -2750,6 +2750,39 @@ fn invert_guard_relation(guard: GuardCondition) -> GuardCondition {
     }
 }
 
+/// The one local slot every arm of a merge wrote, when there is one (§7.4).
+///
+/// An incoming value is the value an arm *stored* (SSA keeps the store as an
+/// operation and the merge reads its result), so the store is looked up in the
+/// arm's own block and must be a store to the same slot on every arm. A value
+/// no store explains - a constant kept on the stack, a call result - is a
+/// merge a local's name does not stand for.
+fn merged_local_slot(ssa: &SsaFunction, incoming: &[(BasicBlockId, ValueId)]) -> Option<u16> {
+    if incoming.is_empty() {
+        return None;
+    }
+    let mut slot: Option<u16> = None;
+    for (arm, value) in incoming {
+        let block = ssa.blocks.iter().find(|block| block.id == *arm)?;
+        let written = block.operations.iter().find_map(|operation| {
+            let producer = ssa.value(*operation)?;
+            match &producer.operation {
+                IrOperation::LocalStore {
+                    index,
+                    value: stored,
+                } if stored == value => Some(*index),
+                _ => None,
+            }
+        })?;
+        match slot {
+            None => slot = Some(written),
+            Some(seen) if seen == written => {}
+            Some(_) => return None,
+        }
+    }
+    slot
+}
+
 /// De Morgan dual of a comparison operator.
 fn invert_compare(operator: JavaOperator) -> JavaOperator {
     match operator {
@@ -4721,11 +4754,23 @@ impl<'a> Resolver<'a> {
                 )
             }
             IrOperation::Phi { incoming } => {
-                // §7.4: a merge is not an expression. Its incoming
+                // §7.4 exception: a merge of writes to one local slot *is* a
+                // read of that local. SSA copy-propagates the loads into the
+                // merge, so `switch (k) { case 1: result = 10; ... }
+                // return result;` arrives here as a merge of the three stored
+                // values with no load anywhere; the source spelled it
+                // `result`, and the slot's value at the merge is exactly what
+                // the merge holds.
+                if let Some(slot) = merged_local_slot(self.ssa, incoming)
+                    && self.input.debug_name_for(slot, offset).is_some()
+                {
+                    return self.plan_local(slot, offset);
+                }
+                let incoming: Vec<u32> = incoming.iter().map(|(_, value)| value.0).collect();
+                // A merge of anything else is not an expression. Its incoming
                 // values still need their own expressions, so they are
                 // queued through `phi_incoming` and the merge itself is
                 // handed to control-flow recovery.
-                let incoming: Vec<u32> = incoming.iter().map(|(_, value)| value.0).collect();
                 Plan::deferred_node(
                     Spec::Residual {
                         reason: "SSA merge is reconstructed by control-flow recovery".to_string(),

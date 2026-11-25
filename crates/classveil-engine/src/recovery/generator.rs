@@ -519,6 +519,24 @@ impl<'a> Generator<'a> {
             AstNodeKind::Field(field) => self.render_field(id, field),
             AstNodeKind::Method(method) => self.render_method(id, method, false),
             AstNodeKind::Constructor(method) => self.render_method(id, method, true),
+            AstNodeKind::StaticInitializer(body) => {
+                let start = self.writer.begin();
+                self.writer.line("static {");
+                self.writer.indentation += 1;
+                // The body is a block; rendering it inside the block above
+                // would print the braces twice.
+                match self.ast.node(*body).map(|node| &node.kind) {
+                    Some(AstNodeKind::Block(children)) => {
+                        for child in children {
+                            self.render_node(*child);
+                        }
+                    }
+                    _ => self.render_node(*body),
+                }
+                self.writer.indentation -= 1;
+                self.writer.line("}");
+                self.record(id, &self.ast.node(id).unwrap().header.provenance, start);
+            }
             other => {
                 self.writer.line("/* classveil: unrendered member */");
                 let _ = other;
@@ -732,13 +750,17 @@ impl<'a> Generator<'a> {
                 selector, cases, ..
             } => {
                 let sel = self.render_expression(*selector);
-                let mut text = format!("switch ({sel}) {{\n");
+                let mut text = format!("switch ({sel}) {{");
+                let outer = self.indent_str();
                 self.writer.indentation += 1;
                 for case in cases {
-                    text.push_str(&format!("{}\n", self.indent_str()));
+                    text.push('\n');
+                    text.push_str(&self.indent_str());
                     text.push_str(&self.render_case(*case));
                 }
                 self.writer.indentation -= 1;
+                text.push('\n');
+                text.push_str(&outer);
                 text.push('}');
                 warn = GeneratedUnitStatus::GeneratedWithWarnings;
                 text
@@ -912,11 +934,19 @@ impl<'a> Generator<'a> {
                     .collect();
                 list.join(" ")
             };
-            let stmts: Vec<String> = body
-                .iter()
-                .map(|s| self.statement_text(*s, self.ast.node(*s).unwrap()).0)
-                .collect();
-            format!("{head} {}", stmts.join(" "))
+            // Each statement of the group sits on its own line under the
+            // label, the way the source laid them out.
+            let mut text = head;
+            self.writer.indentation += 1;
+            for statement in body {
+                let Some(node) = self.ast.node(*statement) else {
+                    continue;
+                };
+                let (line, _) = self.statement_text(*statement, node);
+                text.push_str(&format!("\n{}{}", self.indent_str(), line));
+            }
+            self.writer.indentation -= 1;
+            text
         } else {
             "default: break;".to_string()
         }
@@ -1222,9 +1252,10 @@ impl<'a> Generator<'a> {
         };
         match &node.kind {
             AstNodeKind::TypeDeclaration(_) => self.render_type_declaration(id),
-            AstNodeKind::Method(_) | AstNodeKind::Constructor(_) | AstNodeKind::Field(_) => {
-                self.render_member(id)
-            }
+            AstNodeKind::Method(_)
+            | AstNodeKind::Constructor(_)
+            | AstNodeKind::StaticInitializer(_)
+            | AstNodeKind::Field(_) => self.render_member(id),
             _ => {
                 let start = self.writer.begin();
                 let (text, status) = self.statement_text(id, node);

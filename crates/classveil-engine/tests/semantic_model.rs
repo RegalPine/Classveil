@@ -659,18 +659,7 @@ fn integrity_base() -> JavaSemanticModel {
             .iter()
             .filter(|(_, pick)| bodies.iter().any(|body| pick(body)))
             .count();
-        let nodes = bodies
-            .iter()
-            .map(|body| {
-                body.statements.len()
-                    + body.expressions.len()
-                    + body.blocks.len()
-                    + body.scopes.len()
-                    + body.variables.len()
-                    + body.controls.len()
-                    + body.transfers.len()
-            })
-            .sum();
+        let nodes = arena_nodes(&bodies);
         if best.as_ref().is_none_or(|(top_coverage, top_nodes, _)| {
             (coverage, nodes) > (*top_coverage, *top_nodes)
         }) {
@@ -688,6 +677,72 @@ fn integrity_base() -> JavaSemanticModel {
         "the integrity base carries only {nodes} arena nodes"
     );
     model
+}
+
+/// How many recovered nodes the bodies hold, across every §14 arena.
+fn arena_nodes(bodies: &[&JavaMethodBodySemantic]) -> usize {
+    bodies.iter().map(|body| arena_nodes_of(body)).sum()
+}
+
+fn arena_nodes_of(body: &JavaMethodBodySemantic) -> usize {
+    body.statements.len()
+        + body.expressions.len()
+        + body.blocks.len()
+        + body.scopes.len()
+        + body.variables.len()
+        + body.controls.len()
+        + body.transfers.len()
+}
+
+/// The corpus model holding the most recovered nodes among those that offer
+/// `host`; a model the richest one may not be (a switch-only class is the
+/// richest once its arms are published, and hosts neither an `if` nor a
+/// two-parameter method).
+fn richest_model(host: fn(&JavaSemanticModel) -> bool) -> JavaSemanticModel {
+    let mut best: Option<(usize, JavaSemanticModel)> = None;
+    for path in samples() {
+        let Some(model) = model_with_bodies(&path) else {
+            continue;
+        };
+        if !host(&model) {
+            continue;
+        }
+        let nodes: Vec<&JavaMethodBodySemantic> = model
+            .class
+            .methods
+            .iter()
+            .filter_map(|method| method.body.as_ref())
+            .collect();
+        let nodes = arena_nodes(&nodes);
+        if best.as_ref().is_none_or(|(top, _)| nodes > *top) {
+            best = Some((nodes, model));
+        }
+    }
+    best.map(|(_, model)| model)
+        .expect("the corpus yields a model with the shape an injection needs")
+}
+
+/// The injections whose violation needs a shape not every class has.
+fn injection_host(rule: &str) -> Option<fn(&JavaSemanticModel) -> bool> {
+    match rule {
+        "§9.2 control structures have a body" => Some(|model| {
+            model.class.methods.iter().any(|method| {
+                method.body.as_ref().is_some_and(|body| {
+                    body.controls.iter().any(|control| {
+                        control.control_kind != JavaControlKind::Switch && !control.body.is_empty()
+                    })
+                })
+            })
+        }),
+        "§5.2 descriptor and parameters agree" => Some(|model| {
+            model
+                .class
+                .methods
+                .iter()
+                .any(|method| method.parameters.len() > 1)
+        }),
+        _ => None,
+    }
 }
 
 /// AC-010 per rule: for each §14 invariant the nine validator families check,
@@ -1284,6 +1339,10 @@ fn each_integrity_rule_detects_its_own_violation() {
     let mut dead: Vec<String> = Vec::new();
     for (rule, needle, mutate) in cases {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A violation whose shape the richest model may lack runs against
+            // the richest model that offers it; the rule is still proven to
+            // fire on real recovered nodes.
+            let base = injection_host(rule).map_or_else(|| base.clone(), richest_model);
             let mut model = base.clone();
             mutate(&mut model);
             findings_for(&model, needle) > findings_for(&base, needle)

@@ -227,6 +227,9 @@ pub enum AstNodeKind {
     Method(MethodPayload),
     /// 构造方法声明。
     Constructor(MethodPayload),
+    /// `static { … }` initializer block: a `<clinit>` whose statements are not
+    /// all field initializers (JLS 8.7).
+    StaticInitializer(AstNodeId),
     /// 形式参数。
     Parameter(ParameterPayload),
     /// 注解。
@@ -1135,6 +1138,7 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
             out.extend(m.body);
             out.extend(m.annotations.iter().copied());
         }
+        AstNodeKind::StaticInitializer(body) => out.push(*body),
         AstNodeKind::Parameter(p) => out.push(p.parameter_type),
         AstNodeKind::Annotation(a) => out.push(a.annotation_type),
         AstNodeKind::ArrayType { element, .. } => out.push(*element),
@@ -1509,6 +1513,14 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     // source can contain (§5.4, §17).
     let mut enum_constants = Vec::new();
     let mut members = Vec::new();
+    // javac collects every static field initializer into `<clinit>` (JLS 8.7,
+    // JVMS 2.9.2). When that is *all* the method holds, each assignment is the
+    // declaration's initializer written back out where the source had it; a
+    // `static void <clinit>()` is not a name any source can contain.
+    let (static_initializer_method, static_initializer_index) = static_initializer_body(model);
+    let static_initializers = static_initializer_index
+        .as_ref()
+        .and_then(|index| foldable_static_initializers(class, index));
     for field in &class.fields {
         if field.is_enum_constant {
             enum_constants.push(field.name.clone());
@@ -1517,7 +1529,16 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         if field.is_synthetic {
             continue;
         }
-        members.push(build_field(builder, field));
+        let initializer = static_initializers
+            .as_ref()
+            .and_then(|initializers| initializers.get(&field.name))
+            .zip(
+                static_initializer_method
+                    .as_ref()
+                    .zip(static_initializer_index.as_ref()),
+            )
+            .map(|(value, (method_id, index))| (value, method_id, index));
+        members.push(build_field(builder, field, initializer));
     }
     for method in &class.methods {
         if method.is_synthetic
@@ -1527,7 +1548,41 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         {
             continue;
         }
-        members.push(build_method(builder, method, model));
+        if method.method_kind == super::model::JavaMethodKind::StaticInitializer
+            && static_initializers.is_some()
+        {
+            // Every statement moved onto a field declaration above.
+            continue;
+        }
+        let node = build_method(builder, method, model);
+        if method.method_kind == super::model::JavaMethodKind::StaticInitializer {
+            // Only reached when the fold above declined: the statements are
+            // kept, as the static block they then are.
+            let built = usize::try_from(node.0)
+                .ok()
+                .and_then(|at| builder.nodes.get(at))
+                .map(|slot| slot.kind.clone());
+            let body = match built {
+                Some(AstNodeKind::Method(payload)) => payload.body.unwrap_or_else(|| {
+                    builder.push(
+                        AstNodeKind::EmptyStatement,
+                        AstNodeStatus::Partial,
+                        AstProvenance::synthetic(),
+                    )
+                }),
+                _ => {
+                    members.push(node);
+                    continue;
+                }
+            };
+            if let Some(slot) = usize::try_from(node.0)
+                .ok()
+                .and_then(|at| builder.nodes.get_mut(at))
+            {
+                slot.kind = AstNodeKind::StaticInitializer(body);
+            }
+        }
+        members.push(node);
     }
     let payload = TypeDeclarationPayload {
         name: class.name.clone(),
@@ -1664,7 +1719,88 @@ fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId) -> bool 
 }
 
 /// A3/A5：字段。
-fn build_field(builder: &mut Builder, field: &super::model::JavaFieldSemantic) -> AstNodeId {
+/// The class's `<clinit>` and an index over its body, when it has one.
+fn static_initializer_body(
+    model: &JavaSemanticModel,
+) -> (Option<JavaMethodId>, Option<BodyIndex<'_>>) {
+    let Some(initializer) = model
+        .class
+        .methods
+        .iter()
+        .find(|method| method.method_kind == super::model::JavaMethodKind::StaticInitializer)
+    else {
+        return (None, None);
+    };
+    let method_id = initializer.method_id.clone();
+    (Some(method_id.clone()), Some(body_index(model, &method_id)))
+}
+
+/// The static field initializers `<clinit>` holds, when every statement in it
+/// is one (JLS 8.7).
+///
+/// javac collects the static field initializers, in declaration order, into
+/// `<clinit>`. If the method holds nothing but `field = value;` assignments to
+/// this class's own static fields, each assignment *is* the initializer the
+/// source wrote on the declaration, and the method can be folded away. Anything
+/// else - a static block, a local, a second write to one field - means the
+/// statements have a life of their own, so `None` and the method is kept as a
+/// `static { }` block.
+fn foldable_static_initializers(
+    class: &super::model::JavaClassSemantic,
+    index: &BodyIndex<'_>,
+) -> Option<BTreeMap<String, JavaExpressionId>> {
+    let initializer = class
+        .methods
+        .iter()
+        .find(|method| method.method_kind == super::model::JavaMethodKind::StaticInitializer)?;
+    let entry = index
+        .statements
+        .get(initializer.body.as_ref()?.entry_block.as_ref()?)?;
+    if entry.statement_kind != JavaStatementKind::Block {
+        return None;
+    }
+    let mut by_field = BTreeMap::new();
+    for child_id in &entry.children {
+        let child = index.statements.get(child_id)?;
+        let [expression_id] = child.expressions.as_slice() else {
+            return None;
+        };
+        if child.statement_kind != JavaStatementKind::Expression {
+            return None;
+        }
+        let expression = index.expressions.get(expression_id)?;
+        let [target_id, value_id] = expression.operands.as_slice() else {
+            return None;
+        };
+        if !matches!(expression.expression_kind, JavaExpressionKind::Assignment) {
+            return None;
+        }
+        let target = index.expressions.get(target_id)?;
+        let JavaExpressionKind::FieldAccess {
+            target: None,
+            name,
+            is_super: false,
+            ..
+        } = &target.expression_kind
+        else {
+            return None;
+        };
+        let field = class.fields.iter().find(|field| field.name == *name)?;
+        if !field.modifiers.contains(JavaModifier::Static)
+            || field.is_synthetic
+            || by_field.insert(name.clone(), value_id.clone()).is_some()
+        {
+            return None;
+        }
+    }
+    Some(by_field)
+}
+
+fn build_field(
+    builder: &mut Builder,
+    field: &super::model::JavaFieldSemantic,
+    initializer: Option<(&JavaExpressionId, &JavaMethodId, &BodyIndex<'_>)>,
+) -> AstNodeId {
     // The `Signature` attribute is the only place a field's type arguments
     // survive: the descriptor erases them, so `AtomicReference<State>` and
     // `AtomicReference` are the same descriptor. When a signature is present and
@@ -1678,10 +1814,27 @@ fn build_field(builder: &mut Builder, field: &super::model::JavaFieldSemantic) -
         Some(display) => build_type_ref(builder, &JavaTypeRef::raw_fallback(display)),
         None => build_type_ref(builder, &field.field_type),
     };
-    let initializer = field
-        .initializer
-        .as_ref()
-        .map(|_| builder.unknown_expr("field initializer expression"));
+    let initializer = match initializer {
+        Some((value, method_id, index)) => {
+            builder.method_id = Some(method_id.clone());
+            let node = build_expression(builder, value, method_id, index);
+            builder.method_id = None;
+            Some(node)
+        }
+        // A compile-time constant reaches the class file as a `ConstantValue`
+        // attribute and never passes through `<clinit>` (JVMS 4.7.2).
+        None => match (&field.constant_value, &field.initializer) {
+            (Some(constant), _) => literal_text(constant).map(|text| {
+                builder.push(
+                    AstNodeKind::Literal(LiteralPayload { text }),
+                    AstNodeStatus::Complete,
+                    AstProvenance::synthetic(),
+                )
+            }),
+            (None, Some(_)) => Some(builder.unknown_expr("field initializer expression")),
+            (None, None) => None,
+        },
+    };
     let payload = FieldPayload {
         name: field.name.clone(),
         declared_type,
@@ -2076,6 +2229,44 @@ fn build_statement(
                 selector,
                 cases,
                 is_expression: *is_expression,
+            }
+        }
+        JavaStatementKind::SwitchCase { keys, unknown } => {
+            // The default arm has no label node (JLS 14.11); a key the jump
+            // table names but no constant explains stays visible as such.
+            let mut labels: Vec<AstNodeId> = keys
+                .iter()
+                .map(|key| {
+                    let text = key.to_string();
+                    builder.push(
+                        AstNodeKind::Literal(LiteralPayload { text }),
+                        AstNodeStatus::Complete,
+                        AstProvenance::from_statement(statement, method_id),
+                    )
+                })
+                .collect();
+            for position in unknown {
+                labels.push(builder.unknown_expr(format!("switch case {position}")));
+            }
+            let body = statement
+                .children
+                .first()
+                .map(|child| build_statement(builder, child, method_id, index));
+            let body = match body {
+                Some(body) => match usize::try_from(body.0)
+                    .ok()
+                    .and_then(|at| builder.nodes.get(at))
+                    .map(|slot| slot.kind.clone())
+                {
+                    Some(AstNodeKind::Block(children)) => children,
+                    _ => vec![body],
+                },
+                None => Vec::new(),
+            };
+            AstNodeKind::SwitchCase {
+                labels,
+                body,
+                falls_through: false,
             }
         }
         JavaStatementKind::Try => {

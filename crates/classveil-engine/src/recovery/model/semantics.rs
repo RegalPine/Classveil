@@ -619,6 +619,16 @@ pub enum JavaStatementKind {
         /// Whether the form is a switch expression.
         is_expression: bool,
     },
+    /// One `case` / `default` group of a `switch` (JLS 14.11); a child of
+    /// `Switch`, never a statement of its own.
+    SwitchCase {
+        /// JVM case keys, in jump-table order.
+        keys: Vec<i32>,
+        /// Jump-table positions whose key is not a Java constant, kept rather
+        /// than dropped (§10.4). No key and no unknown marks the `default`
+        /// arm (JLS 14.11).
+        unknown: Vec<u32>,
+    },
     /// `while` loop.
     While,
     /// `do ... while` loop.
@@ -677,6 +687,7 @@ impl JavaStatementKind {
             Self::VariableDeclaration => "declaration",
             Self::If { .. } => "if",
             Self::Switch { .. } => "switch",
+            Self::SwitchCase { .. } => "switch-case",
             Self::While => "while",
             Self::DoWhile => "do-while",
             Self::For => "for",

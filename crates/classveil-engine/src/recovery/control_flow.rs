@@ -1595,9 +1595,19 @@ impl<'a> ControlFlowRun<'a> {
             IrTerminator::Switch { default, cases, .. } => (default, cases),
             _ => return None,
         };
+        // The keys ride on the switch instruction itself, which ends the
+        // block; the block's start offset is wherever its first instruction
+        // sits, and a block that only loads the selector starts earlier still.
+        let switch_offset = self
+            .ir
+            .blocks
+            .iter()
+            .find(|block| block.id == cur)
+            .and_then(|block| block.terminator_source.as_ref())
+            .map_or_else(|| self.offset(cur), |source| source.bytecode_offset);
         let keys: Vec<i32> = self
             .input
-            .instruction_at(self.offset(cur))
+            .instruction_at(switch_offset)
             .map(|fact| fact.switch_keys.clone())
             .unwrap_or_default();
         let sid = self.new_region(built, budget, RegionKind::Switch, cur, Some(parent.clone()))?;
@@ -1683,8 +1693,21 @@ impl<'a> ControlFlowRun<'a> {
                 }));
             }
         }
+        // §10.6: every arm that leaves by a plain jump to the exit ends in
+        // `break;`, except the arm laid out last, which falls off the switch
+        // exactly where javac placed the exit block.
+        self.record_switch_breaks(built, join, &sid);
         let region = self.region_mut(built, &sid)?;
         region.children = children;
+        // The selector is the switch's condition as far as the statement tree
+        // is concerned: the orchestration publishes a structure's condition
+        // as the statement's first expression, which is where the AST reads
+        // `switch (...)` from.
+        region.condition = Some(ControlCondition::Simple {
+            block: cur,
+            nodes: vec![selector.clone()],
+            negated: false,
+        });
         region.switch_region = Some(SwitchRegion {
             selector,
             cases,
@@ -1700,6 +1723,82 @@ impl<'a> ControlFlowRun<'a> {
             ),
         });
         Some(sid)
+    }
+
+    /// Emits the `break;` each switch arm ends with (§10.6).
+    ///
+    /// javac spells an arm's `break` as a `goto` to the switch's exit block. An
+    /// arm whose last block is followed *in address order* by that exit block
+    /// needs no jump at all - that is where javac falls off the switch, and the
+    /// source may or may not have written a `break` there - so only a jump with
+    /// somewhere else in between is one the source certainly wrote.
+    fn record_switch_breaks(&self, built: &mut Built, exit: BasicBlockId, owner: &RegionId) {
+        let ctx = context_of(self.input);
+        let mut sources: Vec<(BasicBlockId, RegionId)> = Vec::new();
+        for (block, region_id) in &built.region_of_block {
+            // Only blocks inside this switch's own arms, never a nested
+            // switch's or the enclosing region's.
+            let mut cursor = Some(region_id.clone());
+            let mut inside = false;
+            while let Some(current) = cursor.take() {
+                if current == *owner {
+                    inside = true;
+                    break;
+                }
+                cursor = built
+                    .regions
+                    .iter()
+                    .find(|region| region.region_id == current)
+                    .and_then(|region| region.parent.clone());
+            }
+            if !inside
+                || !matches!(self.term(*block), Some(IrTerminator::Jump { target }) if target == exit)
+            {
+                continue;
+            }
+            let offset = self.offset(*block);
+            let next_in_address = self
+                .ir
+                .blocks
+                .iter()
+                .map(|block| block.id)
+                .filter(|other| self.offset(*other) > offset)
+                .min_by_key(|other| self.offset(*other));
+            if next_in_address == Some(exit) {
+                continue;
+            }
+            sources.push((*block, region_id.clone()));
+        }
+        sources.sort_by_key(|(block, _)| self.offset(*block));
+        for (source, region_id) in sources {
+            let bytecode_offset = self.offset(source);
+            let index = built.structure_statements.len() as u32;
+            let statement_id = SemanticIdBuilder::transfer_id(ctx, bytecode_offset, index);
+            let mut statement = JavaStatementSemantic::new(
+                statement_id.clone(),
+                JavaStatementKind::Break,
+                SemanticOrigin::from_analysis(vec![SourceOrigin::block(ctx, bytecode_offset)]),
+                SemanticNodeStatus::Complete,
+            );
+            statement.control = Some(owner.clone());
+            built.structure_statements.push(statement);
+            built.transfers.push(TransferResolution {
+                source,
+                bytecode_offset,
+                target: exit,
+                resolution: TransferResolutionKind::Break,
+                owner: Some(owner.clone()),
+                label: None,
+                statement: Some(statement_id.clone()),
+                reason: format!(
+                    "transfer bound to the switch whose exit is @{} (§10.6)",
+                    self.offset(exit)
+                ),
+            });
+            if let Some(region) = self.region_mut(built, &region_id) {
+                region.statements.push(statement_id);
+            }
+        }
     }
 
     /// Structures one loop (§11.2-§11.6). The header belongs to the loop
