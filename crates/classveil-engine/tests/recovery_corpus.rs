@@ -269,3 +269,209 @@ fn normalize(text: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+// ---------------------------------------------------------------------------
+// Ground-truth fixtures (decompile quality roadmap, phase 0)
+//
+// `tests/corpus/truth` holds classes compiled with `javac -g` and deliberately
+// without `-parameters`, which is how the majority of shipped jars are built:
+// the LocalVariableTable is then the only name evidence, and a decompiler that
+// names parameters from anywhere else emits `this.x = x` against a declaration
+// of `arg0` - code that compiles and is silently wrong.
+//
+// Each roadmap phase adds the assertion it turns green, so this file is a
+// ratchet: a later phase can see exactly which spelling promise it broke.
+// ---------------------------------------------------------------------------
+
+/// Recovers one `tests/corpus/truth` class and returns every published unit's
+/// source concatenated. Member types come out as separate compilation units, so
+/// a per-family assertion usually needs them all, not just the first.
+fn truth_sources(class: &str) -> String {
+    let path = corpus_root().join("truth").join(format!("{class}.class"));
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("truth fixture {path:?} unreadable: {error}"));
+    let result = recover_bytes(bytes)
+        .result
+        .unwrap_or_else(|| panic!("{class}: truth fixture must publish a result"));
+    result
+        .compilation_units
+        .iter()
+        .map(|unit| unit.source.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Removes string/char literal bodies and block comments, so a brace tally
+/// measures code structure only. A rendered `toString` may legitimately contain
+/// `{` inside its literal, which is content rather than structure.
+fn code_only(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            quote @ ('"' | '\'') => {
+                index += 1;
+                while index < chars.len() && chars[index] != quote {
+                    if chars[index] == '\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                index += 1;
+                out.push(quote);
+                out.push(quote);
+            }
+            '/' if chars.get(index + 1) == Some(&'*') => {
+                index += 2;
+                while index + 1 < chars.len() && !(chars[index] == '*' && chars[index + 1] == '/') {
+                    index += 1;
+                }
+                index += 2;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Phase 0 baseline: every truth class publishes a usable source, stays
+/// brace-balanced and reproduces byte-identically. This holds today and must
+/// keep holding while the later phases change the spelled output.
+///
+/// The aggregate status is deliberately not asserted here: `TruthNaming`
+/// currently reports `Failed` even though it publishes full source, because the
+/// value of `describe`'s concatenated key is published by four statements at
+/// once (`CV-RCV-INT-001`, "would evaluate it twice"). That is the
+/// duplicate-publication defect, not a determinism or panic problem, and
+/// [`truth_well_formed_input_never_hard_fails`] is the ratchet for it.
+#[test]
+fn truth_corpus_recovers_and_is_deterministic() {
+    let files = class_files("truth");
+    assert!(
+        !files.is_empty(),
+        "truth corpus missing; run scripts/test/build-corpus.sh"
+    );
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let outcome = recover_bytes(bytes.clone());
+        let result = outcome.result.expect("truth fixture must recover");
+        let source = first_source(&result).expect("truth fixture must emit source");
+        let structure = code_only(&source);
+        assert_eq!(
+            structure.matches('{').count(),
+            structure.matches('}').count(),
+            "{name}: braces must balance"
+        );
+        let again = recover_bytes(bytes)
+            .result
+            .expect("second run must publish");
+        assert_eq!(
+            first_source(&result),
+            first_source(&again),
+            "{name}: truth source must be deterministic"
+        );
+    }
+}
+
+/// Every truth fixture must still name its own type in the published source.
+/// The per-family spelling promises this roadmap works toward are asserted one
+/// at a time as each phase turns them green; this one only guards identity.
+#[test]
+fn truth_corpus_keeps_type_identity() {
+    for class in [
+        "TruthNaming",
+        "TruthConditionValues",
+        "TruthCallSite",
+        "TruthTypeShapes",
+    ] {
+        let source = truth_sources(class);
+        assert!(
+            source.contains(class),
+            "{class}: the recovered source must still name its own type"
+        );
+    }
+}
+
+/// Locked in from the previous round: a value a real local store binds is
+/// already spelled by that assignment, so §9.6 must not also mint a synthetic
+/// temporary for it. Doing so used to leak `var:...:s65535@N` identifiers - the
+/// synthetic slot marker - straight into the source.
+#[test]
+fn truth_corpus_has_no_synthetic_slot_leaks() {
+    for class in [
+        "TruthNaming",
+        "TruthConditionValues",
+        "TruthCallSite",
+        "TruthTypeShapes",
+    ] {
+        let source = truth_sources(class);
+        assert!(
+            !source.contains("s65535"),
+            "{class}: a synthetic-slot temporary leaked into the source:\n{source}"
+        );
+    }
+}
+
+/// Phase 1 ratchet: a parameter declaration and its body must be spelled from
+/// the same `LocalVariableTable` row.
+///
+/// Before this, `MethodParameters` was the only declaration-name source, so a
+/// jar built with `-g` but without `-parameters` rendered
+/// `TruthNaming(String arg0, int arg1, long[] arg2) { this.tenant = tenant; }`
+/// The body name resolves to the *field*, so every assignment became a
+/// self-assignment - valid Java, permanently wrong, and invisible to a
+/// compile check. The two sides now read the same table.
+#[test]
+fn truth_parameters_are_declared_with_their_debug_names() {
+    let source = truth_sources("TruthNaming");
+    assert!(
+        source.contains("TruthNaming(String tenant, int limit, long[] weights)"),
+        "the constructor must declare its parameters by their source names:\n{source}"
+    );
+    assert!(
+        !source.contains("arg0"),
+        "a synthetic parameter name must not survive where the table has a real one:\n{source}"
+    );
+    // A parameter deliberately named like its field shadows it, which is the
+    // source's own meaning and must not be "corrected" into a different name.
+    assert!(
+        source.contains("boolean matches(String tenant)"),
+        "matches must keep the shadowing parameter name:\n{source}"
+    );
+}
+
+/// Phase 3 ratchet: a well-formed class must never report `Failed`.
+///
+/// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet
+/// `TruthNaming` fails today because the concatenated key of `describe` is
+/// published by four statements at once (`CV-RCV-INT-001`). That follows from
+/// the first write of the slot staying an assignment - `CV-RCV-STMT-004`, "the
+/// variable identity is not established" - which leaves every later read
+/// re-spelling the expression instead of naming a variable. The same mechanism
+/// duplicated `buildRequest(...)` three times in a real-world jar.
+///
+/// Ignored until the variable-identity phase turns it green; `cargo test` prints
+/// it as ignored so the debt stays visible.
+#[test]
+#[ignore = "pending: duplicate expression publication (CV-RCV-INT-001) escalates a well-formed class to Failed"]
+fn truth_well_formed_input_never_hard_fails() {
+    for class in [
+        "TruthNaming",
+        "TruthConditionValues",
+        "TruthCallSite",
+        "TruthTypeShapes",
+    ] {
+        let path = corpus_root().join("truth").join(format!("{class}.class"));
+        let outcome = recover_bytes(std::fs::read(&path).unwrap());
+        assert!(
+            !matches!(outcome.status, RecoveryStatus::Failed),
+            "{class}: well-formed input must degrade, not fail: {:?}",
+            outcome.diagnostics
+        );
+    }
+}

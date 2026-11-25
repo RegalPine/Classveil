@@ -38,7 +38,8 @@ use crate::classfile::bytecode::InstructionOperands;
 use crate::classfile::code::CodeAttribute;
 use crate::classfile::constant_pool::{ConstantPool, ConstantPoolEntry, ConstantPoolIndex};
 use crate::classfile::descriptor::{
-    FieldType, MethodDescriptor, ReturnType, parse_field_descriptor, parse_method_descriptor,
+    BaseType, FieldType, MethodDescriptor, ReturnType, parse_field_descriptor,
+    parse_method_descriptor,
 };
 use crate::classfile::structure::{
     ClassAccessFlags, ClassFile, FieldInfo, MethodInfo, field_flags, method_flags,
@@ -1500,6 +1501,19 @@ fn parameter_semantics(
             format!("parameter annotation table of {method_name} disagrees with its descriptor"),
         ));
     }
+    // `MethodParameters` (JVMS 4.7.24) only exists when the project was built
+    // with `-parameters`, which shipped jars rarely are. The Code attribute's
+    // `LocalVariableTable` still names every parameter, live from offset 0, and
+    // M4-F reads exactly that row to name the parameter *inside* the body
+    // (`variable.rs::recover_parameters`). Naming the declaration from a
+    // different source - or leaving it anonymous - is what makes
+    // `this.tenant = tenant` a self-assignment that still compiles, so both
+    // sides must resolve through the same table (§8.10, AC-010).
+    let debug_names = crate::semantic::input::code_attribute(method)
+        .map_or_else(Vec::new, |code| debug_facts(class_file, code));
+    // Slot 0 holds `this` for every instance method, so the first declared
+    // parameter starts at 1 there and at 0 in a static method (JVMS 2.6.1).
+    let mut slot = u16::from(method.access_flags & method_flags::STATIC == 0);
     let mut parameters = Vec::with_capacity(descriptor.parameters.len());
     for (index, parameter) in descriptor.parameters.iter().enumerate() {
         let position = u16::try_from(index).unwrap_or(u16::MAX);
@@ -1508,16 +1522,24 @@ fn parameter_semantics(
         if entry.is_some_and(|entry| entry.access_flags & param_flags::FINAL != 0) {
             modifiers.push(JavaModifier::Final);
         }
-        let name = entry
+        let mut name = entry
             .and_then(|entry| entry.name_index)
             .and_then(|index| class_file.constant_pool.utf8(index))
             .map(str::to_string);
-        // Only a name that actually exists has evidence behind it; when
-        // `MethodParameters` is silent the origin stays `None` so M4-F
-        // can attribute the naming source it eventually picks.
-        let name_origin = name
-            .is_some()
-            .then(|| metadata_origin(context, "method-parameters"));
+        // Only a name that actually exists has evidence behind it, and the
+        // origin records which of the two tables supplied it; when neither does
+        // the origin stays `None` so M4-F can attribute what it eventually picks.
+        let mut name_origin = None;
+        if name.is_some() {
+            name_origin = Some(metadata_origin(context, "method-parameters"));
+        } else if let Some(fact) = debug_names
+            .iter()
+            .find(|fact| fact.slot == slot && fact.start_offset == 0)
+            && !is_internal_debug_name(&fact.name)
+        {
+            name = Some(fact.name.clone());
+            name_origin = Some(metadata_origin(context, "local-variable-table"));
+        }
         parameters.push(JavaParameterSemantic {
             declaration_id: SemanticIdBuilder::declaration_id(
                 context,
@@ -1542,8 +1564,28 @@ fn parameter_semantics(
             // work and must not degrade the declaration itself.
             status: SemanticNodeStatus::Complete,
         });
+        // A `long` or `double` parameter occupies two slots (JVMS 2.6.1), which
+        // is what the M4-F slot walk does too; skipping it here would name the
+        // wrong row for every following parameter.
+        slot += if matches!(
+            parameter,
+            FieldType::Base(BaseType::Long | BaseType::Double)
+        ) {
+            2
+        } else {
+            1
+        };
     }
     parameters
+}
+
+/// Whether a `LocalVariableTable` name exposes compiler internals rather than a
+/// source-level parameter: an outer-instance link (`this$0`), a captured local
+/// (`val$x`) or a javac-forced temporary (`arg$1`). Those rows are real, but
+/// putting them in recovered source would present machine detail as if the
+/// author had written it, so the parameter stays unnamed instead.
+fn is_internal_debug_name(name: &str) -> bool {
+    name.starts_with("this$") || name.starts_with("val$") || name.starts_with("arg$")
 }
 
 /// Classifies a method per JRX-M4-002 §5.6 precedence.

@@ -37,3 +37,13 @@ mkdir -p tests/corpus/m3/java8
 "$JAVAC" -g -encoding UTF-8 -d tests/corpus/m3/java8 tests/fixtures/java-src/m3/*.java
 python3 scripts/test/gen-m3-corpus.py finalize
 echo "m3 corpus ready: tests/corpus/m3/manifest.json"
+
+# Ground-truth fixtures for the decompile quality roadmap. Compiled with -g and
+# deliberately WITHOUT -parameters, so the LocalVariableTable is the only name
+# evidence - the exact condition that made a real-world jar render parameters as
+# `arg0` while their bodies used the declared names, i.e. silent self-assignment.
+# `scripts/test/truth-check.sh` drives this corpus end to end and reports
+# placeholder plus `javac` error counts.
+mkdir -p tests/corpus/truth
+"$JAVAC" -g -encoding UTF-8 -d tests/corpus/truth tests/fixtures/java-src/truth/*.java
+echo "truth corpus ready: tests/corpus/truth"
