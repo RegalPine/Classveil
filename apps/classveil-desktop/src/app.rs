@@ -1,7 +1,10 @@
 //! The egui/eframe application shell (JRX-M5-WF-110 §4, §12.1).
 //!
-//! This is the **only** module that renders with egui (the narrow font-chain
-//! exception is [`crate::fonts`]). It is a thin projection:
+//! This module is the workbench *shell* — the toolbar, the navigation rail, the
+//! status rail and the message plumbing — and one of the three modules that form
+//! the crate's render surface, with [`crate::widgets`] (component primitives) and
+//! [`crate::pages`] (page bodies); the narrow font-chain exception is
+//! [`crate::fonts`]. It is a thin projection:
 //! it renders [`crate::view`] models and folds [`crate::message`] events into
 //! [`crate::state`]. No business rule, no persistence access and no long work
 //! happen here — every query runs on a background executor and every decompile
@@ -12,7 +15,7 @@
 //! (DT-027, DT-028).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -23,15 +26,16 @@ use classveil_infrastructure::ApplicationContext;
 use crate::commands::{self, Action, Key as ShortcutKey};
 use crate::filedialog::{self, PickOutcome};
 use crate::fonts::{self, Installed};
-use crate::highlight::{self, Span, TokenKind};
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
-use crate::state::{DesktopState, Page, PathFields, PendingJump, PickTarget, Theme, ViewState};
+use crate::state::{DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
+use crate::style::{self, Palette, Tone};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
     IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
 };
+use crate::widgets::{self, Mark};
 
 /// The application context id used when none is selected yet (§4.3). The UI
 /// only ever passes identifiers through the services, never paths.
@@ -66,52 +70,61 @@ pub enum Loaded {
 }
 
 /// The eframe application (§12.1).
+///
+/// The fields are `pub(crate)` rather than private because the *render surface*
+/// is split across three modules: this shell, [`crate::widgets`] (the component
+/// primitives) and [`crate::pages`] (the prototype's page bodies). Page
+/// rendering lives outside this file so the shell stays a readable description
+/// of the workbench geometry; the fields are still invisible to every other
+/// crate, so nothing outside the presentation layer can reach them.
 pub struct ClassveilApp {
-    context: Arc<ApplicationContext>,
-    services: Arc<classveil_application::assembly::ApplicationServices>,
-    state: DesktopState,
-    runner: TaskRunner,
-    message_rx: Receiver<DesktopMessage>,
-    loaded_rx: Receiver<Loaded>,
-    jobs_tx: Sender<Job>,
-    _loader: std::thread::JoinHandle<()>,
+    pub(crate) context: Arc<ApplicationContext>,
+    pub(crate) services: Arc<classveil_application::assembly::ApplicationServices>,
+    pub(crate) state: DesktopState,
+    pub(crate) runner: TaskRunner,
+    pub(crate) message_rx: Receiver<DesktopMessage>,
+    pub(crate) loaded_rx: Receiver<Loaded>,
+    pub(crate) jobs_tx: Sender<Job>,
+    pub(crate) _loader: std::thread::JoinHandle<()>,
     // Per-page view state (§6.2). Kept as explicit states, never parallel bools.
-    projects: ViewState<Vec<ProjectItem>>,
-    inputs: ViewState<Vec<InputItem>>,
-    scan: ViewState<InputScanView>,
-    tasks: ViewState<Vec<TaskItem>>,
-    result: ViewState<Option<ResultView>>,
-    artifact_index: ViewState<Vec<(ArtifactId, String)>>,
+    pub(crate) projects: ViewState<Vec<ProjectItem>>,
+    pub(crate) inputs: ViewState<Vec<InputItem>>,
+    pub(crate) scan: ViewState<InputScanView>,
+    pub(crate) tasks: ViewState<Vec<TaskItem>>,
+    pub(crate) result: ViewState<Option<ResultView>>,
+    pub(crate) artifact_index: ViewState<Vec<(ArtifactId, String)>>,
     /// Per-tab source content and the outline derived from it (M6-WF-01).
-    tab_content: HashMap<String, ViewState<SourceView>>,
-    tab_outlines: HashMap<String, Vec<ClassOutline>>,
+    pub(crate) tab_content: HashMap<String, ViewState<SourceView>>,
+    pub(crate) tab_outlines: HashMap<String, Vec<ClassOutline>>,
     /// Per-tab inline markers (M6-WF-02 uncertainty + fidelity bands).
-    tab_markers: HashMap<String, Vec<SourceMarker>>,
+    pub(crate) tab_markers: HashMap<String, Vec<SourceMarker>>,
     /// Paged source viewport state (M6-WF-02).
-    first_row: usize,
-    search: String,
-    search_applied: String,
-    search_hits: Vec<usize>,
-    search_pos: usize,
-    artifacts: ViewState<Vec<ArtifactItem>>,
-    diagnostics: ViewState<Vec<DiagnosticItem>>,
-    counts: ViewState<CountsView>,
-    config: ViewState<ConfigView>,
-    integrity: ViewState<IntegrityView>,
-    notice: Option<String>,
+    pub(crate) first_row: usize,
+    pub(crate) search: String,
+    pub(crate) search_applied: String,
+    pub(crate) search_hits: Vec<usize>,
+    pub(crate) search_pos: usize,
+    pub(crate) artifacts: ViewState<Vec<ArtifactItem>>,
+    pub(crate) diagnostics: ViewState<Vec<DiagnosticItem>>,
+    pub(crate) counts: ViewState<CountsView>,
+    pub(crate) config: ViewState<ConfigView>,
+    pub(crate) integrity: ViewState<IntegrityView>,
+    pub(crate) notice: Option<String>,
     /// The four path fields the pages expose, held together so a dialog or a
     /// drag & drop can be routed through `PickTarget` instead of ad-hoc writes
     /// (M6 desktop UX).
-    paths: PathFields,
-    project_name: String,
-    project_desc: String,
+    pub(crate) paths: PathFields,
+    /// The Decompile wizard's option step. These are the real
+    /// [`DecompileOptions`] the submission carries, so the wizard can never show
+    /// a control that changes nothing (§5.4).
+    pub(crate) options: DecompileOptions,
     /// One-shot request to move the keyboard into the find box (⌘F, §10.6).
-    focus_find: bool,
+    pub(crate) focus_find: bool,
     /// What the font fallback decided on the first frame, verbatim (§10.5).
-    font_report: Option<String>,
+    pub(crate) font_report: Option<String>,
     /// The pixels-per-point the backend reports, shown in the status bar so DPI
     /// scaling is *observable* instead of assumed (§10.4).
-    scale: f32,
+    pub(crate) scale: f32,
 }
 
 impl ClassveilApp {
@@ -136,7 +149,7 @@ impl ClassveilApp {
 
         let runner = TaskRunner::new(Arc::clone(&services), message_tx);
 
-        Self {
+        let mut app = Self {
             context,
             services,
             state: DesktopState::default(),
@@ -166,12 +179,18 @@ impl ClassveilApp {
             integrity: ViewState::Idle,
             notice: None,
             paths: PathFields::default(),
-            project_name: String::new(),
-            project_desc: String::new(),
+            options: DecompileOptions::default(),
             focus_find: false,
             font_report: None,
             scale: 1.0,
-        }
+        };
+        // Guarantee an owning project from launch: a decompile registers its
+        // input against `project_id()`, and `register_input` rejects an unknown
+        // project (§6.5). Loading the list here lets `apply_loaded` select the
+        // most recent project or create the default one, so "pick a file →
+        // decompile" never fails on a missing workspace.
+        app.reload_projects();
+        app
     }
 
     /// The resolved data root for the title bar (§4.1).
@@ -179,7 +198,7 @@ impl ClassveilApp {
         self.context.paths.root.display().to_string()
     }
 
-    fn project_id(&self) -> ProjectId {
+    pub(crate) fn project_id(&self) -> ProjectId {
         ProjectId::from(
             self.state
                 .selected_project
@@ -188,12 +207,12 @@ impl ClassveilApp {
         )
     }
 
-    fn task_id(&self) -> Option<TaskId> {
+    pub(crate) fn task_id(&self) -> Option<TaskId> {
         self.state.selected_task.as_deref().map(TaskId::from)
     }
 
     /// Enqueues a query so it runs off the UI thread (§7.1).
-    fn spawn<F>(&self, job: F)
+    pub(crate) fn spawn<F>(&self, job: F)
     where
         F: FnOnce() -> Loaded + Send + 'static,
     {
@@ -236,6 +255,10 @@ impl ClassveilApp {
                     self.state.busy = false;
                     self.notice = None;
                     self.state.selected_task = Some(outcome.task_id);
+                    // Single screen: once the task is terminal, load the class
+                    // index so the browser pane lists the generated sources
+                    // (§5.6). A partial/failed task still lists what exists.
+                    self.load_artifact_index();
                 }
                 DesktopMessage::ActionFailed { message } => {
                     self.state.busy = false;
@@ -249,6 +272,16 @@ impl ClassveilApp {
     fn apply_loaded(&mut self, loaded: Loaded) {
         match loaded {
             Loaded::Projects(Ok(items)) => {
+                // A decompile needs an owning project, so the shell guarantees
+                // one is selected: reuse the most recent project, or create the
+                // default the first time the workspace is empty (§5.4). Guarded
+                // by `is_none` so a deliberate user choice is never overridden.
+                if self.state.selected_project.is_none() {
+                    match items.first() {
+                        Some(first) => self.state.selected_project = Some(first.id.clone()),
+                        None => self.ensure_default_project(),
+                    }
+                }
                 self.projects = list_or_empty(items);
             }
             Loaded::Projects(Err(e)) => self.projects = ViewState::Error(e.display()),
@@ -282,10 +315,9 @@ impl ClassveilApp {
             Loaded::ArtifactIndex(Ok(list)) => {
                 let auto_open = list.first().cloned();
                 self.artifact_index = list_or_empty(list);
-                // First index load on the viewer page focuses the first
-                // source, so "open a class" is one click from a task (M6-WF-01).
+                // Focus the first source automatically so "open a file → read
+                // source" needs no extra click once the decompile finishes.
                 if self.state.tabs.is_empty()
-                    && self.state.active_page == Page::SourceViewer
                     && let Some((id, name)) = auto_open
                 {
                     self.open_source_tab(id.as_str(), &name);
@@ -338,7 +370,7 @@ impl ClassveilApp {
     /// Opens the platform dialog for one target and records the result. The
     /// panel is modal, so this blocks the update call only — decompiles run on
     /// the runtime worker and keep progressing behind it (§7.1, DT-018).
-    fn browse(&mut self, target: PickTarget) {
+    pub(crate) fn browse(&mut self, target: PickTarget) {
         let slot = target.slot();
         let start = filedialog::start_dir(self.paths.get(slot));
         match filedialog::pick(target, start.as_deref()) {
@@ -375,16 +407,11 @@ impl ClassveilApp {
                 .collect::<Vec<_>>()
         });
         for path in dropped {
-            match PickTarget::for_drop(self.state.active_page, path.is_dir()) {
-                Some(target) => self.record_path(target, &path),
-                None => {
-                    self.notice = Some(format!(
-                        "{} cannot be dropped on {}; use Browse on Inputs or Decompile",
-                        path.display(),
-                        self.state.active_page.title()
-                    ));
-                }
-            }
+            // A drop is an intent to decompile that input: the last dropped path
+            // wins and is submitted straight away — no project, task or input
+            // screen stands in between (single-screen flow).
+            let stored = self.paths.set(PathSlot::Decompile, &path);
+            self.submit_decompile(stored);
         }
     }
 
@@ -393,7 +420,7 @@ impl ClassveilApp {
     /// The host platform, for the shortcut labels and the font candidate list.
     /// `std::env::consts::OS` is the only platform name these tables are keyed
     /// by; nothing else about the host is assumed (§10.5).
-    fn os(&self) -> &'static str {
+    pub(crate) fn os(&self) -> &'static str {
         std::env::consts::OS
     }
 
@@ -508,7 +535,12 @@ impl ClassveilApp {
     /// Performs one shortcut action. Every branch reports through `notice`, so a
     /// key press that cannot be honoured says so instead of doing nothing
     /// silently (§9.3).
-    fn apply_action(&mut self, ctx: &egui::Context, action: Action, pasted: Option<String>) {
+    pub(crate) fn apply_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Action,
+        pasted: Option<String>,
+    ) {
         match action {
             Action::FindFocus => {
                 if self.state.active_tab.is_none() {
@@ -614,20 +646,20 @@ impl ClassveilApp {
 
     // --- page actions (each defers IO off the UI thread) ---
 
-    fn reload_projects(&mut self) {
+    pub(crate) fn reload_projects(&mut self) {
         self.projects = ViewState::Loading;
         let services = Arc::clone(&self.services);
         self.spawn(move || Loaded::Projects(view::present_projects(&services, 100)));
     }
 
-    fn reload_tasks(&mut self) {
+    pub(crate) fn reload_tasks(&mut self) {
         self.tasks = ViewState::Loading;
         let services = Arc::clone(&self.services);
         let project_id = self.project_id();
         self.spawn(move || Loaded::Tasks(view::present_tasks(&services, &project_id, 100)));
     }
 
-    fn load_result(&mut self) {
+    pub(crate) fn load_result(&mut self) {
         let Some(task_id) = self.task_id() else {
             self.result = ViewState::Error("no task selected".into());
             return;
@@ -640,7 +672,7 @@ impl ClassveilApp {
 
     /// Loads the (artifact id, display name) index of the selected task's
     /// available sources — the join key for class → source tabs (M6-WF-01).
-    fn load_artifact_index(&mut self) {
+    pub(crate) fn load_artifact_index(&mut self) {
         let Some(task_id) = self.task_id() else {
             self.artifact_index = ViewState::Error("no task selected".into());
             return;
@@ -652,7 +684,7 @@ impl ClassveilApp {
 
     /// Opens (or focuses) a source tab and makes the viewer active; loading a
     /// tab the first time runs off the UI thread (M6-WF-01, TECH-013 §13.2).
-    fn open_source_tab(&mut self, artifact_id: &str, label: &str) {
+    pub(crate) fn open_source_tab(&mut self, artifact_id: &str, label: &str) {
         let switched = self.state.active_tab.as_deref() != Some(artifact_id);
         let created = self.state.open_tab(artifact_id, label);
         if switched {
@@ -664,7 +696,7 @@ impl ClassveilApp {
         }
     }
 
-    fn ensure_tab_loaded(&mut self, artifact_id: &str) {
+    pub(crate) fn ensure_tab_loaded(&mut self, artifact_id: &str) {
         let already = self
             .tab_content
             .get(artifact_id)
@@ -681,7 +713,7 @@ impl ClassveilApp {
     }
 
     /// Resets the viewer viewport when the focused tab changes (M6-WF-02).
-    fn reset_viewport(&mut self) {
+    pub(crate) fn reset_viewport(&mut self) {
         self.first_row = 0;
         self.search.clear();
         self.search_applied.clear();
@@ -693,7 +725,7 @@ impl ClassveilApp {
     /// returns the line to land on (M6-WF-02). A freshly typed query lands on
     /// its **first** hit — cycling only starts with the next press, so the first
     /// Enter/F3 never skips a match.
-    fn advance_search(&mut self, text: &str, forward: bool) -> Option<usize> {
+    pub(crate) fn advance_search(&mut self, text: &str, forward: bool) -> Option<usize> {
         let fresh_query = self.search != self.search_applied;
         if fresh_query {
             self.search_hits = view::find_matches(text, &self.search);
@@ -715,37 +747,9 @@ impl ClassveilApp {
         self.search_hits.get(self.search_pos).copied()
     }
 
-    /// Requests a source-location jump from a diagnostic row (M6-WF-03):
-    /// resolves the class's artifact through the index, opens/focuses its tab
-    /// and lands on the method/type line once content exists.
-    fn locate_diagnostic(&mut self, d: &DiagnosticItem) {
-        let Some(class_id) = d.class_id.clone() else {
-            self.notice = Some("diagnostic has no class context to locate".into());
-            return;
-        };
-        let target = match &self.artifact_index {
-            ViewState::Ready(list) => list
-                .iter()
-                .find(|(_, name)| view::source_matches_class(name, &class_id))
-                .map(|(id, name)| (id.to_string(), name.clone())),
-            _ => None,
-        };
-        let Some((artifact_id, name)) = target else {
-            self.notice = Some(format!("no source artifact indexed for {class_id}"));
-            return;
-        };
-        self.state.pending_jump = Some(PendingJump {
-            artifact_id: artifact_id.clone(),
-            class_id,
-            method_id: d.method_id.clone(),
-        });
-        self.open_source_tab(&artifact_id, &name);
-        self.consume_pending_jump();
-    }
-
     /// Lands a pending locate once its outline is available; an unresolvable
     /// anchor is reported, never guessed at (M6-WF-03).
-    fn consume_pending_jump(&mut self) {
+    pub(crate) fn consume_pending_jump(&mut self) {
         let Some(jump) = self.state.pending_jump.clone() else {
             return;
         };
@@ -786,55 +790,29 @@ impl ClassveilApp {
         }
     }
 
-    fn reload_inputs(&mut self) {
+    pub(crate) fn reload_inputs(&mut self) {
         self.inputs = ViewState::Loading;
         let services = Arc::clone(&self.services);
         let project_id = self.project_id();
         self.spawn(move || Loaded::Inputs(view::present_inputs(&services, &project_id, 100)));
     }
 
-    fn scan_input(&mut self) {
-        let raw = self.paths.input.trim().to_string();
-        if raw.is_empty() {
-            self.scan = ViewState::Error("enter a class, jar, zip or directory path".into());
-            return;
-        }
-        self.scan = ViewState::Loading;
+    /// Creates the default project the first time the app runs against an empty
+    /// workspace, so "pick a file → decompile" never fails on a missing owning
+    /// project (§5.4). `Loaded::Created` then selects it and re-reads the list.
+    fn ensure_default_project(&mut self) {
         let services = Arc::clone(&self.services);
-        let project_id = self.project_id();
         self.spawn(move || {
-            let source = detect_input_source(Path::new(&raw));
-            Loaded::Scan(view::present_input_scan(&services, &project_id, source))
+            Loaded::Created(view::create_project(
+                &services,
+                DEFAULT_PROJECT.to_string(),
+                Some("Classveil 桌面默认项目".to_string()),
+                None,
+            ))
         });
     }
 
-    fn remove_input_row(&mut self, input_id: String) {
-        let services = Arc::clone(&self.services);
-        self.spawn(move || {
-            Loaded::Removed(
-                view::remove_input(&services, &InputId::from(input_id.as_str()))
-                    .map(move |_| InputId::from(input_id.as_str())),
-            )
-        });
-    }
-
-    fn create_new_project(&mut self) {
-        let name = self.project_name.trim().to_string();
-        if name.is_empty() {
-            self.notice = Some("project name is required".into());
-            return;
-        }
-        let description =
-            (!self.project_desc.trim().is_empty()).then(|| self.project_desc.trim().to_string());
-        let path = (!self.paths.project.trim().is_empty())
-            .then(|| PathBuf::from(self.paths.project.trim()));
-        let services = Arc::clone(&self.services);
-        self.spawn(move || {
-            Loaded::Created(view::create_project(&services, name, description, path))
-        });
-    }
-
-    fn cancel_one(&mut self, task_id: String) {
+    pub(crate) fn cancel_one(&mut self, task_id: String) {
         self.tasks = ViewState::Loading;
         let services = Arc::clone(&self.services);
         let project_id = self.project_id();
@@ -846,7 +824,7 @@ impl ClassveilApp {
         });
     }
 
-    fn export_one(&mut self, artifact_id: String, display_name: String) {
+    pub(crate) fn export_one(&mut self, artifact_id: String, display_name: String) {
         let dir = self.paths.export_dir.trim().to_string();
         if dir.is_empty() {
             self.notice = Some("set an export directory first".into());
@@ -863,16 +841,29 @@ impl ClassveilApp {
         });
     }
 
-    fn submit_decompile(&mut self, source_path: String) {
+    pub(crate) fn submit_decompile(&mut self, source_path: String) {
         let spec = DecompileSpec {
             project_id: self.project_id().to_string(),
             source: detect_input_source(Path::new(&source_path)),
-            options: DecompileOptions::default(),
+            options: self.options,
         };
         self.runner.submit_decompile(spec);
     }
 
-    fn load_diagnostics(&mut self) {
+    /// The single-screen entry point: pick a class / jar / war / zip / directory
+    /// and decompile it immediately. The owning project and the input
+    /// registration stay behind the submission (`TaskRunner::drive`), so the
+    /// user never sees a project, task or input concept.
+    pub(crate) fn open_and_decompile(&mut self, target: PickTarget) {
+        self.browse(target);
+        let raw = self.paths.decompile.trim().to_string();
+        if raw.is_empty() {
+            return; // dialog cancelled: nothing to submit
+        }
+        self.submit_decompile(raw);
+    }
+
+    pub(crate) fn load_diagnostics(&mut self) {
         let Some(task_id) = self.task_id() else {
             self.diagnostics = ViewState::Error("no task selected".into());
             return;
@@ -897,19 +888,13 @@ impl ClassveilApp {
         });
     }
 
-    fn load_config(&mut self) {
+    pub(crate) fn load_config(&mut self) {
         self.config = ViewState::Loading;
         let services = Arc::clone(&self.services);
         self.spawn(move || Loaded::Config(view::present_config(&services)));
     }
 
-    fn verify_artifact(&mut self, artifact_id: ArtifactId) {
-        self.integrity = ViewState::Loading;
-        let services = Arc::clone(&self.services);
-        self.spawn(move || Loaded::Integrity(view::verify_artifact(&services, &artifact_id)));
-    }
-
-    fn load_artifacts(&mut self) {
+    pub(crate) fn load_artifacts(&mut self) {
         let Some(task_id) = self.task_id() else {
             self.artifacts = ViewState::Error("no task selected".into());
             return;
@@ -920,7 +905,7 @@ impl ClassveilApp {
     }
 
     /// Loads a page's data when it becomes active, off the UI thread (§6.3).
-    fn on_enter(&mut self, page: Page) {
+    pub(crate) fn on_enter(&mut self, page: Page) {
         match page {
             Page::Projects => self.reload_projects(),
             Page::Inputs => self.reload_inputs(),
@@ -930,201 +915,122 @@ impl ClassveilApp {
             Page::SourceViewer => self.load_artifact_index(),
             Page::Artifacts => self.load_artifacts(),
             Page::Diagnostics => self.load_diagnostics(),
-            Page::Dashboard | Page::Decompile => {}
+            // The Dashboard states that every number comes from a live
+            // Application Services query, so entering it re-reads the two lists
+            // its cards and rail are derived from. Artifact and diagnostic
+            // totals need a selected task, which the Dashboard must not assume —
+            // those cells stay empty markers until a page reports them (§7.4).
+            Page::Dashboard => {
+                self.reload_projects();
+                self.reload_tasks();
+            }
+            // The wizard's first step picks a project, so it needs the list.
+            Page::Decompile => self.reload_projects(),
         }
     }
 
-    /// Paged, line-numbered, colorized source view with search, method
-    /// navigation and inline uncertainty markers (M6-WF-02, TECH-013 §12.3).
-    /// Only one page of galleys is built per frame; the lexer runs to the
-    /// window start so block-comment state stays exact without a full layout.
-    #[allow(clippy::too_many_lines)]
-    fn render_source_page(&mut self, ui: &mut egui::Ui, artifact_id: &str, src: &SourceView) {
-        const PAGE_ROWS: usize = SOURCE_PAGE_ROWS;
-        ui.label(format!("{} ({} lines)", src.display_name, src.line_count));
+    // ---------------------------------------------------------------- shell
 
-        // Method navigation dropdown from the WF-01 outline (locate & jump).
-        let methods: Vec<(String, usize)> = self
-            .tab_outlines
-            .get(artifact_id)
-            .map(|rows| {
-                rows.iter()
-                    .flat_map(|c| {
-                        c.methods
-                            .iter()
-                            .map(|m| (format!("{}.{}()", c.name, m.name), m.line))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut goto: Option<usize> = None;
-        if !methods.is_empty() {
-            egui::ComboBox::from_id_salt("method-jump")
-                .selected_text("goto method…")
-                .show_ui(ui, |ui| {
-                    for (label, line) in &methods {
-                        if ui.selectable_label(false, label).clicked() {
-                            goto = Some(*line);
-                        }
-                    }
-                });
-        }
-        if let Some(rows) = self.tab_outlines.get(artifact_id) {
-            render_outline(ui, rows);
-        }
+    /// The palette this frame paints with. Every surface asks for it instead of
+    /// holding a colour, so one `Theme` switch re-skins the whole workbench
+    /// (§14.1) and the same page code renders under both palettes.
+    #[must_use]
+    pub(crate) fn palette(&self) -> &'static Palette {
+        style::palette(self.state.theme)
+    }
 
-        // Search row: substring hits, Enter/next/prev cycling.
+    /// The lifecycle label the status rail and the sidebar's AppContext row
+    /// report. It is read from the shared context, never inferred (§6.3).
+    #[must_use]
+    pub(crate) fn lifecycle_label(&self) -> String {
+        format!("{:?}", self.context.lifecycle.state())
+    }
+
+    /// The 44px main toolbar: identity, the current context and the actions that
+    /// belong to no single page. The prototype's `Help` icon is deliberately
+    /// absent — the Desktop has no help target to open, and a control that
+    /// nothing backs is a false affordance (§12.2).
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let p = self.palette();
+        let root = self.data_root();
+        let mut open_file = false;
+        let mut open_dir = false;
         ui.horizontal(|ui| {
-            ui.label("find:");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(180.0)
-                    .hint_text("substring"),
-            );
-            // ⌘F / Ctrl+F asks for the find box; the request is consumed here,
-            // on the frame that owns the widget id, and never re-asked (§10.6).
-            if self.focus_find {
-                resp.request_focus();
-                self.focus_find = false;
+            widgets::logomark(ui, p, Mark::Code);
+            ui.label(widgets::title(p, "Classveil"));
+            ui.label(widgets::faint(p, "Java 反编译器"));
+            ui.separator();
+            if widgets::button_mark(
+                ui,
+                p,
+                widgets::ButtonKind::Primary,
+                Mark::Folder,
+                "打开文件…",
+            )
+            .clicked()
+            {
+                open_file = true;
             }
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let next = ui.button("next").clicked();
-            let prev = ui.button("prev").clicked();
-            if (resp.lost_focus() && enter) || next {
-                goto = self.advance_search(&src.text, true).or(goto);
-            } else if prev {
-                goto = self.advance_search(&src.text, false).or(goto);
+            if widgets::button_mark(
+                ui,
+                p,
+                widgets::ButtonKind::Outlined,
+                Mark::Inbox,
+                "打开目录…",
+            )
+            .clicked()
+            {
+                open_dir = true;
             }
-            if !self.search_hits.is_empty() {
-                ui.label(format!(
-                    "{} of {} hits",
-                    self.search_pos + 1,
-                    self.search_hits.len()
-                ));
-            } else if !self.search.is_empty() && self.search_applied == self.search {
-                ui.label("no matches");
-            }
-        });
-        if let Some(line) = goto {
-            self.first_row = line.saturating_sub(1 + PAGE_ROWS / 2);
-        }
-
-        // Paging controls (visible-window rendering, §12.6 render budget).
-        let total = src.text.lines().count();
-        ui.horizontal(|ui| {
-            if ui.button("▲ page").clicked() {
-                self.first_row = self.first_row.saturating_sub(PAGE_ROWS);
-            }
-            if ui.button("▼ page").clicked() {
-                self.first_row = (self.first_row + PAGE_ROWS).min(total.saturating_sub(1));
-            }
-            let from = (self.first_row + 1).min(total);
-            let to = (self.first_row + PAGE_ROWS).min(total);
-            ui.label(format!("lines {from}–{to} of {total}"));
-            if ui.button("top").clicked() {
-                self.first_row = 0;
-            }
-        });
-
-        // Build the owned window before rendering so the draw closure never
-        // borrows `self`.
-        let hits = &self.search_hits;
-        let markers = &self.tab_markers;
-        let window_start = self.first_row;
-        let window_end = (self.first_row + PAGE_ROWS).min(total);
-        let mut lexer = highlight::LineState::default();
-        let mut rows: Vec<RenderedRow> = Vec::new();
-        for (idx, line) in src.text.lines().enumerate() {
-            if idx >= window_end {
-                break;
-            }
-            let spans = highlight::highlight_line(line, &mut lexer);
-            let number = idx + 1;
-            if idx >= window_start {
-                let marker = markers
-                    .get(artifact_id)
-                    .and_then(|ms| ms.iter().find(|m| m.line == number).cloned());
-                rows.push(RenderedRow {
-                    number,
-                    spans,
-                    hit: hits.contains(&number),
-                    marker,
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::chip(ui, p, p.container_lowest, |ui| {
+                    widgets::mark(ui, Mark::Folder, widgets::MARK_SM, style::color(p.primary));
+                    ui.label(widgets::mono(p, widgets::fit_text(&root, 44)))
+                        .on_hover_text(root.clone());
                 });
-            }
+            });
+        });
+        if open_file {
+            self.open_and_decompile(PickTarget::DecompileFile);
         }
-        let text_color = ui.visuals().text_color();
-        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-        egui::ScrollArea::vertical()
-            .id_salt("source-body")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in &rows {
-                    ui.horizontal(|ui| {
-                        let num_color = if row.hit {
-                            egui::Color32::from_rgb(86, 156, 214)
-                        } else {
-                            text_color.gamma_multiply(0.45)
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("{:>5}", row.number))
-                                .monospace()
-                                .color(num_color),
-                        );
-                        let mut job = egui::text::LayoutJob::default();
-                        for span in &row.spans {
-                            job.append(
-                                &span.text,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: egui::FontId::monospace(row_height),
-                                    color: span_color(span.kind, text_color),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        ui.label(job);
-                        if let Some(marker) = &row.marker {
-                            ui.label(
-                                egui::RichText::new(format!("● {}", marker.code))
-                                    .color(marker_color(&marker.severity)),
-                            )
-                            .on_hover_text(format!(
-                                "[{}] {} — {}",
-                                marker.severity, marker.code, marker.text
-                            ));
-                        }
-                    });
+        if open_dir {
+            self.open_and_decompile(PickTarget::DecompileDirectory);
+        }
+    }
+
+    /// The 28px status rail. Left: the lifecycle dot, the busy marker and the
+    /// current notice. Right: the platform facts the cross-platform checklist
+    /// has to make visible — the verified font chain and the reported scale —
+    /// because both are measured, never assumed (§10.4, §10.5).
+    fn render_statusbar(&self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let lifecycle = self.lifecycle_label();
+        ui.horizontal(|ui| {
+            widgets::dot_status(ui, p, style::tone_for_status(&lifecycle), &lifecycle);
+            if self.state.busy {
+                widgets::vsep(ui, p);
+                widgets::dot_status(ui, p, Tone::Info, "反编译中");
+            }
+            if let Some(notice) = &self.notice {
+                widgets::vsep(ui, p);
+                ui.label(widgets::muted(p, notice.clone()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(widgets::mono_muted(p, format!("{:.2}px/pt", self.scale)));
+                if let Some(report) = &self.font_report {
+                    ui.label(widgets::mono_muted(p, report.clone()));
                 }
             });
-    }
-
-    /// The status line: lifecycle, then the platform facts the cross-platform
-    /// checklist needs (font decision and scale factor), then the notice.
-    /// DPI and the font fallback stay visible because both are reported by the
-    /// backend rather than assumed (§10.4, §10.5).
-    fn status_text(&self) -> String {
-        let lifecycle = format!("{:?}", self.context.lifecycle.state());
-        let mut line = format!(
-            "{lifecycle} · {}",
-            self.font_report.clone().unwrap_or_default()
-        );
-        line.push_str(&format!(" · {:.2}px/pt", self.scale));
-        if self.state.busy {
-            format!(
-                "{line} · busy · {}",
-                self.notice.clone().unwrap_or_default()
-            )
-        } else {
-            match &self.notice {
-                Some(n) => format!("{line} · {n}"),
-                None => line,
-            }
-        }
+        });
     }
 }
 
 impl eframe::App for ClassveilApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The design system is applied at the *head* of the frame: panels read
+        // `Visuals` as they are built, so a theme switch lands on this frame
+        // instead of the one after it.
+        style::apply(ctx, self.state.theme);
         self.ensure_fonts(ctx);
         self.scale = ctx.pixels_per_point();
         self.consume_messages();
@@ -1132,534 +1038,52 @@ impl eframe::App for ClassveilApp {
         self.consume_drops(ctx);
         self.consume_shortcuts(ctx);
 
-        egui::TopBottomPanel::top("title").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Classveil");
-                ui.separator();
-                ui.label(self.data_root());
-            });
-        });
+        let p = self.palette();
+        let surface = style::color(p.surface);
+        let hairline = style::hairline(p);
+        // Panels keep the prototype's exact geometry: 44px toolbar, 216px rail,
+        // 28px status rail. `resizable(false)` is what makes those numbers
+        // guarantees rather than defaults (design system `layout` block).
+        egui::TopBottomPanel::top("toolbar")
+            .exact_height(style::layout::TOOLBAR)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::color(p.container_low))
+                    .stroke(hairline)
+                    .inner_margin(egui::Margin::symmetric(
+                        style::space::LG as i8,
+                        style::space::SM as i8,
+                    )),
+            )
+            .show(ctx, |ui| self.render_toolbar(ui, ctx));
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(self.status_text());
-            });
-        });
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(style::layout::STATUS)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::color(p.container_low))
+                    .stroke(hairline)
+                    .inner_margin(egui::Margin::symmetric(
+                        style::space::LG as i8,
+                        (style::space::SM - 4.0) as i8,
+                    )),
+            )
+            .show(ctx, |ui| self.render_statusbar(ui));
 
-        egui::SidePanel::left("navigation")
-            .default_width(160.0)
-            .show(ctx, |ui| {
-                for page in Page::ALL {
-                    if ui
-                        .selectable_value(&mut self.state.active_page, page, page.title())
-                        .clicked()
-                    {
-                        self.on_enter(page);
-                    }
-                }
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let page = self.state.active_page;
-            ui.heading(page.title());
-            self.render_page(ui, page);
-        });
-
-        // Session theme (M6-WF-01, TECH-013 §14.1).
-        ctx.set_visuals(match self.state.theme {
-            Theme::Dark => egui::Visuals::dark(),
-            Theme::Light => egui::Visuals::light(),
-        });
+        // One screen, no navigation rail: Classveil is a decompiler, not a
+        // project workbench. The single body opens an input, runs the engine in
+        // the background and browses the generated Java source.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(surface)
+                    .inner_margin(style::space::SECTION),
+            )
+            .show(ctx, |ui| self.render_decompiler(ui));
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    }
-}
-
-impl ClassveilApp {
-    /// Renders one page. Snapshots are cloned out of `self` so the borrow of a
-    /// view state never overlaps a mutation of the selection state (§6.3).
-    #[allow(clippy::too_many_lines)]
-    fn render_page(&mut self, ui: &mut egui::Ui, page: Page) {
-        match page {
-            Page::Projects => {
-                let mut browse_workspace = false;
-                ui.group(|ui| {
-                    ui.label("Create project:");
-                    ui.horizontal(|ui| {
-                        ui.label("name");
-                        ui.text_edit_singleline(&mut self.project_name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("desc");
-                        ui.text_edit_singleline(&mut self.project_desc);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("path");
-                        ui.text_edit_singleline(&mut self.paths.project);
-                        if ui.button("Browse…").clicked() {
-                            browse_workspace = true;
-                        }
-                    });
-                    if ui.button("Create").clicked() {
-                        self.create_new_project();
-                    }
-                });
-                if browse_workspace {
-                    self.browse(PickTarget::ProjectDirectory);
-                }
-                if ui.button("Reload").clicked() {
-                    self.reload_projects();
-                }
-                let snapshot = self.projects.clone();
-                match snapshot {
-                    ViewState::Ready(items) => {
-                        for item in items {
-                            let selected =
-                                self.state.selected_project.as_deref() == Some(item.id.as_str());
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        format!("{} — {}", item.id, item.name),
-                                    )
-                                    .clicked()
-                                {
-                                    self.state.selected_project = Some(item.id.clone());
-                                }
-                                if ui.button("open").clicked() {
-                                    self.state.selected_project = Some(item.id.clone());
-                                    self.notice = Some(format!("project {} open", item.id));
-                                }
-                            });
-                        }
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-            }
-            Page::Inputs => {
-                let mut browse = None;
-                ui.horizontal(|ui| {
-                    ui.label("Class / JAR / ZIP / directory:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.paths.input)
-                            .hint_text("absolute path, or pick / drop one below"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Scan & register").clicked() {
-                        self.scan_input();
-                    }
-                    if ui.button("Reload list").clicked() {
-                        self.reload_inputs();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Browse file…").clicked() {
-                        browse = Some(PickTarget::InputFile);
-                    }
-                    if ui.button("Browse folder…").clicked() {
-                        browse = Some(PickTarget::InputDirectory);
-                    }
-                    ui.label("or drop a class / jar / folder onto the window");
-                });
-                if let Some(target) = browse {
-                    self.browse(target);
-                }
-                let scan_snapshot = self.scan.clone();
-                ui.group(|ui| match scan_snapshot {
-                    ViewState::Ready(s) => {
-                        ui.label(format!(
-                            "scan {} · entries {} · classes {} · rejected {} · warnings {} · errors {}",
-                            s.status,
-                            s.total_entries,
-                            s.class_entries,
-                            s.rejected_entries,
-                            s.warning_count,
-                            s.error_count
-                        ));
-                    }
-                    other => render_placeholder(ui, &other),
-                });
-                let list = self.inputs.clone();
-                match list {
-                    ViewState::Ready(items) => {
-                        for item in items {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{}  {}  {}  classes {:?}  [{}]",
-                                    item.id, item.kind, item.name, item.class_count, item.status
-                                ));
-                                if ui.button("remove").clicked() {
-                                    self.remove_input_row(item.id.clone());
-                                }
-                            });
-                        }
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-            }
-            Page::Tasks => {
-                if ui.button("Reload").clicked() {
-                    self.reload_tasks();
-                }
-                let snapshot = self.tasks.clone();
-                match snapshot {
-                    ViewState::Ready(items) => {
-                        let mut cancel: Option<String> = None;
-                        for item in items {
-                            let selected =
-                                self.state.selected_task.as_deref() == Some(item.id.as_str());
-                            let label = format!(
-                                "{}  {:?}  {}",
-                                item.id,
-                                item.status,
-                                progress_line(&item.progress)
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.state.selected_task = Some(item.id.clone());
-                                }
-                                if !item.status.is_terminal() && ui.button("cancel").clicked() {
-                                    cancel = Some(item.id.clone());
-                                }
-                            });
-                        }
-                        if let Some(id) = cancel {
-                            self.cancel_one(id);
-                        }
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-            }
-            Page::Results => {
-                if ui.button("Load result").clicked() {
-                    self.load_result();
-                }
-                let snapshot = self.result.clone();
-                let index = self.artifact_index.clone();
-                let mut open_class: Option<String> = None;
-                match snapshot {
-                    ViewState::Ready(Some(view)) => {
-                        open_class = render_result(ui, &view, &index);
-                    }
-                    ViewState::Ready(None) => {
-                        ui.label("No result.");
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-                if let Some(class_id) = open_class {
-                    let matched = match &self.artifact_index {
-                        ViewState::Ready(list) => list
-                            .iter()
-                            .find(|(_, name)| view::source_matches_class(name, &class_id))
-                            .map(|(id, name)| (id.to_string(), name.clone())),
-                        _ => None,
-                    };
-                    match matched {
-                        Some((id, name)) => self.open_source_tab(&id, &name),
-                        None => {
-                            self.notice =
-                                Some(format!("no available source artifact for {class_id}"));
-                        }
-                    }
-                }
-            }
-            Page::SourceViewer => {
-                let tabs = self.state.tabs.clone();
-                let active = self.state.active_tab.clone();
-                let mut select: Option<String> = None;
-                let mut close: Option<String> = None;
-                if !tabs.is_empty() {
-                    ui.horizontal(|ui| {
-                        for tab in &tabs {
-                            let is_active = active.as_deref() == Some(tab.artifact_id.as_str());
-                            if ui.selectable_label(is_active, &tab.label).clicked() {
-                                select = Some(tab.artifact_id.clone());
-                            }
-                            if ui.button("×").clicked() {
-                                close = Some(tab.artifact_id.clone());
-                            }
-                            ui.separator();
-                        }
-                    });
-                }
-                if let Some(id) = select {
-                    self.state.select_tab(&id);
-                    self.reset_viewport();
-                    self.ensure_tab_loaded(&id);
-                }
-                if let Some(id) = close {
-                    self.tab_content.remove(&id);
-                    self.tab_outlines.remove(&id);
-                    self.tab_markers.remove(&id);
-                    if self.state.close_tab(&id).is_some() {
-                        self.reset_viewport();
-                    }
-                }
-                if ui.button("Reload sources of selected task").clicked() {
-                    self.load_artifact_index();
-                }
-                let active = self.state.active_tab.clone();
-                match active {
-                    None => {
-                        ui.label(
-                            "No source open. Select a task, then Result Explorer → open source.",
-                        );
-                    }
-                    Some(id) => {
-                        let content = self
-                            .tab_content
-                            .get(&id)
-                            .cloned()
-                            .unwrap_or(ViewState::Idle);
-                        match content {
-                            ViewState::Ready(src) => {
-                                self.render_source_page(ui, &id, &src);
-                            }
-                            other => render_placeholder(ui, &other),
-                        }
-                    }
-                }
-            }
-            Page::Artifacts => {
-                if ui.button("Reload").clicked() {
-                    self.load_artifacts();
-                }
-                let mut browse_export = false;
-                ui.horizontal(|ui| {
-                    ui.label("Export directory:");
-                    ui.text_edit_singleline(&mut self.paths.export_dir);
-                    if ui.button("Browse…").clicked() {
-                        browse_export = true;
-                    }
-                });
-                if browse_export {
-                    self.browse(PickTarget::ExportDirectory);
-                }
-                let snapshot = self.artifacts.clone();
-                match snapshot {
-                    ViewState::Ready(items) => {
-                        let mut view_source: Option<(String, String)> = None;
-                        let mut export: Option<(String, String)> = None;
-                        for item in items {
-                            let id = item.id.clone();
-                            let readable = item.readable;
-                            let name = item.display_name.clone();
-                            let is_source = item.artifact_type == "SourceCode";
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{}  {}  {}  {}",
-                                    id, item.artifact_type, item.status, name
-                                ));
-                                if readable && ui.button("verify").clicked() {
-                                    self.verify_artifact(ArtifactId::from(id.as_str()));
-                                }
-                                if readable && is_source && ui.button("view").clicked() {
-                                    view_source = Some((id.clone(), name.clone()));
-                                }
-                                if readable && ui.button("export").clicked() {
-                                    export = Some((id.clone(), name.clone()));
-                                }
-                            });
-                        }
-                        if let Some((id, name)) = view_source {
-                            self.open_source_tab(&id, &name);
-                        }
-                        if let Some((id, name)) = export {
-                            self.export_one(id, name);
-                        }
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-                // Verify result for the selected artifact (§5.8).
-                let integrity_snapshot = self.integrity.clone();
-                match integrity_snapshot {
-                    ViewState::Ready(view) => {
-                        let tone = if view.valid { "ok" } else { "broken reference" };
-                        ui.label(format!(
-                            "integrity: {} [{}] {:?}",
-                            view.status, tone, view.detail
-                        ));
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-            }
-            Page::Diagnostics => {
-                ui.horizontal(|ui| {
-                    if ui.button("Reload").clicked() {
-                        self.load_diagnostics();
-                    }
-                    ui.separator();
-                    let f = &mut self.state.diag_filters;
-                    ui.checkbox(&mut f.fatal, "Fatal");
-                    ui.checkbox(&mut f.error, "Error");
-                    ui.checkbox(&mut f.warning, "Warning");
-                    ui.checkbox(&mut f.info, "Info");
-                    ui.checkbox(&mut f.trace, "Trace");
-                    ui.label("code~");
-                    ui.text_edit_singleline(&mut f.code_query);
-                });
-                let snapshot = self.diagnostics.clone();
-                let mut locate: Option<DiagnosticItem> = None;
-                match snapshot {
-                    ViewState::Ready(items) => {
-                        let filters = self.state.diag_filters.clone();
-                        let shown = items
-                            .iter()
-                            .filter(|d| filters.passes(&d.severity, &d.code))
-                            .count();
-                        for d in items
-                            .iter()
-                            .filter(|d| filters.passes(&d.severity, &d.code))
-                        {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{:>6}", d.severity))
-                                        .color(marker_color(&d.severity)),
-                                );
-                                ui.label(format!("{}  {}", d.code, d.message));
-                                if d.class_id.is_some() && ui.button("locate").clicked() {
-                                    locate = Some(d.clone());
-                                }
-                            });
-                        }
-                        ui.label(format!("showing {shown} of {}", items.len()));
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-                if let Some(d) = locate {
-                    self.locate_diagnostic(&d);
-                }
-                let counts_snapshot = self.counts.clone();
-                if let ViewState::Ready(counts) = counts_snapshot {
-                    // Severity-bucketed counts, colour-coded like the rows
-                    // (M6-WF-03 quality summary).
-                    ui.horizontal(|ui| {
-                        ui.label(format!("total {}", counts.total));
-                        if counts.fatal > 0 {
-                            ui.label(
-                                egui::RichText::new(format!("■fatal {}", counts.fatal))
-                                    .color(marker_color("Fatal")),
-                            );
-                        }
-                        if counts.error > 0 {
-                            ui.label(
-                                egui::RichText::new(format!("■error {}", counts.error))
-                                    .color(marker_color("Error")),
-                            );
-                        }
-                        if counts.warning > 0 {
-                            ui.label(
-                                egui::RichText::new(format!("■warning {}", counts.warning))
-                                    .color(marker_color("Warning")),
-                            );
-                        }
-                        if counts.info > 0 {
-                            ui.label(format!("■info {}", counts.info));
-                        }
-                        if counts.trace > 0 {
-                            ui.label(format!("■trace {}", counts.trace));
-                        }
-                    });
-                }
-            }
-            Page::Settings => {
-                ui.horizontal(|ui| {
-                    ui.label("Theme:");
-                    if ui.radio(self.state.theme == Theme::Dark, "Dark").clicked() {
-                        self.state.theme = Theme::Dark;
-                    }
-                    if ui
-                        .radio(self.state.theme == Theme::Light, "Light")
-                        .clicked()
-                    {
-                        self.state.theme = Theme::Light;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Load config").clicked() {
-                        self.load_config();
-                    }
-                    if ui.button("Validate").clicked() {
-                        let services = Arc::clone(&self.services);
-                        self.spawn(move || Loaded::Validated(view::validate_config(&services)));
-                    }
-                });
-                // Shortcut help, generated from the binding table itself so the
-                // panel cannot drift from what the shell actually handles (§10.6).
-                ui.group(|ui| {
-                    ui.label(format!("Keyboard shortcuts on {}:", self.os()));
-                    for action in commands::bound_actions() {
-                        ui.horizontal(|ui| {
-                            ui.label(commands::shortcut_label(action, self.os()));
-                            ui.label(format!("{action:?}"));
-                        });
-                    }
-                });
-                let snapshot = self.config.clone();
-                match snapshot {
-                    ViewState::Ready(cfg) => {
-                        ui.label(format!(
-                            "log level: {}   console: {}   file: {}",
-                            cfg.log_level, cfg.console_enabled, cfg.file_enabled
-                        ));
-                    }
-                    other => render_placeholder(ui, &other),
-                }
-            }
-            Page::Decompile => {
-                ui.label(
-                    "Pick a .class / .jar / .zip path or directory (or type an absolute path); the task runs on a background worker:",
-                );
-                ui.label(format!("project: {:?}", self.state.selected_project));
-                let mut browse = None;
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.paths.decompile)
-                            .hint_text("absolute path, or pick / drop one"),
-                    );
-                    if ui.button("Browse file…").clicked() {
-                        browse = Some(PickTarget::DecompileFile);
-                    }
-                    if ui.button("Browse folder…").clicked() {
-                        browse = Some(PickTarget::DecompileDirectory);
-                    }
-                });
-                if let Some(target) = browse {
-                    self.browse(target);
-                }
-                if ui.button("Submit decompile").clicked() {
-                    let submitted = self.paths.decompile.clone();
-                    if !submitted.is_empty() {
-                        self.submit_decompile(submitted);
-                    }
-                }
-            }
-            Page::Dashboard => {
-                ui.label(placeholder_for(page));
-            }
-        }
-    }
-}
-
-/// Renders the non-ready view states distinctly (§9.3); a failure is never
-/// collapsed into an empty view.
-fn render_placeholder<T: std::fmt::Debug>(ui: &mut egui::Ui, state: &ViewState<T>) {
-    match state {
-        ViewState::Idle => {
-            ui.label("Not loaded.");
-        }
-        ViewState::Loading => {
-            ui.spinner();
-            ui.label("Loading…");
-        }
-        ViewState::Empty => {
-            ui.label("No records.");
-        }
-        ViewState::Error(message) => {
-            ui.colored_label(egui::Color32::RED, message);
-        }
-        ViewState::Ready(_) => {}
     }
 }
 
@@ -1668,191 +1092,5 @@ fn list_or_empty<T>(items: Vec<T>) -> ViewState<Vec<T>> {
         ViewState::Empty
     } else {
         ViewState::Ready(items)
-    }
-}
-
-/// Renders the result tree and returns the class id whose source the user
-/// asked to open (M6-WF-01). Partial/Unsupported/Failed stay separate rows —
-/// never averaged, never collapsed (§5.6, DT-010).
-fn render_result(
-    ui: &mut egui::Ui,
-    view: &ResultView,
-    index: &ViewState<Vec<(ArtifactId, String)>>,
-) -> Option<String> {
-    ui.label(format!(
-        "status {} · total {} · completed {} · partial {} · unsupported {} · failed {}",
-        view.status,
-        view.total_classes,
-        view.completed_classes,
-        view.partial_classes,
-        view.unsupported_classes,
-        view.failed_classes
-    ));
-    render_quality_bar(
-        ui,
-        view.completed_classes,
-        view.partial_classes,
-        view.unsupported_classes,
-        view.failed_classes,
-    );
-    let mut open = None;
-    for class in &view.classes {
-        ui.indent(class.id.as_str(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}  [{}]", class.class_id, class.status))
-                        .color(status_color(&class.status)),
-                );
-                ui.label(format!(
-                    "methods {} (partial {}, failed {})",
-                    class.method_total, class.method_partial, class.method_failed
-                ));
-                render_quality_bar(
-                    ui,
-                    class.method_total
-                        .saturating_sub(class.method_partial + class.method_failed),
-                    class.method_partial,
-                    0,
-                    class.method_failed,
-                );
-            });
-            let has_source = matches!(
-                index,
-                ViewState::Ready(list)
-                    if list.iter().any(|(_, name)| view::source_matches_class(name, &class.class_id))
-            );
-            if has_source && ui.button("open source").clicked() {
-                open = Some(class.class_id.clone());
-            }
-        });
-    }
-    open
-}
-
-/// Four-bucket quality bar: Complete / Partial / Unsupported / Failed stay
-/// visibly distinct — the plan's “Partial/Unsupported/Failed 状态清晰表达”
-/// (M6-WF-03; never averaged, never collapsed).
-fn render_quality_bar(
-    ui: &mut egui::Ui,
-    completed: u64,
-    partial: u64,
-    unsupported: u64,
-    failed: u64,
-) {
-    ui.horizontal(|ui| {
-        if completed > 0 {
-            ui.label(
-                egui::RichText::new(format!("■complete {completed}"))
-                    .color(egui::Color32::from_rgb(96, 180, 100)),
-            );
-        }
-        if partial > 0 {
-            ui.label(
-                egui::RichText::new(format!("■partial {partial}"))
-                    .color(egui::Color32::from_rgb(220, 170, 50)),
-            );
-        }
-        if unsupported > 0 {
-            ui.label(
-                egui::RichText::new(format!("■unsupported {unsupported}"))
-                    .color(egui::Color32::from_rgb(190, 160, 219)),
-            );
-        }
-        if failed > 0 {
-            ui.label(
-                egui::RichText::new(format!("■failed {failed}"))
-                    .color(egui::Color32::from_rgb(244, 71, 71)),
-            );
-        }
-    });
-}
-
-/// Result/quality status colour, shared by task and class badges (M6-WF-03).
-fn status_color(status: &str) -> egui::Color32 {
-    match status {
-        "Complete" | "Completed" => egui::Color32::from_rgb(96, 180, 100),
-        "Partial" => egui::Color32::from_rgb(220, 170, 50),
-        "Unsupported" => egui::Color32::from_rgb(190, 160, 219),
-        "Failed" | "Cancelled" => egui::Color32::from_rgb(244, 71, 71),
-        _ => egui::Color32::LIGHT_GRAY,
-    }
-}
-
-/// One pre-computed source row for the paged viewer (M6-WF-02).
-struct RenderedRow {
-    number: usize,
-    spans: Vec<Span>,
-    hit: bool,
-    marker: Option<SourceMarker>,
-}
-
-/// Token-kind → color mapping, tuned for both themes via alpha (M6-WF-02).
-fn span_color(kind: TokenKind, base: egui::Color32) -> egui::Color32 {
-    match kind {
-        TokenKind::Keyword => egui::Color32::from_rgb(86, 156, 214),
-        TokenKind::Type => egui::Color32::from_rgb(78, 201, 176),
-        TokenKind::Annotation => egui::Color32::from_rgb(190, 160, 219),
-        TokenKind::String | TokenKind::Char => egui::Color32::from_rgb(206, 145, 120),
-        TokenKind::Number => egui::Color32::from_rgb(181, 206, 168),
-        TokenKind::Comment => egui::Color32::from_rgb(106, 153, 85),
-        TokenKind::Normal => base,
-    }
-}
-
-fn marker_color(severity: &str) -> egui::Color32 {
-    match severity {
-        "Fatal" | "fatal" | "Error" | "error" => egui::Color32::from_rgb(244, 71, 71),
-        "Warning" | "warning" => egui::Color32::from_rgb(220, 170, 50),
-        "uncertain" => egui::Color32::from_rgb(190, 160, 219),
-        _ => egui::Color32::from_rgb(96, 160, 220),
-    }
-}
-
-/// Class/method/field outline panel above the source text (M6-WF-01, the
-/// Class Explorer view over a loaded source tab).
-fn render_outline(ui: &mut egui::Ui, rows: &[ClassOutline]) {
-    ui.group(|ui| {
-        ui.label("Structure:");
-        if rows.is_empty() {
-            ui.label("no types detected in this source");
-            return;
-        }
-        for class in rows {
-            let qualified = if class.package.is_empty() {
-                class.name.clone()
-            } else {
-                format!("{}.{}", class.package, class.name)
-            };
-            ui.label(format!(
-                "{} {} (line {})",
-                class.kind, qualified, class.line
-            ));
-            for field in &class.fields {
-                ui.label(format!("    field  {}  (line {})", field.name, field.line));
-            }
-            for method in &class.methods {
-                ui.label(format!(
-                    "    method {}  (line {})",
-                    method.name, method.line
-                ));
-            }
-        }
-    });
-}
-
-fn progress_line(progress: &classveil_application::dto::TaskProgress) -> String {
-    match (progress.completed_units, progress.total_units) {
-        (Some(c), Some(t)) => format!("{c}/{t}"),
-        _ => progress
-            .current_stage
-            .clone()
-            .unwrap_or_else(|| "unknown".into()),
-    }
-}
-
-fn placeholder_for(page: Page) -> &'static str {
-    match page {
-        Page::Dashboard => "Recent projects and tasks, live counts (see other pages).",
-        _ => "",
     }
 }

@@ -82,6 +82,11 @@ pub type ViewResult<T> = Result<T, ViewError>;
 // --- View models (§12.3) ---------------------------------------------------
 
 /// One row in the Projects list (§5.2).
+///
+/// Only what `ProjectDto` actually reports is carried. The prototype's
+/// `目标版本` / `Class 数量` columns have no project-level field behind them,
+/// so the Desktop renders timestamps and the description instead of inventing
+/// a number (§9.3: a missing fact stays missing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectItem {
     /// Project id text.
@@ -90,6 +95,10 @@ pub struct ProjectItem {
     pub name: String,
     /// Optional description.
     pub description: Option<String>,
+    /// Creation time, UTC text (`YYYY-MM-DD HH:MM:SS`).
+    pub created_at: String,
+    /// Last update time, UTC text.
+    pub updated_at: String,
 }
 
 /// One row in the Task Center (§5.5).
@@ -103,6 +112,37 @@ pub struct TaskItem {
     pub input_id: String,
     /// Real progress, never estimated (§7.4).
     pub progress: TaskProgress,
+    /// Current pipeline stage, when the runtime reported one.
+    pub stage: Option<String>,
+    /// Completed units, when known.
+    pub completed_units: Option<u64>,
+    /// Total units, when known.
+    pub total_units: Option<u64>,
+    /// Real percentage, only when both counts exist.
+    pub percentage: Option<f32>,
+    /// Submission time, UTC text.
+    pub created_at: String,
+    /// Start time, UTC text, once running.
+    pub started_at: Option<String>,
+    /// Completion time, UTC text, once terminal.
+    pub completed_at: Option<String>,
+    /// Wall-clock duration from submission to start/completion, when both ends
+    /// are known. `None` while the task is still in flight.
+    pub elapsed: Option<String>,
+}
+
+impl TaskItem {
+    /// The badge label (`Running`, `CompletedWithWarnings`, …).
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        format!("{:?}", self.status)
+    }
+
+    /// Whether cancellation is still a meaningful action for this row.
+    #[must_use]
+    pub fn cancellable(&self) -> bool {
+        self.status.is_cancellable()
+    }
 }
 
 /// One row in the Artifact Browser (§5.8). Carries no internal storage path.
@@ -122,6 +162,20 @@ pub struct ArtifactItem {
     pub size_bytes: Option<u64>,
     /// Whether the artifact can be read/exported right now.
     pub readable: bool,
+    /// Serialization format name (Java/Json/…), separate from the type.
+    pub format: String,
+    /// Full lowercase hex digest, once published.
+    pub content_hash: Option<String>,
+    /// The digest shortened for a table cell, or the empty marker.
+    pub hash_text: String,
+    /// Human-readable size (`48.2 KB`), or the empty marker.
+    pub size_text: String,
+    /// The class/file this artifact belongs to, read off `display_name`.
+    pub owner: String,
+    /// Registration time, UTC text.
+    pub created_at: String,
+    /// Publication time, UTC text, once Available.
+    pub published_at: Option<String>,
 }
 
 /// One row in the Diagnostic Viewer (§5.9).
@@ -143,6 +197,45 @@ pub struct DiagnosticItem {
     pub class_id: Option<String>,
     /// Related method, when known.
     pub method_id: Option<String>,
+    /// Domain area label, spaced for display (`Class Parsing`).
+    pub category: String,
+    /// Lifecycle status name (Active/Resolved/Suppressed).
+    pub state: String,
+    /// Producing pipeline stage, when the finding carries one.
+    pub stage: Option<String>,
+    /// Creation time, UTC text.
+    pub created_at: String,
+    /// Source/bytecode position, only when the location resolves one.
+    pub position: Option<String>,
+    /// Supporting evidence, in ingest order.
+    pub evidence: Vec<EvidenceView>,
+}
+
+impl DiagnosticItem {
+    /// `Class#method` for the relation column; a class-only finding shows the
+    /// class, and one with no context shows nothing rather than a placeholder.
+    #[must_use]
+    pub fn relation(&self) -> String {
+        match (&self.class_id, &self.method_id) {
+            (Some(class), Some(method)) => format!("{class}#{method}"),
+            (Some(class), None) => class.clone(),
+            (None, Some(method)) => format!("#{method}"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// One evidence line of a diagnostic (§5.9 detail pane).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceView {
+    /// Evidence kind name (`BytecodeOffset`, …).
+    pub kind: String,
+    /// The observation, verbatim.
+    pub description: String,
+    /// Confidence label (`Certain`, …).
+    pub confidence: String,
+    /// Artifact / correlation reference, when the payload lives elsewhere.
+    pub reference: Option<String>,
 }
 
 /// Severity-bucketed diagnostic counts for a scope (§5.9, §13 Dashboard).
@@ -198,8 +291,52 @@ pub struct ResultView {
     pub unsupported_classes: u64,
     /// Failed classes.
     pub failed_classes: u64,
+    /// Skipped classes, reported separately from failures.
+    pub skipped_classes: u64,
+    /// Rolled-up method counts, kept apart from the class counts (§7.4).
+    pub methods: MethodCounts,
+    /// Diagnostic counts of the result.
+    pub diagnostics: DiagSummary,
+    /// Publication time, UTC text.
+    pub created_at: String,
+    /// Terminal time, UTC text, once the result is complete.
+    pub completed_at: Option<String>,
+    /// Pipeline version stamp.
+    pub pipeline_version: String,
+    /// Engine version stamp.
+    pub engine_version: String,
     /// Per-class views.
     pub classes: Vec<ClassView>,
+}
+
+/// The four recovery buckets of one scope, never collapsed into a percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MethodCounts {
+    /// Total methods.
+    pub total: u64,
+    /// Completed methods.
+    pub completed: u64,
+    /// Partial methods.
+    pub partial: u64,
+    /// Unsupported methods.
+    pub unsupported: u64,
+    /// Failed methods.
+    pub failed: u64,
+}
+
+/// Diagnostic totals of a result (§5.9). `unsupported` is its own bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiagSummary {
+    /// Total findings.
+    pub total: u64,
+    /// Errors.
+    pub errors: u64,
+    /// Warnings.
+    pub warnings: u64,
+    /// Infos.
+    pub infos: u64,
+    /// Unsupported findings.
+    pub unsupported: u64,
 }
 
 /// One class node in the result tree (§5.6).
@@ -217,6 +354,20 @@ pub struct ClassView {
     pub method_partial: u64,
     /// Failed methods.
     pub method_failed: u64,
+    /// Fully recovered methods.
+    pub method_completed: u64,
+    /// Unsupported methods (its own bucket, never merged with failed).
+    pub method_unsupported: u64,
+    /// Package, when the engine recovered one.
+    pub package: Option<String>,
+    /// Diagnostic counts of this class.
+    pub diagnostics: DiagSummary,
+    /// Engine-reported fidelity as a 0–100 integer, only when it assessed one.
+    pub fidelity: Option<u32>,
+    /// The engine's own quality label (`87.5 · B`), when produced.
+    pub quality: Option<String>,
+    /// Artifacts referenced by this class result.
+    pub artifacts: usize,
 }
 
 /// Java source loaded for the Source Viewer (§5.7).
@@ -267,6 +418,289 @@ pub struct InputItem {
     pub status: String,
 }
 
+// --- Dashboard aggregates --------------------------------------------------
+
+/// The task roll-up the Dashboard metric rail and the Task Center tabs show.
+///
+/// It is derived from the task list the shell already loaded, so the Dashboard
+/// needs no query of its own and can never show a number the list does not
+/// support. Buckets stay separate: a `Partial` is not counted as completed and a
+/// `Cancelled` is not counted as failed (§9.3, DT-007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TaskTotals {
+    /// Rows in the list.
+    pub total: usize,
+    /// Created / queued / dispatching / running — work that can still change.
+    pub in_flight: usize,
+    /// Cancellation requested but not yet terminal.
+    pub cancelling: usize,
+    /// Completed without warnings.
+    pub completed: usize,
+    /// Completed with warnings — its own band, never folded into `completed`.
+    pub with_warnings: usize,
+    /// Partially recovered.
+    pub partial: usize,
+    /// Failed.
+    pub failed: usize,
+    /// Cancelled by the user.
+    pub cancelled: usize,
+    /// Stopped by a resource limit.
+    pub resource_limited: usize,
+    /// Sum of reported completed units.
+    pub units_done: u64,
+    /// Sum of reported total units; only meaningful with [`TaskTotals::units_known`].
+    pub units_total: u64,
+    /// Whether every task that reported progress gave a real denominator.
+    pub units_known: bool,
+}
+
+/// Rolls one task list up into Dashboard counts (pure, Presenter Test §13.1).
+#[must_use]
+pub fn summarize_tasks(tasks: &[TaskItem]) -> TaskTotals {
+    let mut totals = TaskTotals {
+        total: tasks.len(),
+        units_known: true,
+        ..Default::default()
+    };
+    for task in tasks {
+        match task.status {
+            TaskStatus::Created
+            | TaskStatus::Queued
+            | TaskStatus::Dispatching
+            | TaskStatus::Running => totals.in_flight += 1,
+            TaskStatus::Cancelling => totals.cancelling += 1,
+            TaskStatus::Completed => totals.completed += 1,
+            TaskStatus::CompletedWithWarnings => totals.with_warnings += 1,
+            TaskStatus::Partial => totals.partial += 1,
+            TaskStatus::Failed => totals.failed += 1,
+            TaskStatus::Cancelled => totals.cancelled += 1,
+            TaskStatus::ResourceLimited => totals.resource_limited += 1,
+        }
+        totals.units_done = totals
+            .units_done
+            .saturating_add(task.completed_units.unwrap_or(0));
+        match task.total_units {
+            Some(total) => totals.units_total = totals.units_total.saturating_add(total),
+            // A running task that reports units without a total makes the
+            // denominator unknown; the rail then shows `N / —` (§7.4).
+            None if task.completed_units.is_some() => totals.units_known = false,
+            _ => {}
+        }
+    }
+    totals
+}
+
+/// The artifact roll-up the Dashboard card and the Artifact Browser header show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArtifactTotals {
+    /// Rows in the list.
+    pub total: usize,
+    /// Readable (`Available`) artifacts.
+    pub available: usize,
+    /// Artifacts whose content is not readable right now.
+    pub unavailable: usize,
+    /// Published bytes.
+    pub bytes: u64,
+    /// Whether every row reported a size (`false` → the total is a floor).
+    pub complete: bool,
+}
+
+/// Rolls one artifact list up (pure). A size that was never published is
+/// skipped and flagged through [`ArtifactTotals::complete`] instead of being
+/// counted as zero bytes (§5.8).
+#[must_use]
+pub fn summarize_artifacts(items: &[ArtifactItem]) -> ArtifactTotals {
+    let mut totals = ArtifactTotals {
+        total: items.len(),
+        complete: true,
+        ..Default::default()
+    };
+    for item in items {
+        if item.readable {
+            totals.available += 1;
+        } else {
+            totals.unavailable += 1;
+        }
+        match item.size_bytes {
+            Some(size) => totals.bytes = totals.bytes.saturating_add(size),
+            None => totals.complete = false,
+        }
+    }
+    totals
+}
+
+// --- Formatting primitives -------------------------------------------------
+//
+// The crate carries no date/number-formatting dependency (dependency policy), so
+// the handful of formats the prototype's tables need are implemented here as
+// pure functions and unit-tested. Every one of them is *total*: an absent value
+// becomes [`EMPTY_CELL`] rather than a fabricated zero, and a real value is
+// never rounded into a claim the DTO did not make.
+
+/// The prototype's marker for "this row has no such value".
+pub const EMPTY_CELL: &str = "—";
+
+/// Days since 1970-01-01 → UTC (year, month, day). Howard Hinnant's
+/// `civil_from_days`: exact for the whole proleptic Gregorian range a
+/// [`classveil_application::common::Timestamp`] can hold, leap years included.
+#[must_use]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // day of era, [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // year of era
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of year
+    let mp = (5 * doy + 2) / 153; // [0, 11], March-based
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Splits epoch millis into UTC `(year, month, day, hour, minute, second)`.
+/// Pre-1970 stamps use Euclid arithmetic, so the clock part never goes negative.
+#[must_use]
+pub fn utc_parts(millis: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = millis.div_euclid(1_000);
+    let day = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(day);
+    (
+        year,
+        month,
+        day,
+        (tod / 3_600) as u32,
+        (tod % 3_600 / 60) as u32,
+        (tod % 60) as u32,
+    )
+}
+
+/// `YYYY-MM-DD HH:MM:SS` — the detail-pane timestamp.
+#[must_use]
+pub fn utc_text(millis: i64) -> String {
+    let (y, m, d, h, mi, s) = utc_parts(millis);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+/// `MM-DD HH:MM` — the compact form a table cell uses.
+#[must_use]
+pub fn utc_compact(millis: i64) -> String {
+    let (_, m, d, h, mi, _) = utc_parts(millis);
+    format!("{m:02}-{d:02} {h:02}:{mi:02}")
+}
+
+/// `YYYY-MM-DD` — a date-only cell (project list).
+#[must_use]
+pub fn utc_date(millis: i64) -> String {
+    let (y, m, d, ..) = utc_parts(millis);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A wall-clock duration as the prototype writes it: `850 ms`, `42s`,
+/// `3m 12s`, `1h 04m`. A negative span is reported as `0 ms` rather than
+/// pretending a clock ran backwards.
+#[must_use]
+pub fn elapsed_text(from: i64, to: i64) -> String {
+    let ms = to.saturating_sub(from).max(0);
+    if ms < 1_000 {
+        return format!("{ms} ms");
+    }
+    let secs = ms / 1_000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    if secs < 3_600 {
+        return format!("{}m {:02}s", secs / 60, secs % 60);
+    }
+    format!("{}h {:02}m", secs / 3_600, secs % 3_600 / 60)
+}
+
+/// Byte length → `48.2 KB`. `None` (an unpublished artifact has no size) is the
+/// empty marker, never `0 B`.
+#[must_use]
+pub fn bytes_text(bytes: Option<u64>) -> String {
+    let Some(value) = bytes else {
+        return EMPTY_CELL.to_owned();
+    };
+    if value < 1024 {
+        return format!("{value} B");
+    }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut scaled = value as f64 / 1024.0;
+    let mut unit = 0usize;
+    while scaled >= 1024.0 && unit + 1 < UNITS.len() {
+        scaled /= 1024.0;
+        unit += 1;
+    }
+    format!("{scaled:.1} {}", UNITS[unit])
+}
+
+/// A hex digest shortened to `first8…last6`, the prototype's SHA-256 cell. A
+/// stored `algorithm:hex` prefix is dropped; a short value is kept whole.
+#[must_use]
+pub fn short_hash(hash: Option<&str>) -> String {
+    let Some(raw) = hash else {
+        return EMPTY_CELL.to_owned();
+    };
+    let hex = raw.rsplit(':').next().unwrap_or(raw);
+    let chars: Vec<char> = hex.chars().collect();
+    if chars.len() <= 14 {
+        return hex.to_owned();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// The owner a display name stands for: `Foo.java` → `Foo`,
+/// `org/springframework/Foo.class` → `Foo`. The stem is what the prototype
+/// shows in the artifact table's 归属对象 column.
+#[must_use]
+pub fn class_stem(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    match last.rsplit_once('.') {
+        Some((head, _)) if !head.is_empty() => head.to_owned(),
+        _ => last.to_owned(),
+    }
+}
+
+/// `class_parsing` → `Class Parsing`. Used for the diagnostic category, whose
+/// persisted label is a snake-case identifier (§5.9).
+#[must_use]
+pub fn pretty_label(raw: &str) -> String {
+    raw.split(['_', ' '])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A fidelity label from the engine's own 0–100 score, `87.5 · B` when the
+/// report also carries a grade. `None` score → `None`: an unassessed result is
+/// shown as absent, never as `0`.
+#[must_use]
+pub fn quality_label(score: Option<f32>, grade: Option<&str>) -> Option<String> {
+    let score = score?;
+    let value = format!("{score:.1}");
+    Some(match grade {
+        Some(grade) if !grade.is_empty() => format!("{value} · {grade}"),
+        _ => value,
+    })
+}
+
+/// The same score as a 0–100 integer for a progress rail; out-of-range scores
+/// clamp into the band instead of drawing a rail that overshoots.
+#[must_use]
+pub fn fidelity_percent(score: Option<f32>) -> Option<u32> {
+    score.map(|value| value.clamp(0.0, 100.0).round() as u32)
+}
+
 // --- Presenters (§8) -------------------------------------------------------
 
 /// Creates a project through the Project Service (M6-WF-01, §5.2). Mirrors the
@@ -286,6 +720,8 @@ pub fn create_project(
         id: dto.id.to_string(),
         name: dto.name,
         description: dto.description,
+        created_at: utc_text(dto.created_at.as_unix_millis()),
+        updated_at: utc_text(dto.updated_at.as_unix_millis()),
     })
 }
 
@@ -302,6 +738,8 @@ pub fn present_projects(
             id: p.id.to_string(),
             name: p.name,
             description: p.description,
+            created_at: utc_text(p.created_at.as_unix_millis()),
+            updated_at: utc_text(p.updated_at.as_unix_millis()),
         })
         .collect())
 }
@@ -372,11 +810,28 @@ pub fn present_tasks(
 }
 
 fn to_task_item(dto: &classveil_application::dto::TaskDto) -> TaskItem {
+    let created = dto.created_at.as_unix_millis();
+    // The end of the span is the completion time when there is one; a task that
+    // is still running has no duration yet, so the row shows none (§7.4).
+    let elapsed = dto
+        .completed_at
+        .or(dto.started_at)
+        .map(|end| elapsed_text(created, end.as_unix_millis()));
     TaskItem {
         id: dto.id.to_string(),
         status: dto.status,
         input_id: dto.input_id.to_string(),
         progress: dto.progress.clone(),
+        stage: dto.progress.current_stage.clone(),
+        completed_units: dto.progress.completed_units,
+        total_units: dto.progress.total_units,
+        percentage: dto.progress.percentage,
+        created_at: utc_text(created),
+        started_at: dto.started_at.map(|stamp| utc_text(stamp.as_unix_millis())),
+        completed_at: dto
+            .completed_at
+            .map(|stamp| utc_text(stamp.as_unix_millis())),
+        elapsed,
     }
 }
 
@@ -411,6 +866,21 @@ pub fn summarize_result(dto: &TaskResultDto) -> ResultView {
         partial_classes: dto.summary.partial_classes,
         unsupported_classes: dto.summary.unsupported_classes,
         failed_classes: dto.summary.failed_classes,
+        skipped_classes: dto.summary.skipped_classes,
+        methods: MethodCounts {
+            total: dto.summary.total_methods,
+            completed: dto.summary.completed_methods,
+            partial: dto.summary.partial_methods,
+            unsupported: dto.summary.unsupported_methods,
+            failed: dto.summary.failed_methods,
+        },
+        diagnostics: to_diag_summary(&dto.diagnostics),
+        created_at: utc_text(dto.created_at.as_unix_millis()),
+        completed_at: dto
+            .completed_at
+            .map(|stamp| utc_text(stamp.as_unix_millis())),
+        pipeline_version: dto.pipeline_version.clone(),
+        engine_version: dto.engine_version.clone(),
         classes: dto
             .class_results
             .iter()
@@ -421,8 +891,30 @@ pub fn summarize_result(dto: &TaskResultDto) -> ResultView {
                 method_total: class.method_summary.total,
                 method_partial: class.method_summary.partial,
                 method_failed: class.method_summary.failed,
+                method_completed: class.method_summary.completed,
+                method_unsupported: class.method_summary.unsupported,
+                package: class.package_name.clone(),
+                diagnostics: to_diag_summary(&class.diagnostics),
+                fidelity: fidelity_percent(class.quality.as_ref().and_then(|q| q.score)),
+                quality: class
+                    .quality
+                    .as_ref()
+                    .and_then(|q| quality_label(q.score, q.grade.as_deref())),
+                artifacts: class.artifacts.len(),
             })
             .collect(),
+    }
+}
+
+/// Diagnostic totals of one scope, buckets preserved (§5.9).
+#[must_use]
+fn to_diag_summary(dto: &classveil_application::result::DiagnosticsSummaryDto) -> DiagSummary {
+    DiagSummary {
+        total: dto.total,
+        errors: dto.errors,
+        warnings: dto.warnings,
+        infos: dto.infos,
+        unsupported: dto.unsupported,
     }
 }
 
@@ -445,6 +937,15 @@ pub fn present_artifacts(
             status: format!("{:?}", a.status),
             size_bytes: a.size_bytes,
             readable: a.status == ArtifactStatus::Available,
+            format: format!("{:?}", a.format),
+            content_hash: a.content_hash.as_ref().map(|h| h.value.clone()),
+            hash_text: short_hash(a.content_hash.as_ref().map(|h| h.value.as_str())),
+            size_text: bytes_text(a.size_bytes),
+            owner: class_stem(a.display_name.as_str()),
+            created_at: utc_compact(a.created_at.as_unix_millis()),
+            published_at: a
+                .published_at
+                .map(|stamp| utc_compact(stamp.as_unix_millis())),
         })
         .collect())
 }
@@ -636,8 +1137,49 @@ pub fn present_diagnostics(
             task_id: d.context.task_id.as_ref().map(|t| t.to_string()),
             class_id: d.context.class_id.clone(),
             method_id: d.context.method_id.clone(),
+            category: pretty_label(d.category.as_str()),
+            state: format!("{:?}", d.status),
+            stage: d
+                .context
+                .stage_id
+                .clone()
+                .or_else(|| Some(pretty_label(d.origin.component.as_str()))),
+            created_at: utc_compact(d.created_at.as_unix_millis()),
+            position: location_text(d.location.as_ref()),
+            evidence: d
+                .evidence
+                .iter()
+                .map(|e| EvidenceView {
+                    kind: format!("{:?}", e.evidence_type),
+                    description: e.description.clone(),
+                    confidence: format!("{:?}", e.confidence),
+                    reference: e.reference.clone(),
+                })
+                .collect(),
         })
         .collect())
+}
+
+/// The most precise position a finding actually reports: a generated-source
+/// line wins over a bytecode offset, and a location that resolves nothing stays
+/// `None` so the row shows 无源码位置 instead of a guessed line (§5.9).
+#[must_use]
+pub fn location_text(
+    location: Option<&classveil_application::diagnostics::DiagnosticLocation>,
+) -> Option<String> {
+    let location = location?;
+    if let Some(line) = location
+        .line
+        .or(location.source_span.map(|span| span.start_line))
+    {
+        return Some(match location.column {
+            Some(column) => format!("L{line}:{column}"),
+            None => format!("L{line}"),
+        });
+    }
+    location
+        .bytecode_offset
+        .map(|offset| format!("@0x{offset:02x}"))
 }
 
 /// Counts diagnostics for a task by severity (§5.9, Dashboard).
@@ -871,6 +1413,7 @@ mod tests {
             task_id: None,
             class_id: Some("com.example.Foo".into()),
             method_id: Some("run".into()),
+            ..Default::default()
         };
         let marks = diagnostic_markers(std::slice::from_ref(&diag), &outlines);
         assert_eq!(marks.len(), 1);
@@ -940,5 +1483,249 @@ mod tests {
         assert!(!text.is_char_boundary(2));
         assert_eq!(line_of_byte_offset(text, 2), None);
         assert_eq!(line_of_byte_offset(text, 3), Some(1));
+    }
+
+    #[test]
+    fn utc_timestamps_span_the_epoch_and_both_leap_rules() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00");
+        assert_eq!(utc_text(-86_400_000), "1969-12-31 00:00:00");
+        assert_eq!(utc_text(1_700_000_000_000), "2023-11-14 22:13:20");
+        // 2024 is a leap year, so its 60th day is still February 29.
+        assert_eq!(utc_text(1_709_164_800_000), "2024-02-29 00:00:00");
+        // 2100 is divisible by 100 but not 400 → not a leap year.
+        assert_eq!(utc_text(4_107_542_400_000), "2100-03-01 00:00:00");
+        // Pre-epoch stamps use Euclid arithmetic, so no field goes negative.
+        assert_eq!(utc_text(-2_208_988_800_000), "1900-01-01 00:00:00");
+        assert_eq!(utc_compact(1_731_559_999_000), "11-14 04:53");
+        assert_eq!(utc_date(1_731_559_999_000), "2024-11-14");
+    }
+
+    #[test]
+    fn durations_use_the_prototype_bands_and_never_run_backwards() {
+        assert_eq!(elapsed_text(0, 850), "850 ms");
+        assert_eq!(elapsed_text(0, 999), "999 ms");
+        assert_eq!(elapsed_text(0, 42_000), "42s");
+        assert_eq!(elapsed_text(0, 192_000), "3m 12s");
+        assert_eq!(elapsed_text(0, 3_840_000), "1h 04m");
+        assert_eq!(elapsed_text(10, 5), "0 ms");
+    }
+
+    #[test]
+    fn a_missing_size_or_hash_is_a_dash_never_a_zero() {
+        assert_eq!(bytes_text(None), EMPTY_CELL);
+        assert_eq!(bytes_text(Some(0)), "0 B");
+        assert_eq!(bytes_text(Some(1_023)), "1023 B");
+        assert_eq!(bytes_text(Some(49_357)), "48.2 KB");
+        assert_eq!(bytes_text(Some(1_572_864)), "1.5 MB");
+        assert_eq!(short_hash(None), EMPTY_CELL);
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(short_hash(Some(digest)), "e3b0c442…52b855");
+        // The stored form may carry an algorithm prefix; a short digest is kept
+        // whole rather than shortened into nonsense.
+        assert_eq!(short_hash(Some("sha256:1234")), "1234");
+        assert_eq!(
+            short_hash(Some("sha256:abcdef0123456789")),
+            "abcdef01…456789"
+        );
+    }
+
+    #[test]
+    fn owner_and_category_read_off_the_raw_identifier() {
+        assert_eq!(class_stem("Foo.java"), "Foo");
+        assert_eq!(class_stem("org/springframework/Foo.class"), "Foo");
+        assert_eq!(class_stem("reports\\Bar.txt"), "Bar");
+        assert_eq!(class_stem("README"), "README");
+        assert_eq!(pretty_label("class_parsing"), "Class Parsing");
+        assert_eq!(pretty_label("  source__recovery "), "Source Recovery");
+        assert_eq!(pretty_label(""), "");
+    }
+
+    #[test]
+    fn quality_only_speaks_when_the_engine_scored() {
+        assert_eq!(quality_label(None, Some("D")), None);
+        assert_eq!(
+            quality_label(Some(87.5), Some("B")).as_deref(),
+            Some("87.5 · B")
+        );
+        assert_eq!(quality_label(Some(87.5), Some("")).as_deref(), Some("87.5"));
+        assert_eq!(quality_label(Some(87.44), None).as_deref(), Some("87.4"));
+        assert_eq!(fidelity_percent(None), None);
+        assert_eq!(fidelity_percent(Some(87.5)), Some(88));
+        assert_eq!(fidelity_percent(Some(-4.0)), Some(0));
+        assert_eq!(fidelity_percent(Some(140.0)), Some(100));
+    }
+
+    #[test]
+    fn positions_prefer_a_source_line_over_a_bytecode_offset() {
+        use classveil_application::diagnostics::{DiagnosticLocation, SourceSpan};
+        let span = SourceSpan {
+            start_offset: 100,
+            end_offset: 140,
+            start_line: 7,
+            start_column: 3,
+            end_line: 9,
+            end_column: 1,
+        };
+        let line_and_column = DiagnosticLocation {
+            line: Some(42),
+            column: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(
+            location_text(Some(&line_and_column)).as_deref(),
+            Some("L42:7")
+        );
+        let line_only = DiagnosticLocation {
+            column: None,
+            ..line_and_column
+        };
+        assert_eq!(location_text(Some(&line_only)).as_deref(), Some("L42"));
+        let span_only = DiagnosticLocation {
+            source_span: Some(span),
+            ..Default::default()
+        };
+        assert_eq!(location_text(Some(&span_only)).as_deref(), Some("L7"));
+        let offset_only = DiagnosticLocation {
+            bytecode_offset: Some(31),
+            ..Default::default()
+        };
+        assert_eq!(
+            location_text(Some(&offset_only)).as_deref(),
+            Some("@0x1f"),
+            "a bytecode-only finding is honest about being bytecode-only"
+        );
+        assert_eq!(location_text(None), None);
+        assert_eq!(location_text(Some(&DiagnosticLocation::default())), None);
+    }
+
+    #[test]
+    fn dashboard_buckets_never_merge_into_each_other() {
+        let rows = vec![
+            task(TaskStatus::Running, Some(12), Some(40)),
+            task(TaskStatus::Created, Some(8), None),
+            task(TaskStatus::Cancelling, None, None),
+            task(TaskStatus::CompletedWithWarnings, Some(60), Some(60)),
+            task(TaskStatus::Partial, Some(10), Some(12)),
+        ];
+        let totals = summarize_tasks(&rows);
+        assert_eq!(totals.total, 5);
+        assert_eq!(totals.in_flight, 2);
+        assert_eq!(totals.cancelling, 1);
+        assert_eq!(totals.with_warnings, 1);
+        assert_eq!(totals.partial, 1);
+        assert_eq!(
+            totals.completed, 0,
+            "a warning completion is not a clean one"
+        );
+        assert_eq!(totals.failed, 0, "a partial is not a failure");
+        assert_eq!(totals.units_done, 90);
+        assert_eq!(totals.units_total, 112);
+        assert!(
+            !totals.units_known,
+            "units reported without a denominator make the total unknown (§7.4)"
+        );
+    }
+
+    #[test]
+    fn an_empty_task_list_has_no_missing_denominator() {
+        let totals = summarize_tasks(&[]);
+        assert_eq!(totals.total, 0);
+        assert_eq!(totals.in_flight, 0);
+        assert_eq!(totals.units_done, 0);
+        assert!(totals.units_known);
+    }
+
+    #[test]
+    fn only_pre_terminal_tasks_offer_cancellation() {
+        assert!(task(TaskStatus::Created, None, None).cancellable());
+        assert!(task(TaskStatus::Running, None, None).cancellable());
+        assert!(
+            !task(TaskStatus::Cancelling, None, None).cancellable(),
+            "cancellation already in flight is not a second action"
+        );
+        assert!(!task(TaskStatus::Completed, None, None).cancellable());
+        assert!(!task(TaskStatus::Failed, None, None).cancellable());
+        assert_eq!(
+            task(TaskStatus::CompletedWithWarnings, None, None).status_text(),
+            "CompletedWithWarnings"
+        );
+    }
+
+    #[test]
+    fn artifact_bytes_are_a_floor_when_a_size_is_missing() {
+        let published = ArtifactItem {
+            id: "a-1".into(),
+            artifact_type: "JavaSource".into(),
+            role: "PrimaryOutput".into(),
+            display_name: "Foo.java".into(),
+            status: "Available".into(),
+            size_bytes: Some(49_357),
+            readable: true,
+            format: "Java".into(),
+            content_hash: None,
+            hash_text: EMPTY_CELL.into(),
+            size_text: "48.2 KB".into(),
+            owner: "Foo".into(),
+            created_at: String::new(),
+            published_at: None,
+        };
+        let pending = ArtifactItem {
+            size_bytes: None,
+            readable: false,
+            ..published.clone()
+        };
+        let totals = summarize_artifacts(&[published.clone(), pending]);
+        assert_eq!(totals.total, 2);
+        assert_eq!(totals.available, 1);
+        assert_eq!(totals.unavailable, 1);
+        assert_eq!(totals.bytes, 49_357);
+        assert!(
+            !totals.complete,
+            "an unpublished size keeps the sum a floor"
+        );
+        assert!(summarize_artifacts(&[published]).complete);
+        let empty = summarize_artifacts(&[]);
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.bytes, 0);
+        assert!(empty.complete, "no rows means nothing is missing");
+    }
+
+    #[test]
+    fn the_relation_column_only_names_what_the_finding_knows() {
+        let full = DiagnosticItem {
+            class_id: Some("com.example.Foo".into()),
+            method_id: Some("run()V".into()),
+            ..Default::default()
+        };
+        assert_eq!(full.relation(), "com.example.Foo#run()V");
+        let class_only = DiagnosticItem {
+            method_id: None,
+            ..full.clone()
+        };
+        assert_eq!(class_only.relation(), "com.example.Foo");
+        let method_only = DiagnosticItem {
+            class_id: None,
+            ..full
+        };
+        assert_eq!(method_only.relation(), "#run()V");
+        assert_eq!(DiagnosticItem::default().relation(), "");
+    }
+
+    /// One task row with only the fields the aggregators read.
+    fn task(status: TaskStatus, done: Option<u64>, total: Option<u64>) -> TaskItem {
+        TaskItem {
+            id: "t-1".into(),
+            status,
+            input_id: "i-1".into(),
+            progress: TaskProgress::default(),
+            stage: None,
+            completed_units: done,
+            total_units: total,
+            percentage: None,
+            created_at: String::new(),
+            started_at: None,
+            completed_at: None,
+            elapsed: None,
+        }
     }
 }

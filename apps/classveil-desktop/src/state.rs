@@ -53,6 +53,168 @@ impl Page {
             Page::Settings => "Configuration",
         }
     }
+
+    /// The sidebar entries, in prototype order. `Settings` is deliberately
+    /// absent: the prototype pins it to the sidebar footer, below the divider,
+    /// so it never competes with a workspace page for the same row.
+    pub const NAV: [Page; 8] = [
+        Page::Dashboard,
+        Page::Projects,
+        Page::Inputs,
+        Page::Decompile,
+        Page::Tasks,
+        Page::Results,
+        Page::Artifacts,
+        Page::Diagnostics,
+    ];
+
+    /// The row label the sidebar shows. English domain terms are canonical per
+    /// the design system's voice block (`Dashboard`, `Inputs`, `Artifacts`, …).
+    pub fn nav_label(self) -> &'static str {
+        match self {
+            Page::Dashboard => "Dashboard",
+            Page::Projects => "Projects",
+            Page::Inputs => "Inputs",
+            Page::Decompile => "Decompile",
+            Page::Tasks => "Tasks",
+            Page::Results | Page::SourceViewer => "Results",
+            Page::Artifacts => "Artifacts",
+            Page::Diagnostics => "Diagnostics",
+            Page::Settings => "Settings",
+        }
+    }
+
+    /// The sidebar row a page lights up. The prototype has one `Results`
+    /// entry that owns both the result explorer and the source viewer, so the
+    /// viewer never appears as a second navigation target: it is reached by
+    /// opening a source tab.
+    pub fn nav_owner(self) -> Page {
+        match self {
+            Page::SourceViewer => Page::Results,
+            other => other,
+        }
+    }
+
+    /// The bilingual page heading the prototype renders above the content
+    /// (`工作台概览 Dashboard`): a Chinese phrase plus the canonical English
+    /// term. `title()` stays the plain-English form used in status notices.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Page::Dashboard => "工作台概览 Dashboard",
+            Page::Projects => "项目管理 Projects",
+            Page::Inputs => "输入与清单管理 Inputs",
+            Page::Decompile => "反编译工作流 Decompile Workflow",
+            Page::Tasks => "任务中心 Task Center",
+            Page::Results => "结果浏览器 Result Explorer",
+            Page::SourceViewer => "源码浏览 Java Source Viewer",
+            Page::Artifacts => "产物浏览器 Artifact Browser",
+            Page::Diagnostics => "诊断分析 Diagnostic Viewer",
+            Page::Settings => "应用配置 Settings",
+        }
+    }
+}
+
+/// Sidebar highlighting helpers.
+impl Page {
+    /// True when this entry owns `active` (§4.2).
+    #[must_use]
+    pub fn is_active_for(self, active: Page) -> bool {
+        self == Page::nav_owner(active)
+    }
+}
+
+/// The Task Center's status tabs (`全部 / Running / Completed / Partial / Failed`).
+///
+/// The prototype groups `Partial` with `Failed` in one tab; the filter keeps
+/// them distinguishable in the rows themselves, which is what the "never hide
+/// a partial state" rule requires (§9.3, M4 quality gates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Completed,
+    PartialOrFailed,
+}
+
+impl TaskFilter {
+    /// Tabs in bar order.
+    pub const ALL: [TaskFilter; 4] = [
+        TaskFilter::All,
+        TaskFilter::Running,
+        TaskFilter::Completed,
+        TaskFilter::PartialOrFailed,
+    ];
+
+    /// The tab label, verbatim from the prototype.
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskFilter::All => "全部",
+            TaskFilter::Running => "Running",
+            TaskFilter::Completed => "Completed",
+            TaskFilter::PartialOrFailed => "Partial / Failed",
+        }
+    }
+
+    /// Whether a task status belongs under this tab. An unrecognised status is
+    /// only ever shown by `All` — a filter never claims a state it cannot read
+    /// (§9.3).
+    #[must_use]
+    pub fn matches(self, status: &str) -> bool {
+        match crate::style::normalize_status(status).as_str() {
+            "running" | "queued" | "dispatching" | "created" | "cancelling" => {
+                matches!(self, TaskFilter::All | TaskFilter::Running)
+            }
+            "completed" | "completedwithwarnings" | "completewithwarnings" => {
+                matches!(self, TaskFilter::All | TaskFilter::Completed)
+            }
+            "partial" => matches!(self, TaskFilter::All | TaskFilter::PartialOrFailed),
+            "failed" | "cancelled" | "resourcelimited" | "interrupted" => {
+                matches!(self, TaskFilter::All | TaskFilter::PartialOrFailed)
+            }
+            _ => self == TaskFilter::All,
+        }
+    }
+}
+
+/// The Source Viewer's bottom panel tabs (`Diagnostics / Source Map / Recovery
+/// Details`). A tab is a *view over already-loaded data*, never a new query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Diagnostics,
+    SourceMap,
+    Recovery,
+}
+
+impl BottomTab {
+    /// Tabs in bar order.
+    pub const ALL: [BottomTab; 3] = [
+        BottomTab::Diagnostics,
+        BottomTab::SourceMap,
+        BottomTab::Recovery,
+    ];
+
+    /// The tab label, verbatim from the prototype.
+    pub fn label(self) -> &'static str {
+        match self {
+            BottomTab::Diagnostics => "Diagnostics",
+            BottomTab::SourceMap => "Source Map",
+            BottomTab::Recovery => "Recovery Details",
+        }
+    }
+}
+
+/// Selects a table row, clearing the selection when the same row is pressed
+/// again. Returns `true` when the row ended up selected.
+#[must_use]
+pub fn select_row<T: PartialEq>(slot: &mut Option<T>, value: T) -> bool {
+    if slot.as_ref() == Some(&value) {
+        *slot = None;
+        false
+    } else {
+        *slot = Some(value);
+        true
+    }
 }
 
 /// The presentation status of a page's data (§6.2 `ViewState`).
@@ -119,13 +281,17 @@ pub struct SourceTab {
 
 /// UI theme preference (M6-WF-01, TECH-013 §14.1). Persistence of the choice
 /// is a registered M7 follow-up; within a session it applies immediately.
+///
+/// Light is the default: the prototype is explicitly a *light-first*
+/// engineering workbench (`#FBF9F6` ivory surfaces), and Settings still offers
+/// the dark variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
-    /// egui dark visuals (default).
+    /// Ivory Precision light visuals (default).
     #[default]
-    Dark,
-    /// egui light visuals.
     Light,
+    /// The design system's dark variant.
+    Dark,
 }
 
 /// Client-side severity/code filtering for the Diagnostic Viewer (M6-WF-03,
@@ -387,6 +553,28 @@ pub struct DesktopState {
     pub diag_filters: DiagnosticFilters,
     /// A source jump requested from diagnostics, awaiting its tab (M6-WF-03).
     pub pending_jump: Option<PendingJump>,
+    /// Projects page search text, matched against the project name and id.
+    pub project_query: String,
+    /// Whether the Projects page shows its create form. The prototype opens a
+    /// dialog from the header action; the Desktop reveals the same fields in
+    /// place, so the toggle is page presentation state and nothing else (§5.2).
+    pub project_form_open: bool,
+    /// Task Center status tab (§5.6).
+    pub task_filter: TaskFilter,
+    /// Expanded bottom panel tab of the Source Viewer; `None` means collapsed.
+    pub bottom_tab: Option<BottomTab>,
+    /// Whether the right Inspector column is shown (prototype `属性检查器`).
+    pub inspector_open: bool,
+    /// Whether the Source Tree column is shown.
+    pub tree_open: bool,
+    /// Selected Inputs row (manifest table).
+    pub selected_input: Option<String>,
+    /// Selected Artifacts row.
+    pub selected_artifact: Option<String>,
+    /// Selected Diagnostics row, whose evidence the detail pane shows.
+    pub selected_diagnostic: Option<String>,
+    /// Selected class in the Result Explorer list.
+    pub selected_class: Option<String>,
 }
 
 impl Default for DesktopState {
@@ -401,11 +589,41 @@ impl Default for DesktopState {
             theme: Theme::default(),
             diag_filters: DiagnosticFilters::default(),
             pending_jump: None,
+            project_query: String::new(),
+            project_form_open: false,
+            task_filter: TaskFilter::default(),
+            bottom_tab: None,
+            inspector_open: true,
+            tree_open: true,
+            selected_input: None,
+            selected_artifact: None,
+            selected_diagnostic: None,
+            selected_class: None,
         }
     }
 }
 
 impl DesktopState {
+    /// Whether a project row survives the search box. An empty query shows
+    /// everything; matching is case-insensitive over the name and the id, so a
+    /// user can paste `PRJ-0192` or type `spring` (§5.5).
+    #[must_use]
+    pub fn matches_project(&self, name: &str, id: &str) -> bool {
+        let query = self.project_query.trim().to_lowercase();
+        query.is_empty()
+            || name.to_lowercase().contains(&query)
+            || id.to_lowercase().contains(&query)
+    }
+
+    /// Opens the bottom panel on `tab`, or collapses it when that tab is
+    /// already showing (the prototype's tab bar toggles against its own panel).
+    /// Returns the panel state after the press.
+    pub fn toggle_bottom(&mut self, tab: BottomTab) -> Option<BottomTab> {
+        let opened = self.bottom_tab != Some(tab);
+        self.bottom_tab = opened.then_some(tab);
+        self.bottom_tab
+    }
+
     /// Navigates to a page (§4.2). Returns the newly active page.
     pub fn navigate(&mut self, page: Page) -> Page {
         self.active_page = page;
@@ -734,5 +952,118 @@ mod tests {
         assert_eq!(state.cycle_tab(1).as_deref(), Some("a"));
         state.active_tab = Some("gone".into());
         assert_eq!(state.cycle_tab(-1).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn the_workbench_starts_light_as_the_prototype_does() {
+        assert_eq!(Theme::default(), Theme::Light);
+        assert_eq!(DesktopState::default().theme, Theme::Light);
+        // Both panels the prototype shows by default are open; the bottom
+        // panel only exists once a tab is pressed.
+        let state = DesktopState::default();
+        assert!(state.inspector_open);
+        assert!(state.tree_open);
+        assert_eq!(state.bottom_tab, None);
+    }
+
+    #[test]
+    fn the_sidebar_covers_every_page_once() {
+        // Results owns the source viewer, Settings lives in the footer: the bar
+        // shows eight rows and still reaches all ten pages.
+        assert_eq!(Page::NAV.len(), 8);
+        assert!(!Page::NAV.contains(&Page::Settings));
+        assert!(!Page::NAV.contains(&Page::SourceViewer));
+        assert_eq!(Page::SourceViewer.nav_owner(), Page::Results);
+        assert_eq!(Page::Results.nav_owner(), Page::Results);
+        assert!(Page::Results.is_active_for(Page::SourceViewer));
+        assert!(!Page::Inputs.is_active_for(Page::SourceViewer));
+        for page in Page::ALL {
+            assert!(!page.nav_label().is_empty());
+            // The heading is bilingual: a Chinese phrase and the English term.
+            assert!(
+                page.heading().chars().any(|c| c as u32 >= 0x4E00)
+                    && page.heading().chars().any(|c| c.is_ascii_alphabetic()),
+                "{}: the heading must pair Chinese with the English term",
+                page.title()
+            );
+        }
+        assert_eq!(Page::Dashboard.nav_label(), "Dashboard");
+        assert_eq!(Page::Tasks.nav_label(), "Tasks");
+        assert_eq!(Page::Diagnostics.nav_label(), "Diagnostics");
+    }
+
+    #[test]
+    fn task_tabs_partition_the_real_statuses() {
+        assert_eq!(TaskFilter::ALL.len(), 4);
+        assert!(TaskFilter::Running.matches("Running"));
+        assert!(TaskFilter::Running.matches("Queued"));
+        assert!(TaskFilter::Running.matches("Cancelling"));
+        assert!(!TaskFilter::Running.matches("Completed"));
+        assert!(TaskFilter::Completed.matches("Completed"));
+        assert!(TaskFilter::Completed.matches("CompletedWithWarnings"));
+        // Partial and Failed share a tab but never a label: both are shown.
+        assert!(TaskFilter::PartialOrFailed.matches("Partial"));
+        assert!(TaskFilter::PartialOrFailed.matches("Failed"));
+        assert!(TaskFilter::PartialOrFailed.matches("ResourceLimited"));
+        assert!(!TaskFilter::PartialOrFailed.matches("Running"));
+        // `All` shows everything, including a status the app has never seen.
+        assert!(
+            TaskFilter::All.matches("SomethingNew"),
+            "a new status would hide"
+        );
+        assert!(!TaskFilter::Completed.matches("SomethingNew"));
+        // Separator spelling from the DTO layer agrees.
+        assert!(!TaskFilter::PartialOrFailed.matches("completed_with_warnings"));
+        assert!(TaskFilter::Completed.matches("completed_with_warnings"));
+    }
+
+    #[test]
+    fn the_project_search_matches_name_or_id_and_trims() {
+        let mut state = DesktopState::default();
+        assert!(
+            state.matches_project("spring-core", "PRJ-0192"),
+            "empty shows all"
+        );
+        state.project_query = "  SPRING ".into();
+        assert!(state.matches_project("spring-core-6.1.4", "PRJ-0192"));
+        assert!(!state.matches_project("netty-handler", "PRJ-0189"));
+        state.project_query = "prj-0189".into();
+        assert!(
+            state.matches_project("netty-handler", "PRJ-0189"),
+            "an id is a valid search term"
+        );
+    }
+
+    #[test]
+    fn the_bottom_panel_toggles_against_its_own_tab() {
+        let mut state = DesktopState::default();
+        assert_eq!(
+            state.toggle_bottom(BottomTab::SourceMap),
+            Some(BottomTab::SourceMap)
+        );
+        // A different tab switches the panel instead of collapsing it.
+        assert_eq!(
+            state.toggle_bottom(BottomTab::Diagnostics),
+            Some(BottomTab::Diagnostics)
+        );
+        assert_eq!(state.toggle_bottom(BottomTab::Diagnostics), None);
+        assert_eq!(BottomTab::ALL.len(), 3);
+        for tab in BottomTab::ALL {
+            assert!(!tab.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_second_click_on_the_same_row_clears_the_selection() {
+        let mut picked = None;
+        assert!(select_row(&mut picked, "ART-1"));
+        assert_eq!(picked, Some("ART-1"));
+        assert!(!select_row(&mut picked, "ART-1"), "same row deselects");
+        assert_eq!(picked, None);
+        assert!(
+            select_row(&mut picked, "ART-2"),
+            "another row takes the slot"
+        );
+        assert_eq!(picked, Some("ART-2"));
     }
 }

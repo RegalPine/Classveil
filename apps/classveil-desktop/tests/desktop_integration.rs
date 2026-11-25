@@ -772,6 +772,7 @@ fn dt026_diagnostics_filter_and_anchor_flow() {
         task_id: None,
         class_id: None,
         method_id: None,
+        ..Default::default()
     };
     assert!(view::diagnostic_markers(&[loose], &outlines).is_empty());
 }
