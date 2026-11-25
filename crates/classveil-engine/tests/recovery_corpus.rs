@@ -589,6 +589,33 @@ fn truth_boolean_values_are_spelled_as_booleans() {
     );
 }
 
+/// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
+/// package is the slash-delimited one - never the enclosing class.
+///
+/// `split_binary_name` treated `$` as a package separator, so
+/// `TruthTypeShapes$State` was reported as package `TruthTypeShapes` with simple
+/// name `State`, and the emitted unit began with `package TruthTypeShapes;` - a
+/// package that does not exist, for a class in the default package. Class
+/// literals and descriptor-derived variable types also printed the raw binary
+/// name. Only the slashes delimit a package (JVMS 4.2.1, 4.7).
+#[test]
+fn truth_member_types_are_spelled_in_source_form() {
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        !shapes.contains("TruthTypeShapes$State"),
+        "a JVM binary name leaked into recovered source:\n{shapes}"
+    );
+    assert!(
+        shapes.contains("TruthTypeShapes.State.class"),
+        "the class literal must use the source name:\n{shapes}"
+    );
+    let state = truth_sources("TruthTypeShapes$State");
+    assert!(
+        !state.contains("package TruthTypeShapes;"),
+        "the enclosing class must not be reported as a package:\n{state}"
+    );
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

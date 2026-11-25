@@ -29,6 +29,7 @@ use super::model::provenance::{
     SemanticConfidence, SemanticOrigin, SemanticUncertainty, SourceOrigin,
 };
 use super::model::semantics::{JavaScopeSemantic, ScopeKind};
+use super::model::source_type_name;
 use super::model::types::{JavaTypeRef, TypeOrigin, TypeResolutionStatus};
 use super::statement::StatementRecoveryResult;
 use super::{
@@ -1247,7 +1248,12 @@ fn base_name(base: BaseType) -> &'static str {
 }
 
 fn simple_name(binary: &str) -> String {
-    binary.rsplit('/').next().unwrap_or(binary).to_string()
+    // A descriptor gives the JVM binary name; the last slash-delimited segment
+    // of a member type still carries its `$`. Source writes `Outer.Inner`, so the
+    // identifier-form `$` is converted back, while javac's local/anonymous
+    // encodings (`Outer$1`) are left untouched rather than invented (§4.4).
+    let tail = binary.rsplit('/').next().unwrap_or(binary);
+    source_type_name(tail)
 }
 
 #[cfg(test)]

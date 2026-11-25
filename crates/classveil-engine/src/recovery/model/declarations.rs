@@ -38,18 +38,49 @@ const ACC_PROTECTED: u16 = field_flags::PROTECTED;
 /// (JRX-M4-002 §4.4).
 pub fn split_binary_name(binary: &str) -> (Option<String>, String) {
     let dotted = binary.replace('/', ".");
-    match dotted.rfind(['.', '$']) {
-        Some(index) => {
-            let simple = dotted[index + 1..].to_string();
-            let prefix = dotted[..index].to_string();
-            if prefix.is_empty() {
-                (None, simple)
-            } else {
-                (Some(prefix), simple)
-            }
-        }
+    // A `$` introduces a member, local or anonymous type, never a package: only
+    // the slashes delimit one (JVMS 4.7, 4.2.1). Treating `$` as a separator
+    // turned `Outer$Inner` into a package named `Outer`, so the recovered source
+    // declared the member type in a package that does not exist.
+    let (package, tail) = match dotted.rfind('.') {
+        Some(index) => (
+            Some(dotted[..index].to_string()),
+            dotted[index + 1..].to_string(),
+        ),
         None => (None, dotted),
+    };
+    let simple = match tail.rfind('$') {
+        Some(index) => tail[index + 1..].to_string(),
+        None => tail,
+    };
+    match package {
+        Some(name) if !name.is_empty() => (Some(name), simple),
+        _ => (None, simple),
     }
+}
+
+/// The source-level spelling of a binary class name.
+///
+/// A member type is written `Outer.Inner` in Java, so each `$` that begins an
+/// identifier is turned back into a dot. A `$` followed by a digit is javac's
+/// encoding of a local or anonymous class (`Outer$1Foo`, `Outer$1`), which has no
+/// source spelling to recover, so it is left alone rather than fabricated
+/// (JLS 6.7, JVMS 4.2.1).
+pub fn source_type_name(binary: &str) -> String {
+    let mut out = String::with_capacity(binary.len());
+    let mut chars = binary.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$'
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_alphabetic() || *next == '_')
+        {
+            out.push('.');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Converts an internal name (`java/lang/String`) to a binary name.
@@ -963,12 +994,23 @@ mod tests {
 
     #[test]
     fn binary_names_split_package_and_simple_names() {
+        // The package is the slash-delimited prefix; `Map` is an enclosing type,
+        // not part of any package name.
         assert_eq!(
             split_binary_name("java/util/Map$Entry"),
-            (Some("java.util.Map".into()), "Entry".into())
+            (Some("java.util".into()), "Entry".into())
         );
         assert_eq!(split_binary_name("Foo"), (None, "Foo".into()));
+        // A member type in the default package has no package at all.
+        assert_eq!(
+            split_binary_name("TruthTypeShapes$State"),
+            (None, "State".into())
+        );
         assert_eq!(binary_name_of("java/lang/String"), "java.lang.String");
+        assert_eq!(source_type_name("Outer$Inner"), "Outer.Inner");
+        // javac's local/anonymous encodings have no source spelling.
+        assert_eq!(source_type_name("Outer$1Foo"), "Outer$1Foo");
+        assert_eq!(source_type_name("Outer$1"), "Outer$1");
     }
 
     #[test]

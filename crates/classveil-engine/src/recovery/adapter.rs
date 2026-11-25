@@ -51,7 +51,7 @@ use super::model::declarations::{
     AnnotationVisibility, DeclarationKind, JavaAnnotationElement, JavaAnnotationSemantic,
     JavaClassKind, JavaClassSemantic, JavaFieldSemantic, JavaMethodKind, JavaMethodSemantic,
     JavaModifier, JavaModifierSet, JavaParameterSemantic, SignatureFacts, binary_name_of,
-    classify_class, split_binary_name,
+    classify_class, source_type_name, split_binary_name,
 };
 use super::model::identity::{JavaDeclarationId, JavaTypeId, SemanticIdBuilder};
 use super::model::provenance::{
@@ -1910,11 +1910,12 @@ pub fn constant_semantic(
             JavaConstantSemantic::String(pool.utf8(*string_index).unwrap_or_default().to_string())
         }
         ConstantPoolEntry::Class { name_index } => match pool.utf8(*name_index) {
-            Some(name) => JavaTypeRef::raw_fallback(binary_name_of(name))
-                .display_name
-                .map_or(JavaConstantSemantic::Unknown, |name| {
-                    JavaConstantSemantic::Class(JavaTypeRef::raw_fallback(name))
-                }),
+            // The pool carries the JVM binary name; a class literal is written
+            // with the source name, so a member type reads `Outer.Inner.class`
+            // rather than `Outer$Inner.class` (§5.4, JLS 15.8.2).
+            Some(name) => JavaConstantSemantic::Class(JavaTypeRef::raw_fallback(source_type_name(
+                &binary_name_of(name),
+            ))),
             None => JavaConstantSemantic::Unknown,
         },
         // Everything else is not a value: a descriptor, a reference or
