@@ -505,6 +505,14 @@ pub struct TypeDeclarationPayload {
     pub interfaces: Vec<AstNodeId>,
     /// 类型参数。
     pub type_parameters: Vec<AstNodeId>,
+    /// Formal type parameters with their bounds, in source spelling
+    /// (`T extends Comparable<T>`), recovered from the `Signature` attribute.
+    ///
+    /// Kept as text because a bounded formal is not a type reference: rendering
+    /// it through the type nodes would drop the bound, and `<T>` for a declared
+    /// `<T extends Comparable<T>>` turns a body that calls `compareTo` into a
+    /// compile error (JLS 8.1.4, JVMS 4.7.9.1).
+    pub formal_type_parameters: Vec<String>,
     /// 成员（字段 + 方法，声明序）。
     pub members: Vec<AstNodeId>,
     /// 嵌套类型。
@@ -545,6 +553,9 @@ pub struct MethodPayload {
     pub parameters: Vec<AstNodeId>,
     /// throws。
     pub thrown: Vec<AstNodeId>,
+    /// Formal type parameters with bounds, from the `Signature` attribute
+    /// (JLS 4.14.4, JVMS 4.7.9.1); empty when the method declares none.
+    pub formal_type_parameters: Vec<String>,
     /// 修饰符。
     pub modifiers: JavaModifierSet,
     /// 方法体（None = 抽象/native 或未恢复）。
@@ -1521,6 +1532,11 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         superclass,
         interfaces,
         type_parameters: Vec::new(),
+        formal_type_parameters: class
+            .signature
+            .as_ref()
+            .and_then(|facts| super::model::formal_type_parameter_display(&facts.text))
+            .unwrap_or_default(),
         members,
         nested_types: Vec::new(),
         annotations: Vec::new(),
@@ -1643,7 +1659,19 @@ fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId) -> bool 
 
 /// A3/A5：字段。
 fn build_field(builder: &mut Builder, field: &super::model::JavaFieldSemantic) -> AstNodeId {
-    let declared_type = build_type_ref(builder, &field.field_type);
+    // The `Signature` attribute is the only place a field's type arguments
+    // survive: the descriptor erases them, so `AtomicReference<State>` and
+    // `AtomicReference` are the same descriptor. When a signature is present and
+    // parses completely it is the declared type; otherwise the erased one is kept,
+    // never a guessed generic (§4.6, JRX-M4-002 §5.5).
+    let generic = field
+        .signature
+        .as_ref()
+        .and_then(|facts| super::model::signature_display(&facts.text));
+    let declared_type = match generic {
+        Some(display) => build_type_ref(builder, &JavaTypeRef::raw_fallback(display)),
+        None => build_type_ref(builder, &field.field_type),
+    };
     let initializer = field
         .initializer
         .as_ref()
@@ -1740,6 +1768,11 @@ fn build_method(
             .iter()
             .map(|ty| build_type_ref(builder, ty))
             .collect(),
+        formal_type_parameters: method
+            .signature
+            .as_ref()
+            .and_then(|facts| super::model::formal_type_parameter_display(&facts.text))
+            .unwrap_or_default(),
         modifiers: method.modifiers.clone(),
         body,
         is_varargs: method.is_varargs,
@@ -2715,6 +2748,7 @@ mod tests {
         let leaf = AstNodeKind::EmptyStatement;
         assert!(referenced_children(&leaf).is_empty());
         let method = AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "m".to_string(),
             method_id: JavaMethodId::build("method", &["Test", "m", "()V"]),
             return_type: None,

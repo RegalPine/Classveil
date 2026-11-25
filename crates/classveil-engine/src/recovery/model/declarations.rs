@@ -83,6 +83,266 @@ pub fn source_type_name(binary: &str) -> String {
     out
 }
 
+/// Renders a JVMS 4.7.9.1 field type signature as the Java type the source
+/// wrote, or `None` when anything in it fails to parse.
+///
+/// The erased descriptor drops type arguments, so `AtomicReference<State>` is
+/// only recoverable from the `Signature` attribute. A signature that does not
+/// parse completely yields `None` and the caller keeps the erased type: printing
+/// a partial generic would be a guess (§4.6, §5.5).
+pub fn signature_display(text: &str) -> Option<String> {
+    let mut cursor = SignatureCursor::new(text);
+    let rendered = cursor.type_signature()?;
+    if cursor.exhausted() {
+        Some(rendered)
+    } else {
+        None
+    }
+}
+
+/// Renders the leading formal type parameter header of a JVMS 4.7.9.1 signature
+/// as the source spelling of each declared parameter, bounds included.
+///
+/// `<T:Ljava/lang/Comparable<TT;>;>` becomes `T extends Comparable<T>`. The bounds
+/// matter: emitting `<T>` for a declared `<T extends Comparable<T>>` would turn a
+/// body that calls `compareTo` into a compile error, so a header that fails to
+/// parse yields `None` and the caller emits no type parameter list at all
+/// (§4.6, JLS 8.1.4).
+///
+/// Whatever follows the header is not read: a method signature continues with its
+/// parameter and return signatures, a class signature with its superclass and
+/// superinterface signatures (JVMS 4.7.9.1).
+pub fn formal_type_parameter_display(text: &str) -> Option<Vec<String>> {
+    let mut cursor = SignatureCursor::new(text);
+    if cursor.take() != Some('<') {
+        return None;
+    }
+    let mut names = Vec::new();
+    loop {
+        match cursor.peek()? {
+            '>' => {
+                cursor.index += 1;
+                return (!names.is_empty()).then_some(names);
+            }
+            _ => names.push(cursor.formal_parameter()?),
+        }
+    }
+}
+
+/// Position over a signature text.
+struct SignatureCursor {
+    chars: Vec<char>,
+    index: usize,
+}
+
+impl SignatureCursor {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            index: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.index).copied()
+    }
+
+    fn take(&mut self) -> Option<char> {
+        let ch = self.peek();
+        if ch.is_some() {
+            self.index += 1;
+        }
+        ch
+    }
+
+    fn exhausted(&self) -> bool {
+        self.index >= self.chars.len()
+    }
+
+    fn identifier(&mut self) -> Option<String> {
+        let start = self.index;
+        while self
+            .peek()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+        {
+            self.index += 1;
+        }
+        if self.index == start {
+            return None;
+        }
+        let raw: String = self.chars[start..self.index].iter().collect();
+        // A `$` between identifiers is the binary encoding of a member type;
+        // source writes the dot form (§4.4, JLS 6.7).
+        Some(source_type_name(&raw))
+    }
+
+    /// `FormalTypeParameter := Identifier ClassBound? InterfaceBound*`
+    ///
+    /// The first `:` introduces the class bound (empty for `<T extends I1 & I2>`
+    /// style intersections) and every later one an interface bound (JVMS 4.7.9.1).
+    fn formal_parameter(&mut self) -> Option<String> {
+        let name = self.identifier()?;
+        let mut bounds: Vec<String> = Vec::new();
+        let mut class_position = true;
+        while self.peek() == Some(':') {
+            self.index += 1;
+            // An empty bound is legal: `TT::Ljava/lang/Runnable;` declares only an
+            // interface bound, so a `:` may introduce nothing (JVMS 4.7.9.1).
+            if self.starts_type_signature() {
+                let bound = self.type_signature()?;
+                // javac writes `:Ljava/lang/Object;` for a formal the source left
+                // unbounded, and Object is also the implicit first bound of an
+                // intersection (JLS 8.1.4). Repeating it would claim the author
+                // typed `extends Object`, so it is dropped in the class position.
+                if !(class_position && bound == "Object") {
+                    bounds.push(bound);
+                }
+            }
+            class_position = false;
+        }
+        if bounds.is_empty() {
+            return Some(name);
+        }
+        // Java joins a class bound and interface bounds with `&` (JLS 8.1.4).
+        Some(format!("{name} extends {}", bounds.join(" & ")))
+    }
+
+    /// Whether the next character can begin a type signature.
+    fn starts_type_signature(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some('T')
+                | Some('L')
+                | Some('[')
+                | Some('*')
+                | Some('+')
+                | Some('-')
+                | Some('I')
+                | Some('B')
+                | Some('C')
+                | Some('D')
+                | Some('F')
+                | Some('J')
+                | Some('S')
+                | Some('Z')
+                | Some('V')
+        )
+    }
+    /// `TypeSignature := ClassTypeSignature | BaseType
+    ///                | TypeVariableSignature | ArrayTypeSignature`
+    fn type_signature(&mut self) -> Option<String> {
+        match self.peek()? {
+            'L' => {
+                self.index += 1;
+                self.class_type()
+            }
+            'T' => {
+                self.index += 1;
+                let name = self.identifier()?;
+                if self.take() != Some(';') {
+                    return None;
+                }
+                Some(name)
+            }
+            '[' => {
+                self.index += 1;
+                let inner = self.type_signature()?;
+                Some(format!("{inner}[]"))
+            }
+            base => {
+                let primitive = primitive_from_descriptor_char(base)?;
+                self.index += 1;
+                Some(primitive.name().to_string())
+            }
+        }
+    }
+
+    /// The part after `L`: package segments, then nested class segments with
+    /// optional type arguments, closed by `;`.
+    ///
+    /// Package segments are dropped rather than joined: recovered source names a
+    /// type by its simple name, because import reconstruction is out of scope, and
+    /// the erased descriptor path already renders `AtomicReference`. A `.` between
+    /// segments is a nested type and is kept, since that is how the source wrote it
+    /// (§4.4, JLS 6.7).
+    fn class_type(&mut self) -> Option<String> {
+        let mut rendered = String::new();
+        loop {
+            let name = self.identifier()?;
+            if self.peek() == Some('/') {
+                // Still inside the package: nothing collected so far belongs to
+                // the rendered name.
+                self.index += 1;
+                rendered.clear();
+                continue;
+            }
+            if !rendered.is_empty() {
+                rendered.push('.');
+            }
+            rendered.push_str(&name);
+            if self.peek() == Some('<') {
+                let args = self.type_arguments()?;
+                rendered.push('<');
+                rendered.push_str(&args);
+                rendered.push('>');
+            }
+            match self.peek()? {
+                ';' => {
+                    self.index += 1;
+                    return Some(rendered);
+                }
+                '.' => self.index += 1,
+                _ => return None,
+            }
+        }
+    }
+
+    /// `TypeArguments := < TypeArgument+ >`
+    ///
+    /// The arguments are adjacent, not comma separated (JVMS 4.7.9.1): `Map<K,V>`
+    /// is `Ljava/util/Map<TK;TV;>;`. The comma belongs to Java source, not to the
+    /// signature grammar.
+    fn type_arguments(&mut self) -> Option<String> {
+        if self.take() != Some('<') {
+            return None;
+        }
+        let mut args = Vec::new();
+        loop {
+            match self.peek()? {
+                '>' => {
+                    self.index += 1;
+                    if args.is_empty() {
+                        return None;
+                    }
+                    return Some(args.join(", "));
+                }
+                _ => args.push(self.type_argument()?),
+            }
+        }
+    }
+
+    /// `TypeArgument := TypeSignature | WildcardIndicator TypeSignature | *`
+    fn type_argument(&mut self) -> Option<String> {
+        match self.peek()? {
+            '*' => {
+                self.index += 1;
+                Some("?".to_string())
+            }
+            '+' => {
+                self.index += 1;
+                let bound = self.type_signature()?;
+                Some(format!("? extends {bound}"))
+            }
+            '-' => {
+                self.index += 1;
+                let bound = self.type_signature()?;
+                Some(format!("? super {bound}"))
+            }
+            _ => self.type_signature(),
+        }
+    }
+}
+
 /// Converts an internal name (`java/lang/String`) to a binary name.
 pub fn binary_name_of(internal: &str) -> String {
     internal.replace('/', ".")
@@ -1019,6 +1279,69 @@ mod tests {
         // javac's local/anonymous encodings have no source spelling.
         assert_eq!(source_type_name("Outer$1Foo"), "Outer$1Foo");
         assert_eq!(source_type_name("Outer$1"), "Outer$1");
+    }
+
+    #[test]
+    fn formal_type_parameter_headers_keep_their_bounds() {
+        assert_eq!(
+            formal_type_parameter_display("<T:Ljava/lang/Comparable<TT;>;>"),
+            Some(vec!["T extends Comparable<T>".to_string()])
+        );
+        // An unbounded formal keeps only its name.
+        assert_eq!(
+            formal_type_parameter_display("<V:Ljava/lang/Object;>"),
+            Some(vec!["V".to_string()])
+        );
+        // A method signature continues past the header, and a class signature may
+        // carry a superclass signature: only the leading header is read.
+        assert_eq!(
+            formal_type_parameter_display("<V:Ljava/lang/Object;>(Ljava/util/List<TV;>;TV;)TV;"),
+            Some(vec!["V".to_string()])
+        );
+        // Two formals, the second with an interface bound.
+        assert_eq!(
+            formal_type_parameter_display("<K:Ljava/lang/Object;V:Ljava/lang/Comparable;>"),
+            Some(vec!["K".to_string(), "V extends Comparable".to_string()])
+        );
+        assert_eq!(formal_type_parameter_display("Ljava/lang/String;"), None);
+        assert_eq!(formal_type_parameter_display("<>"), None);
+    }
+
+    #[test]
+    fn signature_display_recovers_generic_types() {
+        // The erased descriptor of this field is AtomicReference; only the
+        // signature carries the type argument.
+        assert_eq!(
+            signature_display("Ljava/util/concurrent/atomic/AtomicReference<Lio/x/State;>;"),
+            Some("AtomicReference<State>".to_string())
+        );
+        assert_eq!(
+            signature_display("Ljava/util/List<+Ljava/lang/CharSequence;>;"),
+            Some("List<? extends CharSequence>".to_string())
+        );
+        assert_eq!(
+            signature_display("Ljava/util/Map<Ljava/lang/String;*>;"),
+            Some("Map<String, ?>".to_string())
+        );
+        // Two class arguments, adjacent with no separator as the grammar requires.
+        assert_eq!(
+            signature_display("Ljava/util/Map<TK;TV;>;"),
+            Some("Map<K, V>".to_string())
+        );
+        assert_eq!(
+            signature_display("[Ljava/util/List<TT;>;"),
+            Some("List<T>[]".to_string())
+        );
+        // A nested type keeps its qualifying outer name.
+        assert_eq!(
+            signature_display("Ljava/util/Map<TOuter$Inner;>;"),
+            Some("Map<Outer.Inner>".to_string())
+        );
+        assert_eq!(signature_display("I"), Some("int".to_string()));
+        // A truncated or malformed signature must not produce a partial type.
+        assert_eq!(signature_display("Ljava/util/List<T"), None);
+        assert_eq!(signature_display("Ljava/util/List<;>"), None);
+        assert_eq!(signature_display(""), None);
     }
 
     #[test]

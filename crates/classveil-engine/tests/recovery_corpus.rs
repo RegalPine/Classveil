@@ -660,6 +660,35 @@ fn truth_enum_renders_as_an_enum() {
     }
 }
 
+/// Phase 5c ratchet: generic declarations survive erasure.
+///
+/// The descriptor of `AtomicReference<State> state` is
+/// `Ljava/util/concurrent/atomic/AtomicReference;` - the type argument exists
+/// only in the `Signature` attribute - and ACC_VARARGS marks a `T...` formal that
+/// the descriptor shows only as an array. Neither was read: fields lost their
+/// arguments, a varargs parameter rendered as `String[]`, and a generic class or
+/// method printed no type parameter list at all, which turns a body that uses a
+/// bound into a compile error (§4.6, §5.5, JLS 8.1.4, 8.4.1, 8.9.9).
+#[test]
+fn truth_generics_survive_erasure() {
+    let source = truth_sources("TruthTypeShapes");
+    for expected in [
+        "public class TruthTypeShapes<T extends Comparable<T>> {",
+        "private final List<String> notes;",
+        "String... rest",
+        "public static <V> Object pickFirst(",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("String[] rest"),
+        "a varargs formal still rendered as an array:\n{source}"
+    );
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

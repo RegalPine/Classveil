@@ -450,6 +450,14 @@ impl<'a> Generator<'a> {
             }
             JavaClassKind::Class => format!("class {}", decl.name),
         };
+        // A generic type declares its formals between the name and the head
+        // (JLS 8.1.4); without them a body that uses a bound cannot compile.
+        let formals = if decl.formal_type_parameters.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", decl.formal_type_parameters.join(", "))
+        };
+        let head = format!("{head}{formals}");
         let mut extends = String::new();
         if let Some(super_id) = decl.superclass {
             let text = self.render_type_inline(super_id);
@@ -541,11 +549,21 @@ impl<'a> Generator<'a> {
     fn render_method(&mut self, id: AstNodeId, method: &MethodPayload, is_constructor: bool) {
         let start = self.writer.begin();
         self.render_annotations(&method.annotations);
-        let params: Vec<String> = method
+        let mut params: Vec<String> = method
             .parameters
             .iter()
             .map(|p| self.render_parameter(*p))
             .collect();
+        // ACC_VARARGS (JVMS table 4.6-A) is set only where the source wrote
+        // `T...`; the compiled form is an array parameter, and it is always the
+        // last one (JLS 8.4.1, 8.9.9). Without this the recovered signature says
+        // `LeafBuilder[]` and reads as an array parameter the author never wrote.
+        if method.is_varargs
+            && let Some(last) = params.last_mut()
+            && let Some(at) = last.rfind("[]")
+        {
+            last.replace_range(at..at + 2, "...");
+        }
         let throws = if method.thrown.is_empty() {
             String::new()
         } else {
@@ -568,9 +586,17 @@ impl<'a> Generator<'a> {
                 .return_type
                 .map(|t| self.render_type_inline(t))
                 .unwrap_or_else(|| "void".to_string());
+            // A generic method declares its formals ahead of the result type
+            // (JLS 8.4.4), e.g. `<V> V pickFirst(List<V>, V)`.
+            let formals = if method.formal_type_parameters.is_empty() {
+                String::new()
+            } else {
+                format!("<{}> ", method.formal_type_parameters.join(", "))
+            };
             format!(
-                "{}{} {}({}){throws}",
+                "{}{}{} {}({}){throws}",
                 format_modifiers(&method.modifiers),
+                formals,
                 ret,
                 method.name,
                 params.join(", ")
@@ -1491,6 +1517,7 @@ mod tests {
             node(
                 3,
                 AstNodeKind::Method(MethodPayload {
+                    formal_type_parameters: Vec::new(),
                     name: "bar".to_string(),
                     method_id,
                     return_type: Some(AstNodeId(5)),
@@ -1505,6 +1532,7 @@ mod tests {
             node(
                 4,
                 AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+                    formal_type_parameters: Vec::new(),
                     enum_constants: Vec::new(),
                     name: "Foo".to_string(),
                     binary_name: "Foo".to_string(),
@@ -1954,6 +1982,7 @@ mod tests {
             return_value,
         ]));
         let method = arena.add(AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "all".to_string(),
             method_id: method_id.clone(),
             return_type: Some(int_array),
@@ -1966,6 +1995,7 @@ mod tests {
         }));
         let ctor_body = arena.add(AstNodeKind::Block(vec![void_return]));
         let ctor = arena.add(AstNodeKind::Constructor(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "<init>".to_string(),
             method_id,
             return_type: None,
@@ -1986,6 +2016,7 @@ mod tests {
             annotations: vec![named],
         }));
         let act = arena.add(AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "act".to_string(),
             method_id: crate::recovery::model::JavaMethodId::build(
                 "method",
@@ -2000,6 +2031,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let walkable = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Walk".to_string(),
             binary_name: "Foo$Walk".to_string(),
@@ -2013,6 +2045,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let season = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Season".to_string(),
             binary_name: "Foo$Season".to_string(),
@@ -2026,6 +2059,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let shaped = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Shaped".to_string(),
             binary_name: "Foo$Shaped".to_string(),
@@ -2039,6 +2073,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let class_decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Foo".to_string(),
             binary_name: "Foo".to_string(),
@@ -2164,6 +2199,7 @@ mod tests {
         let method_id =
             crate::recovery::model::JavaMethodId::build("method", &["Bar", "odd", "()V"]);
         let method = arena.add(AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "odd".to_string(),
             method_id: method_id.clone(),
             return_type: None,
@@ -2175,6 +2211,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Bar".to_string(),
             binary_name: "Bar".to_string(),
@@ -2252,6 +2289,7 @@ mod tests {
         let method_id =
             crate::recovery::model::JavaMethodId::build("method", &["Baz", "odd", "()V"]);
         let method = arena.add(AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "odd".to_string(),
             method_id: method_id.clone(),
             return_type: None,
@@ -2263,6 +2301,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let lost_block_method = arena.add(AstNodeKind::Method(MethodPayload {
+            formal_type_parameters: Vec::new(),
             name: "lost".to_string(),
             method_id: crate::recovery::model::JavaMethodId::build(
                 "method",
@@ -2277,6 +2316,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            formal_type_parameters: Vec::new(),
             enum_constants: Vec::new(),
             name: "Baz".to_string(),
             binary_name: "Baz".to_string(),
