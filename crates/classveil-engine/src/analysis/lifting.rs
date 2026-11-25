@@ -1572,11 +1572,25 @@ fn element_type_of(array: &VerificationType) -> VerificationType {
     VerificationType::Top
 }
 
-/// Element type for `*aload` given the array value's type. iaload..saload
-/// are fixed primitive categories; aaload reads the component type.
+/// Element type for `*aload` given the array value's type.
+///
+/// The spelling follows JVMS 6.5 and the opcode table in
+/// `classfile::bytecode::opcode`: 0x2E iaload, 0x2F laload, 0x30 faload,
+/// 0x31 daload, 0x32 aaload, 0x33 baload, 0x34 caload, 0x35 saload. Getting
+/// this off by one is not a cosmetic slip: `laload` typed as `int` leaves the
+/// stack wanting a long at `lreturn`, the block then fails to lift, and every
+/// method that reads from a `long`/`float`/`double`/reference array loses its
+/// whole body (§15).
 fn loaded_element_type(opcode: u8, array_type: &VerificationType) -> VerificationType {
     match opcode {
-        0x2e => {
+        // iaload produces int, and baload/caload/saload produce int as well
+        // (JVMS 6.5: the component is sign- or zero-extended to int).
+        0x2e | 0x33 | 0x34 | 0x35 => VerificationType::Integer,
+        0x2f => VerificationType::Long,
+        0x30 => VerificationType::Float,
+        0x31 => VerificationType::Double,
+        // aaload is the only one whose type comes from the array.
+        0x32 => {
             let component = element_type_of(array_type);
             if component == VerificationType::Top {
                 VerificationType::object("java/lang/Object")
@@ -1584,10 +1598,6 @@ fn loaded_element_type(opcode: u8, array_type: &VerificationType) -> Verificatio
                 component
             }
         }
-        0x2f | 0x33 | 0x34 | 0x35 => VerificationType::Integer,
-        0x30 => VerificationType::Long,
-        0x31 => VerificationType::Float,
-        0x32 => VerificationType::Double,
         _ => VerificationType::Top,
     }
 }
@@ -2043,8 +2053,13 @@ mod tests {
     fn array_load_store_and_length() {
         // 0 aload_0; 1 iload_1; 2 iaload; 3 istore_2; 4 aload_0;
         // 5 arraylength (0xBE); 6 ireturn
+        //
+        // The load byte is 0x2E: `iaload`. It previously read 0x2F, which is
+        // `laload`, and the off-by-one in `loaded_element_type` typed that as an
+        // int - so the two mistakes cancelled and the fixture passed while
+        // claiming something false about the JVM (§15, JVMS 6.5).
         let fixture = Fixture {
-            code: vec![0x2A, 0x1B, 0x2F, 0x3D, 0x2A, 0xBE, 0xAC],
+            code: vec![0x2A, 0x1B, 0x2E, 0x3D, 0x2A, 0xBE, 0xAC],
             descriptor: "([II)I".to_string(),
             ..Fixture::default()
         };

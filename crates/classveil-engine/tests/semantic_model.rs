@@ -1265,11 +1265,17 @@ fn each_integrity_rule_detects_its_own_violation() {
                     .iter()
                     .position(|method| method.parameters.len() > 1)
                     .expect("the corpus class has a method with two parameters");
+                // Two extras, not one: §5.2 accepts `declared + 1` on an
+                // instance method to account for the implicit receiver, so a
+                // single injected parameter is a legal count and the rule
+                // correctly stays silent.
                 let method = &mut model.class.methods[index];
-                let mut clone = method.parameters[0].clone();
-                clone.declaration_id = decl("decl:injected:extra");
-                clone.position = 99;
-                method.parameters.push(clone);
+                for slot in ["first", "second"] {
+                    let mut clone = method.parameters[0].clone();
+                    clone.declaration_id = decl(&format!("decl:injected:{slot}"));
+                    clone.position = 99;
+                    method.parameters.push(clone);
+                }
             }),
         ),
     ];

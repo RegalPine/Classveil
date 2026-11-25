@@ -470,6 +470,7 @@ fn truth_locals_are_declared_with_name_and_type() {
         "TruthConditionValues",
         "TruthCallSite",
         "TruthTypeShapes",
+        "TruthArrays",
     ] {
         let source = truth_sources(class);
         assert!(
@@ -477,6 +478,34 @@ fn truth_locals_are_declared_with_name_and_type() {
             "{class}: a variable identity leaked into the source:\n{source}"
         );
     }
+}
+
+/// Loading an element of a `long`/`float`/`double`/reference array must keep its
+/// method body.
+///
+/// `loaded_element_type` listed the `*aload` family one opcode off: `laload`
+/// reported an int, `faload` a long, `daload` a float and `aaload` a double. The
+/// following `lreturn`/`freturn`/`dreturn`/`areturn` then popped a type the stack
+/// did not have, the block failed to lift, and the entire method collapsed to one
+/// `unknown statement` with no diagnostic saying why (§15, JVMS 6.5).
+#[test]
+fn truth_array_element_loads_keep_their_bodies() {
+    let source = truth_sources("TruthArrays");
+    for expected in [
+        "return values[0];",
+        "return this.counters[0] + this.counters[1];",
+        "return this.names[0];",
+        "values[0] = update;",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("classveil:"),
+        "an array element load still lost its body:\n{source}"
+    );
 }
 
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
