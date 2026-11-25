@@ -1122,16 +1122,21 @@ impl<'a> StatementRun<'a> {
                 // JRX-M3-006 §15: an unlifted block has no trustworthy
                 // operation list. One Unknown statement records it (§7.1),
                 // the block is marked abandoned, and no semantics are
-                // fabricated for the rest (§4.3 rule 2).
+                // fabricated for the rest (§4.3 rule 2). M3 already said why
+                // it stopped; repeating that is the difference between a
+                // placeholder naming a missing capability and one naming a
+                // missing block.
                 built.abandoned.push(*id);
                 let offset = self.block_start(*id);
+                let reason = self.lifting_refusal(*id);
                 self.push_unknown_candidate(
                     *id,
                     offset,
                     &mut built,
                     &format!(
-                        "the basic block at offset {offset} was not lifted into IR, so none of its \
-                     operations could become a statement (JRX-M3-006 §15)"
+                        "the basic block at offset {offset} was not lifted into IR \
+                         ({reason}), so none of its operations could become a \
+                         statement (JRX-M3-006 §15)"
                     ),
                 );
                 continue;
@@ -1216,6 +1221,18 @@ impl<'a> StatementRun<'a> {
         self.ir
             .block(id)
             .is_some_and(|block| matches!(block.lifted, Lifted::Lifted))
+    }
+
+    /// M3's own explanation for stopping in this block, verbatim (§4.3 rule 2
+    /// keeps the refusal, and a reader of the output cannot consult the IR).
+    fn lifting_refusal(&self, id: BasicBlockId) -> String {
+        self.ir
+            .block(id)
+            .map(|block| match &block.lifted {
+                Lifted::Unsupported { reason } => reason.clone(),
+                Lifted::Lifted => "every instruction lifted".to_string(),
+            })
+            .unwrap_or_else(|| "the block is absent from the IR".to_string())
     }
 
     /// §15, §7.1: the monitor and handler-parameter operations are
