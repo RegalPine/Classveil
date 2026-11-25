@@ -13,15 +13,16 @@
 //! 遵循冻结决策 11：AST 为独立语言模型；节点引用用稳定 ID；确定性
 //! （集中式 [`NodeIdAllocator`]，无 HashMap 迭代进入输出）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
 use super::model::{
     InvocationKind, InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId,
-    JavaExpressionKind, JavaExpressionSemantic, JavaMethodId, JavaModifier, JavaModifierSet,
-    JavaOperator, JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic,
-    JavaTypeRef, JavaVariableId, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
+    JavaExpressionKind, JavaExpressionSemantic, JavaInvocationSemantic, JavaMethodId,
+    JavaMethodSemantic, JavaModifier, JavaModifierSet, JavaOperator, JavaSemanticModel,
+    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, JavaVariableId,
+    JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
 use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor};
 
@@ -1347,9 +1348,186 @@ struct Builder {
     /// expression; every *other* read of the same value renders the name instead
     /// (§9.3, JRX-M4-007).
     declaring: Option<JavaExpressionId>,
+    /// Qualified type names each unit writes, keyed by unit index (§8, JRX-M4-009
+    /// P2). Unit 0 is the type the request named; the companion class files that
+    /// become their own units follow, and each needs its own import list.
+    candidates: BTreeMap<usize, BTreeSet<String>>,
+    /// Qualified names read out of `Signature` text, which is the only place a
+    /// generic bound or an erased type argument is stated at all (§4.6). They are
+    /// kept apart from the node-collected names because a signature describes more
+    /// than the unit spells, and an import the output never earned is a line the
+    /// author did not write (§8.3).
+    signature_names: BTreeMap<usize, BTreeSet<String>>,
+    /// Type words the unit actually writes, collected where the spellings are
+    /// minted rather than read back off the arena: a name can be written inside a
+    /// generic text (`List<Map.Entry<K,V>>`) or inside a formal type parameter
+    /// (`<V extends Foo>`), and only the place that wrote it knows.
+    spelled: BTreeMap<usize, BTreeSet<String>>,
+    /// Index of the unit currently being projected.
+    unit: usize,
 }
 
 impl Builder {
+    /// Records that the unit being projected names one type reference.
+    ///
+    /// A reference whose spelling is already qualified (`io.foo.Bar.class`) needs
+    /// no line, and one that never resolved to a binary name cannot get one: the
+    /// candidate set only ever holds names the class file actually stated (§4.4).
+    fn needs_type(&mut self, ty: &JavaTypeRef) {
+        let Some(binary) = ty.binary_name.as_deref() else {
+            return;
+        };
+        if ty
+            .display_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(binary))
+        {
+            return;
+        }
+        self.needs_binary(binary);
+    }
+
+    /// Records a qualified name the unit being projected writes by simple name.
+    fn needs_binary(&mut self, binary: &str) {
+        self.candidates
+            .entry(self.unit)
+            .or_default()
+            .insert(binary.to_string());
+    }
+
+    /// Records one type spelling the unit writes, with every word that reaches it.
+    fn spell(&mut self, text: &str) {
+        let spelled = self.spelled.entry(self.unit).or_default();
+        for token in text.split(|ch: char| {
+            !(ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.')
+        }) {
+            if token.is_empty() {
+                continue;
+            }
+            // `Map.Entry` is written as one spelling and imported as the outer
+            // class, so both the whole and each of its parts count as written.
+            spelled.insert(token.to_string());
+            for part in token.split('.') {
+                if !part.is_empty() {
+                    spelled.insert(part.to_string());
+                }
+            }
+        }
+    }
+
+    /// Reads every class a `Signature` attribute mentions.
+    ///
+    /// The declared type of a generic member is rendered from the signature text,
+    /// which loses the package (`Map<String, ?>`), so the names have to be
+    /// harvested separately from the type the node shows (JRX-M4-002 §4.6).
+    fn needs_signature(&mut self, signature: Option<&super::model::SignatureFacts>) {
+        let Some(facts) = signature else {
+            return;
+        };
+        let harvested = self.signature_names.entry(self.unit).or_default();
+        for binary in super::model::signature_binary_names(&facts.text) {
+            harvested.insert(binary);
+        }
+    }
+
+    /// The owner spelling a member of *another* type has to keep, and the import
+    /// that spelling needs.
+    fn foreign_owner(&mut self, owner: Option<&JavaTypeRef>) -> Option<String> {
+        let reference = owner?;
+        let name = reference.display_name.as_deref()?;
+        // The current class is already in scope, so qualifying its own members
+        // only adds noise (`§8.8`).
+        if Some(name) == self.class_name.as_deref() {
+            return None;
+        }
+        self.spell(name);
+        self.needs_type(reference);
+        Some(name.to_string())
+    }
+
+    /// Turns the names collected for one unit into `import` nodes.
+    ///
+    /// A nested type imports its outermost class (`Map.Entry` is reached by
+    /// `java.util.Map`, JVMS 4.2.1); a type of the unit's own package or of
+    /// `java.lang` is resolved by the compiler without a line, and a class of the
+    /// default package cannot be imported at all. Two names that collide on their
+    /// simple name are dropped rather than guessed at: the file then fails with a
+    /// clear `cannot find symbol` and the recorded `RCV_GEN_003` says why (§8.3).
+    fn take_imports(&mut self, package: Option<&str>, unit: usize) -> Vec<AstNodeId> {
+        let mut collected = self.candidates.remove(&unit).unwrap_or_default();
+        let spelled = self.spelled.remove(&unit).unwrap_or_default();
+        // A harvested signature name earns a line only where the unit also spells
+        // it. `CompletableFuture<List<AdminItem>>` renders as `CompletableFuture`,
+        // so the argument's class is stated in the class file and written nowhere
+        // in the output, and importing a type the file never names is its own
+        // compile error when that type is not public or not on the classpath
+        // (JLS 7.5).
+        for binary in self.signature_names.remove(&unit).unwrap_or_default() {
+            let top = binary
+                .split_once('$')
+                .map_or(binary.as_str(), |(head, _)| head);
+            if top
+                .rsplit_once('.')
+                .is_some_and(|(_, simple)| spelled.contains(simple))
+            {
+                collected.insert(binary);
+            }
+        }
+        let mut tops: BTreeSet<String> = BTreeSet::new();
+        for binary in &collected {
+            // `pkg.Outer$Inner` is written `Outer.Inner`; only `Outer` is a name
+            // an import statement can carry (§4.2.1). Several members of the same
+            // outer type collapse onto one line here, so this is a set: counting
+            // `Map` and `Map.Entry` as two candidates would report a conflict
+            // where the source has only ever named one type.
+            let top = binary
+                .split_once('$')
+                .map_or(binary.as_str(), |(head, _)| head);
+            let Some((pkg, _)) = top.rsplit_once('.') else {
+                continue;
+            };
+            if pkg == "java.lang" || Some(pkg) == package {
+                continue;
+            }
+            tops.insert(top.to_string());
+        }
+        let mut by_simple: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for top in &tops {
+            let simple = top.rsplit('.').next().unwrap_or(top.as_str());
+            by_simple.entry(simple).or_default().push(top.as_str());
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (simple, sources) in by_simple {
+            if sources.len() > 1 {
+                self.diagnostics.push(AstDiagnostic {
+                    code: codes::RCV_GEN_003,
+                    category: AstValidationCode::Symbol,
+                    message: format!(
+                        "{} types compete for the name {simple} ({}); none is imported",
+                        sources.len(),
+                        sources.join(", ")
+                    ),
+                    node: None,
+                });
+                continue;
+            }
+            if let Some(top) = sources.first() {
+                names.push((*top).to_string());
+            }
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                self.push(
+                    AstNodeKind::Import(name),
+                    AstNodeStatus::Complete,
+                    AstProvenance::synthetic(),
+                )
+            })
+            .collect()
+    }
+
     fn push(
         &mut self,
         kind: AstNodeKind,
@@ -1428,6 +1606,10 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         class_name: None,
         return_is_boolean: false,
         declaring: None,
+        candidates: BTreeMap::new(),
+        signature_names: BTreeMap::new(),
+        spelled: BTreeMap::new(),
+        unit: 0,
     };
 
     // A1：编译单元 + package。
@@ -1452,7 +1634,10 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
     }
     // A2c：不属于本类成员的伴随 class 文件，各自成为独立编译单元。
     let mut units = Vec::new();
-    for other in &request.extra_models {
+    for (offset, other) in request.extra_models.iter().enumerate() {
+        // Every type this companion file names has to be imported by *it*, not by
+        // the class the request pointed at (§8).
+        builder.unit = offset + 1;
         let package = other.class.package_name.clone().map(|name| {
             builder.push(
                 AstNodeKind::Package(name),
@@ -1461,10 +1646,11 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
             )
         });
         let declaration = build_type_declaration(&mut builder, other);
+        let imports = builder.take_imports(other.class.package_name.as_deref(), offset + 1);
         let unit = builder.push(
             AstNodeKind::CompilationUnit(CompilationUnitPayload {
                 package,
-                imports: Vec::new(),
+                imports,
                 declarations: vec![declaration],
             }),
             AstNodeStatus::Complete,
@@ -1472,12 +1658,13 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         );
         units.push(unit);
     }
-    let unit_id = builder.allocator.count();
-    let _ = unit_id;
+    builder.unit = 0;
+    // A2d：类型引用收集到的限定名在本单元落成 import 节点（§8、JRX-M4-009 P3）。
+    let imports = builder.take_imports(model.class.package_name.as_deref(), 0);
     let unit = builder.push(
         AstNodeKind::CompilationUnit(CompilationUnitPayload {
             package,
-            imports: Vec::new(),
+            imports,
             declarations: vec![type_decl],
         }),
         AstNodeStatus::Complete,
@@ -1540,6 +1727,9 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     // Members are projected under the class being declared, so a static call
     // can decide whether its owner is `this` class or another one.
     builder.class_name = Some(class.name.clone());
+    // The class signature carries the generic superclass and interface types, whose
+    // package appears nowhere else once the erased descriptor is used (§8).
+    builder.needs_signature(class.signature.as_ref());
     let status = status_from_node(class.status);
     let is_enum = class.class_kind == JavaClassKind::Enum;
     // An enum's direct superclass is `java.lang.Enum<E>` implicitly and cannot
@@ -1653,11 +1843,7 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         superclass,
         interfaces,
         type_parameters: Vec::new(),
-        formal_type_parameters: class
-            .signature
-            .as_ref()
-            .and_then(|facts| super::model::formal_type_parameter_display(&facts.text))
-            .unwrap_or_default(),
+        formal_type_parameters: spelled_formal_type_parameters(builder, class.signature.as_ref()),
         members,
         nested_types: Vec::new(),
         annotations: Vec::new(),
@@ -1866,6 +2052,7 @@ fn build_field(
     // `AtomicReference` are the same descriptor. When a signature is present and
     // parses completely it is the declared type; otherwise the erased one is kept,
     // never a guessed generic (§4.6, JRX-M4-002 §5.5).
+    builder.needs_signature(field.signature.as_ref());
     let generic = field
         .signature
         .as_ref()
@@ -1924,6 +2111,9 @@ fn build_method(
     model: &JavaSemanticModel,
 ) -> AstNodeId {
     builder.method_id = Some(method.method_id.clone());
+    // A generic method names its parameter, return and bound types only in the
+    // signature; the erased descriptor reduces all of them to `Object` (§4.6).
+    builder.needs_signature(method.signature.as_ref());
     builder.return_is_boolean = method.return_type.display_name.as_deref() == Some("boolean");
     let is_enum_constructor = model.class.class_kind == JavaClassKind::Enum
         && method.method_kind == super::model::JavaMethodKind::Constructor;
@@ -1987,11 +2177,7 @@ fn build_method(
             .iter()
             .map(|ty| build_type_ref(builder, ty))
             .collect(),
-        formal_type_parameters: method
-            .signature
-            .as_ref()
-            .and_then(|facts| super::model::formal_type_parameter_display(&facts.text))
-            .unwrap_or_default(),
+        formal_type_parameters: spelled_formal_type_parameters(builder, method.signature.as_ref()),
         modifiers: method.modifiers.clone(),
         body,
         is_varargs: method.is_varargs,
@@ -2031,14 +2217,23 @@ struct BodyIndex<'m> {
     /// again. A value the source named is therefore read by its name (§9.3,
     /// JRX-M4-007 §7).
     materialized: BTreeMap<JavaExpressionId, String>,
+    /// Synthetic `lambda$*` methods indexed by name, so a dynamic call site
+    /// can graft the recovered body inline as a lambda expression (§14.5).
+    lambdas: BTreeMap<&'m str, &'m JavaMethodSemantic>,
 }
 
 fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> BodyIndex<'m> {
     let mut statements = BTreeMap::new();
     let mut expressions = BTreeMap::new();
     let mut variables = BTreeMap::new();
+    let mut lambdas: BTreeMap<&'m str, &'m JavaMethodSemantic> = BTreeMap::new();
     for method in &model.class.methods {
-        if method.method_id != *method_id {
+        // Index the target method AND synthetic lambda$ methods so a dynamic
+        // call site can graft the recovered synthetic body inline (§14.5).
+        let is_target = method.method_id == *method_id;
+        let is_lambda_synthetic =
+            method.is_synthetic && method.name.starts_with("lambda$") && method.body.is_some();
+        if !is_target && !is_lambda_synthetic {
             continue;
         }
         let Some(body) = &method.body else {
@@ -2053,12 +2248,16 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
         for variable in &body.variables {
             variables.insert(variable.variable_id.clone(), variable);
         }
+        if is_lambda_synthetic {
+            lambdas.insert(method.name.as_str(), method);
+        }
     }
     let mut index = BodyIndex {
         statements,
         expressions,
         variables,
         materialized: BTreeMap::new(),
+        lambdas,
     };
     index.record_materialized_values();
     index
@@ -2435,6 +2634,54 @@ fn build_statement(
     builder.push(kind, status, provenance)
 }
 
+/// Grafts a synthetic `lambda$*` method body as an [`AstNodeKind::Lambda`] node.
+///
+/// The invocation's arguments are the captured values; the synthetic method's
+/// parameters beyond those captures are the lambda's own formals (§14.5).
+fn graft_lambda(
+    builder: &mut Builder,
+    invocation: &JavaInvocationSemantic,
+    synthetic: &JavaMethodSemantic,
+    method_id: &JavaMethodId,
+    index: &BodyIndex<'_>,
+) -> AstNodeId {
+    let num_captures = invocation.arguments.len();
+    // Lambda formals = synthetic parameters beyond the captured ones.
+    let parameters: Vec<String> = synthetic
+        .parameters
+        .iter()
+        .skip(num_captures)
+        .map(|p| p.name.clone().unwrap_or_else(|| "_".to_string()))
+        .collect();
+    // Build the body from the synthetic method's entry block.
+    let body_id = synthetic
+        .body
+        .as_ref()
+        .and_then(|body| body.entry_block.as_ref())
+        .map(|entry| build_statement(builder, entry, &synthetic.method_id, index))
+        .unwrap_or_else(|| {
+            builder.push(
+                AstNodeKind::Block(Vec::new()),
+                AstNodeStatus::Approximate,
+                AstProvenance::synthetic(),
+            )
+        });
+    builder.push(
+        AstNodeKind::Lambda {
+            parameters,
+            body: body_id,
+        },
+        AstNodeStatus::Approximate,
+        AstProvenance {
+            bytecode_offsets: Vec::new(),
+            method_id: Some(method_id.clone()),
+            expression_ids: Vec::new(),
+            statement_ids: Vec::new(),
+            source_refs: vec![AstSourceReference::ClassMember],
+        },
+    )
+}
+
 /// A8b：表达式投影。把语义模型里已恢复的 [`JavaExpressionSemantic`] 投影成表达式
 /// AST 节点，递归解析 `operands` 与各类自带的子表达式 id。无法表示的形式
 /// （Lambda / 方法引用 / 未恢复）仍落 [`AstNodeKind::UnknownExpression`]，绝不
@@ -2471,6 +2718,18 @@ fn build_expression(
     }
     let status = status_from_node(expression.status);
     let operands = &expression.operands;
+
+    // Lambda graft: a dynamic invocation whose method name is a synthetic
+    // `lambda$*` is an invokedynamic site whose implementation body has been
+    // recovered into the model. Graft it as a real lambda expression (§14.5).
+    if let JavaExpressionKind::MethodInvocation(invocation) = &expression.expression_kind
+        && invocation.surface == InvocationSurface::Dynamic
+        && invocation.method.name.starts_with("lambda$")
+        && let Some(synthetic) = index.lambdas.get(invocation.method.name.as_str())
+    {
+        return graft_lambda(builder, invocation, synthetic, method_id, index);
+    }
+
     let kind = match &expression.expression_kind {
         JavaExpressionKind::Literal(constant) => match constant {
             // `X.class` is a type reference, not a value literal: it renders
@@ -2495,14 +2754,35 @@ fn build_expression(
             target,
             name,
             is_super,
-            ..
-        } => AstNodeKind::FieldAccess {
-            receiver: target
-                .as_ref()
-                .map(|target| build_expression(builder, target, method_id, index)),
-            name: name.clone(),
-            is_super: *is_super,
-        },
+            owner,
+            field: _,
+        } => {
+            // A read of another type's static field has to keep its owner: bare
+            // `UTF_8` resolves to nothing, while the constant pool named
+            // `java/nio/charset/StandardCharsets`. An inherited instance field is
+            // already marked `is_super` (the owner is not this class), and a field
+            // of this class needs no qualifier, so only the remaining unqualified
+            // read is a static one (§8.5, §8.8).
+            let receiver = match target {
+                Some(target) => Some(build_expression(builder, target, method_id, index)),
+                None if !*is_super => builder.foreign_owner(owner.as_ref()).map(|owner| {
+                    builder.push(
+                        AstNodeKind::Name(NamePayload {
+                            name: owner,
+                            symbol: None,
+                        }),
+                        AstNodeStatus::Complete,
+                        AstProvenance::synthetic(),
+                    )
+                }),
+                None => None,
+            };
+            AstNodeKind::FieldAccess {
+                receiver,
+                name: name.clone(),
+                is_super: *is_super,
+            }
+        }
         JavaExpressionKind::ArrayAccess => match (operands.first(), operands.get(1)) {
             (Some(array), Some(position)) => AstNodeKind::ArrayAccess {
                 array: build_expression(builder, array, method_id, index),
@@ -2529,13 +2809,9 @@ fn build_expression(
             // nothing. Same-class and inherited-instance calls stay bare, which
             // is the spelling Java used (§8.8).
             let qualifier = match invocation.invocation_kind {
-                InvocationKind::Static if receiver.is_none() => invocation
-                    .method
-                    .owner
-                    .as_ref()
-                    .and_then(|owner| owner.display_name.as_deref())
-                    .filter(|owner| Some(*owner) != builder.class_name.as_deref())
-                    .map(str::to_owned),
+                InvocationKind::Static if receiver.is_none() => {
+                    builder.foreign_owner(invocation.method.owner.as_ref())
+                }
                 _ => None,
             };
             AstNodeKind::MethodInvocation(MethodInvocationPayload {
@@ -2621,6 +2897,8 @@ fn build_expression(
                 .display_name
                 .clone()
                 .unwrap_or_else(|| "?".to_string());
+            // `new String[n]` imports the element type, not the array (JLS 7.5).
+            builder.needs_type(created);
             let (base_name, total_dimensions) = split_array_type_name(&array_name);
             let element_kind = named_type_kind(builder, base_name);
             let element = builder.push(
@@ -3014,6 +3292,9 @@ fn java_string_literal(text: &str) -> String {
 
 /// A5：类型引用投影。
 fn build_type_ref(builder: &mut Builder, ty: &JavaTypeRef) -> AstNodeId {
+    // Every type the unit writes by name has to be reachable there, so the
+    // qualified name is collected on the way to the node (§8, JRX-M4-009 P2).
+    builder.needs_type(ty);
     let (kind, status) = match ty.resolution {
         super::model::TypeResolutionStatus::Unknown => {
             (AstNodeKind::UnknownType, AstNodeStatus::Partial)
@@ -3034,7 +3315,10 @@ fn build_type_ref(builder: &mut Builder, ty: &JavaTypeRef) -> AstNodeId {
 /// The bracket count is read off the name, not assumed to be one: a
 /// `byte[][]` field that lost its second dimension renders as a legal but
 /// different type.
-fn named_type_kind(_builder: &mut Builder, name: &str) -> AstNodeKind {
+fn named_type_kind(builder: &mut Builder, name: &str) -> AstNodeKind {
+    // Whatever this text spells is written in the unit, generics and qualifiers
+    // included, so it is the evidence an imported name is checked against (§8.3).
+    builder.spell(name);
     const PRIMITIVES: [&str; 8] = [
         "boolean", "byte", "char", "short", "int", "long", "float", "double",
     ];
@@ -3043,8 +3327,8 @@ fn named_type_kind(_builder: &mut Builder, name: &str) -> AstNodeKind {
         return AstNodeKind::PrimitiveType(base.to_string());
     }
     if dimensions > 0 {
-        let element_kind = named_type_kind(_builder, base);
-        let element_id = _builder.push(
+        let element_kind = named_type_kind(builder, base);
+        let element_id = builder.push(
             element_kind,
             AstNodeStatus::Complete,
             AstProvenance::synthetic(),
@@ -3056,6 +3340,24 @@ fn named_type_kind(_builder: &mut Builder, name: &str) -> AstNodeKind {
         };
     }
     AstNodeKind::NamedType(name.to_string())
+}
+
+/// The formal type parameters a declaration writes, spelled for the import plan.
+///
+/// `<V extends Comparable<V>>` is the one place a bound can appear, and it comes
+/// from the signature rather than from a type node, so the word and the qualified
+/// name have to be recorded together (§5.5, §8.3).
+fn spelled_formal_type_parameters(
+    builder: &mut Builder,
+    signature: Option<&super::model::SignatureFacts>,
+) -> Vec<String> {
+    let written = signature
+        .and_then(|facts| super::model::formal_type_parameter_display(&facts.text))
+        .unwrap_or_default();
+    for text in &written {
+        builder.spell(text);
+    }
+    written
 }
 
 /// Splits a source type spelling into its base name and bracket count.
@@ -3139,6 +3441,10 @@ mod tests {
             class_name: None,
             return_is_boolean: false,
             declaring: None,
+            candidates: BTreeMap::new(),
+            signature_names: BTreeMap::new(),
+            spelled: BTreeMap::new(),
+            unit: 0,
         };
         builder.push(
             AstNodeKind::EmptyStatement,
@@ -3286,6 +3592,10 @@ mod tests {
             class_name: None,
             return_is_boolean: false,
             declaring: None,
+            candidates: BTreeMap::new(),
+            signature_names: BTreeMap::new(),
+            spelled: BTreeMap::new(),
+            unit: 0,
         };
         assert!(matches!(
             named_type_kind(&mut builder, "int"),
@@ -3306,5 +3616,89 @@ mod tests {
             panic!("a bracketed name is an array type");
         };
         assert_eq!(dimensions, 2, "`byte[][]` must keep both dimensions");
+    }
+
+    /// The collected qualified names only become compilable Java once they are
+    /// planned: an outer type reached through two of its members is still one
+    /// line, `java.lang` and the unit's own package need none, a class of the
+    /// default package cannot be imported at all, and two packages that compete
+    /// for one simple name are dropped with a diagnostic instead of guessed
+    /// at (§8, JRX-M4-009 P3-P4).
+    #[test]
+    fn import_plan_merges_nesting_and_drops_conflicts() {
+        fn lines(builder: &Builder, ids: &[AstNodeId]) -> Vec<String> {
+            ids.iter()
+                .filter_map(|id| {
+                    let at = usize::try_from(id.0).expect("node id fits usize");
+                    match &builder.nodes[at].kind {
+                        AstNodeKind::Import(name) => Some(name.clone()),
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+
+        let mut builder = Builder {
+            allocator: NodeIdAllocator::default(),
+            nodes: Vec::new(),
+            symbols: Vec::new(),
+            symbol_allocator: 0,
+            status: JavaAstStatus::Complete,
+            diagnostics: Vec::new(),
+            method_id: None,
+            class_name: None,
+            return_is_boolean: false,
+            declaring: None,
+            candidates: BTreeMap::new(),
+            signature_names: BTreeMap::new(),
+            spelled: BTreeMap::new(),
+            unit: 0,
+        };
+        builder.needs_binary("java.util.Map");
+        builder.needs_binary("java.util.Map$Entry");
+        builder.needs_binary("java.util.List");
+        builder.needs_binary("java.lang.String");
+        builder.needs_binary("com.foo.Helper");
+        builder.needs_binary("Loose");
+        let ids = builder.take_imports(Some("com.foo"), 0);
+        assert_eq!(
+            lines(&builder, &ids),
+            vec!["java.util.List", "java.util.Map"],
+            "one sorted line per outer type, own package and java.lang excluded"
+        );
+        assert!(
+            builder.diagnostics.is_empty(),
+            "Map and Map.Entry name one type, not a conflict: {:?}",
+            builder.diagnostics
+        );
+        assert!(
+            builder.take_imports(Some("com.foo"), 0).is_empty(),
+            "a unit's plan is consumed once, so a second file cannot inherit it"
+        );
+
+        // A `Signature` states more than the declaration spells: the return type
+        // `CompletableFuture<List<AdminItem>>` renders as `CompletableFuture`, and
+        // an import for a type argument the output never wrote is a line the
+        // author did not have (§8.3).
+        let signature = crate::recovery::model::SignatureFacts::parse(
+            "()Ljava/util/concurrent/CompletableFuture<Ljava/util/List<Lio/x/AdminItem;>;>;",
+        );
+        builder.needs_signature(Some(&signature));
+        builder.spell("CompletableFuture<List<String>>");
+        let ids = builder.take_imports(None, 0);
+        assert_eq!(
+            lines(&builder, &ids),
+            vec!["java.util.List", "java.util.concurrent.CompletableFuture"],
+            "only the spelled type arguments of a signature may be imported"
+        );
+
+        builder.needs_binary("io.a.Logger");
+        builder.needs_binary("io.b.Logger");
+        assert!(
+            builder.take_imports(None, 0).is_empty(),
+            "importing either spelling makes the other an unknown symbol"
+        );
+        assert_eq!(builder.diagnostics.len(), 1);
+        assert_eq!(builder.diagnostics[0].code, codes::RCV_GEN_003);
     }
 }

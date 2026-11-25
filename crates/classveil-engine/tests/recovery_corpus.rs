@@ -330,6 +330,24 @@ fn truth_sources(class: &str) -> String {
         .join("\n")
 }
 
+/// Recovers one truth class and returns each published compilation unit on its
+/// own. A member type reaches the generator as a unit of its own (§5.2), and each
+/// file needs the import list *it* writes, so a per-file promise cannot be read
+/// off the joined text [`truth_sources`] returns.
+fn truth_units(class: &str) -> Vec<String> {
+    let path = corpus_root().join("truth").join(format!("{class}.class"));
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("truth fixture {path:?} unreadable: {error}"));
+    let result = recover_bytes(bytes)
+        .result
+        .unwrap_or_else(|| panic!("{class}: truth fixture must publish a result"));
+    result
+        .compilation_units
+        .iter()
+        .map(|unit| unit.source.clone())
+        .collect()
+}
+
 /// Removes string/char literal bodies and block comments, so a brace tally
 /// measures code structure only. A rendered `toString` may legitimately contain
 /// `{` inside its literal, which is content rather than structure.
@@ -915,6 +933,121 @@ fn truth_generics_survive_erasure() {
         !source.contains("String[] rest"),
         "a varargs formal still rendered as an array:\n{source}"
     );
+}
+
+/// Phase 5d ratchet: a published file imports the types it names.
+///
+/// Every assertion above reads bodies, so an output that spelled `List`,
+/// `AtomicReference` and `LoggerFactory` as bare simple names still looked
+/// finished here while `javac` called each of them an unknown symbol: the export
+/// was a readable note about the class rather than a compilable file. The
+/// qualified names come out of three places the class file records them
+/// differently - a field or parameter descriptor, the owner of a static call, and
+/// a generic `Signature` whose rendered text has already dropped the package - so
+/// one fixture per route is pinned here, and the expectation is the import list of
+/// the source that was compiled (§8, JRX-M4-009 P2-P4).
+#[test]
+fn truth_source_carries_its_own_imports() {
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            "TruthNaming",
+            &["import java.util.ArrayList;", "import java.util.List;"],
+        ),
+        ("TruthConditionValues", &["import java.util.List;"]),
+        (
+            "TruthArrayArgs",
+            &["import java.util.Arrays;", "import java.util.List;"],
+        ),
+        (
+            "TruthTypeShapes",
+            &[
+                "import java.util.ArrayList;",
+                "import java.util.List;",
+                "import java.util.concurrent.atomic.AtomicReference;",
+            ],
+        ),
+    ];
+    for (class, expected) in cases {
+        let source = truth_sources(class);
+        for line in expected {
+            assert!(
+                source.contains(line),
+                "{class}: the file names the type but never imports `{line}`:\n{source}"
+            );
+        }
+    }
+}
+
+/// The other half of the promise: an `import` that is not legal Java, or that the
+/// class file never earned, is worse than a missing one, because it claims a
+/// structure the author's source did not have. These hold for every unit of every
+/// truth fixture, including the ones that correctly publish no import at all.
+#[test]
+fn truth_imports_are_legal_and_ordered() {
+    for class in [
+        "TruthNaming",
+        "TruthConditionValues",
+        "TruthCallSite",
+        "TruthTypeShapes",
+        "TruthTypeShapes$State",
+        "TruthTypeShapes$Snapshot",
+        "TruthArrays",
+        "TruthArrayArgs",
+        "TruthStaticBlock",
+        "TruthSwitch",
+    ] {
+        // A member type is a separate class file, and its own unit has to carry
+        // what *it* names rather than inherit the outer class's plan (§8).
+        for (index, unit) in truth_units(class).into_iter().enumerate() {
+            let lines: Vec<&str> = unit.lines().map(str::trim).collect();
+            let declares_type = |line: &str| {
+                !line.starts_with("//")
+                    && line
+                        .split_whitespace()
+                        .any(|token| matches!(token, "class" | "interface" | "enum" | "record"))
+            };
+            let declared = lines
+                .iter()
+                .position(|line| declares_type(line))
+                .unwrap_or_else(|| panic!("{class} unit {index}: no type declaration:\n{unit}"));
+            let mut imports: Vec<&str> = Vec::new();
+            for (number, line) in lines.iter().enumerate() {
+                let name = match line.strip_prefix("import ") {
+                    Some(rest) => rest.trim_end_matches(';').trim(),
+                    None => continue,
+                };
+                assert!(
+                    number < declared,
+                    "{class} unit {index}: `{line}` sits below the declaration, which is not Java:\n{unit}"
+                );
+                assert!(
+                    name.contains('.'),
+                    "{class} unit {index}: `{line}` imports a class of the default package, which cannot be imported at all"
+                );
+                assert!(
+                    !name.contains('$'),
+                    "{class} unit {index}: `{line}` imports a member type by its binary name; the importable name is the outermost class (§4.2.1)"
+                );
+                assert!(
+                    !name.starts_with("java.lang."),
+                    "{class} unit {index}: `{line}` is imported although java.lang is in scope by default"
+                );
+                imports.push(line);
+            }
+            let mut sorted = imports.clone();
+            sorted.sort();
+            assert_eq!(
+                imports, sorted,
+                "{class} unit {index}: imports must be emitted in a deterministic order:\n{unit}"
+            );
+            for pair in imports.windows(2) {
+                assert_ne!(
+                    pair[0], pair[1],
+                    "{class} unit {index}: an import line was written twice"
+                );
+            }
+        }
+    }
 }
 
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.

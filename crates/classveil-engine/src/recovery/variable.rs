@@ -1312,12 +1312,28 @@ fn descriptor_is_wide(descriptor: &str) -> bool {
 
 /// 由 `FieldType` 构造类型引用（erased，无泛型信息）。
 fn type_ref(field: &FieldType) -> JavaTypeRef {
-    JavaTypeRef::resolved(
+    let reference = JavaTypeRef::resolved(
         None,
         field_display(field),
         TypeOrigin::ClassDescriptor,
         TypeResolutionStatus::PartiallyResolved,
-    )
+    );
+    // The display name is the simple name the source wrote; the descriptor also
+    // knows where the type lives, which is the only evidence import
+    // reconstruction can use (JRX-M4-002 §4.4).
+    match field_binary_name(field) {
+        Some(binary) => reference.with_binary(binary),
+        None => reference,
+    }
+}
+
+/// 描述符中的对象类型限定名（基本类型与 `void` 无此信息）。
+fn field_binary_name(field: &FieldType) -> Option<String> {
+    match field {
+        FieldType::Base(_) => None,
+        FieldType::Object(name) => Some(crate::recovery::model::binary_name_of(name)),
+        FieldType::Array(element) => field_binary_name(element),
+    }
 }
 
 /// 由字段 descriptor 文本构造类型引用；解析失败记 Unknown（不猜测）。

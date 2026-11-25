@@ -143,6 +143,13 @@ impl TypeResolutionStatus {
 pub struct JavaTypeRef {
     /// Table entry the reference points at, when registered.
     pub type_id: Option<JavaTypeId>,
+    /// JVM binary name of the named type behind the reference, when known.
+    ///
+    /// `display_name` is what the source *wrote* (`Map.Entry`), which is not
+    /// enough to locate the type: import reconstruction needs the qualified
+    /// name (`java.util.Map.Entry`), and only the descriptor or signature that
+    /// produced the entity carries it (§4.4).
+    pub binary_name: Option<String>,
     /// Source-level spelling, when recoverable.
     pub display_name: Option<String>,
     /// Resolution state of the reference.
@@ -158,6 +165,7 @@ impl JavaTypeRef {
     pub fn unknown() -> Self {
         Self {
             type_id: None,
+            binary_name: None,
             display_name: None,
             resolution: TypeResolutionStatus::Unknown,
             origin: TypeOrigin::Unknown,
@@ -175,6 +183,7 @@ impl JavaTypeRef {
         let confidence = origin.max_confidence();
         Self {
             type_id,
+            binary_name: None,
             display_name: Some(display_name.into()),
             resolution,
             origin,
@@ -186,10 +195,29 @@ impl JavaTypeRef {
     pub fn raw_fallback(display_name: impl Into<String>) -> Self {
         Self {
             type_id: None,
+            binary_name: None,
             display_name: Some(display_name.into()),
             resolution: TypeResolutionStatus::PartiallyResolved,
             origin: TypeOrigin::Synthetic,
             confidence: SemanticConfidence::Medium,
+        }
+    }
+
+    /// Attaches the JVM binary name the reference was derived from.
+    pub fn with_binary(mut self, binary_name: impl Into<String>) -> Self {
+        self.binary_name = Some(binary_name.into());
+        self
+    }
+
+    /// Qualified names this reference needs resolved in source.
+    ///
+    /// Falls back to nothing when the entity was built without a binary name
+    /// (a display-only reference), so a caller can never read an absent
+    /// qualification as `java.lang.Object`.
+    pub fn importable_names(&self) -> Vec<String> {
+        match &self.binary_name {
+            Some(binary) => vec![binary.clone()],
+            None => Vec::new(),
         }
     }
 
@@ -380,6 +408,51 @@ impl JavaTypeKind {
         matches!(self, Self::Unknown)
     }
 
+    /// The qualified name import reconstruction has to resolve to.
+    ///
+    /// Primitives, `void`, type variables and the `null` literal name no
+    /// relocatable type, so they return `None`. An array imports its *component*
+    /// (`String[]` needs `java.util.String`, not an array type), and a
+    /// parameterized type needs its raw type plus every argument that is itself
+    /// a named type (JLS 7.5, JVMS 4.7.9.1).
+    pub fn importable_names(&self) -> Vec<String> {
+        match self {
+            Self::Class(class) => vec![class.binary_name.clone()],
+            Self::Interface(interface) => vec![interface.binary_name.clone()],
+            Self::Array(array) => array.component_type.importable_names(),
+            Self::Parameterized(parameterized) => {
+                let mut names = parameterized.raw_type.importable_names();
+                for argument in &parameterized.arguments {
+                    match argument {
+                        JavaTypeArgument::Exact(reference) => {
+                            names.extend(reference.importable_names())
+                        }
+                        JavaTypeArgument::Wildcard(wildcard) => {
+                            if let Some(bound) = &wildcard.bound {
+                                names.extend(bound.importable_names());
+                            }
+                        }
+                    }
+                }
+                names
+            }
+            Self::Wildcard(wildcard) => match &wildcard.bound {
+                Some(bound) => bound.importable_names(),
+                None => Vec::new(),
+            },
+            Self::Intersection(intersection) => intersection
+                .bounds
+                .iter()
+                .flat_map(JavaTypeRef::importable_names)
+                .collect(),
+            Self::Primitive(_)
+            | Self::TypeVariable(_)
+            | Self::Void
+            | Self::Null
+            | Self::Unknown => Vec::new(),
+        }
+    }
+
     /// Whether the kind is a reference type (affects default values).
     pub fn is_reference(&self) -> bool {
         matches!(
@@ -481,6 +554,7 @@ impl JavaTypeSemantic {
     pub fn reference(&self, resolution: TypeResolutionStatus) -> JavaTypeRef {
         JavaTypeRef {
             type_id: Some(self.type_id.clone()),
+            binary_name: self.kind.importable_names().into_iter().next(),
             display_name: self.kind.display_name(),
             resolution,
             origin: self.origin,

@@ -1690,6 +1690,9 @@ fn catch_type_ref(binary_name: &str) -> JavaTypeRef {
         TypeOrigin::ClassDescriptor,
         TypeResolutionStatus::PartiallyResolved,
     )
+    // The exception table names the caught type by internal name, which is the
+    // qualified evidence a projected `catch (IOException e)` needs (§4.4).
+    .with_binary(crate::recovery::model::binary_name_of(binary_name))
 }
 
 /// 方法身份上下文。

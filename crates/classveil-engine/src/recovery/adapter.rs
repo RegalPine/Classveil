@@ -681,7 +681,11 @@ pub fn adapt_method_analysis(
         method_descriptor: resolved(class_file, method.descriptor_index, "<unknown>"),
         method_is_static: method.access_flags & method_flags::STATIC != 0,
         constants: referenced_constants(class_file, analysis.ir.as_ref()),
-        dynamic_sites: dynamic_site_facts(class_file, analysis.ir.as_ref()),
+        dynamic_sites: dynamic_site_facts(
+            class_file,
+            analysis.ir.as_ref(),
+            code.map(|c| c.code.as_slice()),
+        ),
         instructions: instruction_facts(class_file, code),
         diagnostics,
         uncertainties,
@@ -718,6 +722,7 @@ pub fn referenced_constants(
 pub fn dynamic_site_facts(
     class_file: &ClassFile,
     ir: Option<&MethodIR>,
+    code_bytes: Option<&[u8]>,
 ) -> BTreeMap<String, Vec<DynamicSiteFact>> {
     let mut sites = BTreeMap::new();
     let Some(ir) = ir else {
@@ -744,15 +749,25 @@ pub fn dynamic_site_facts(
         // is the identity: match every InvokeDynamic entry with the same
         // name and descriptor and merge the facts they agree on.
         let mut facts: Vec<DynamicSiteFact> = Vec::new();
-        for index in descriptors
-            .get(&(site.name.clone(), key.clone()))
-            .into_iter()
-            .flatten()
+        // Fast path: when code bytes are available, use the bytecode offset to
+        // identify the exact CP index and avoid false ambiguity.
+        if let Some(cp_index) = code_bytes
+            .and_then(|bytes| cp_index_at_invokedynamic(bytes, value.source.bytecode_offset))
+            && let Some(fact) = dynamic_site_fact(class_file, cp_index, bootstrap_methods)
         {
-            if let Some(fact) = dynamic_site_fact(class_file, *index, bootstrap_methods)
-                .filter(|fact| !facts.contains(fact))
+            facts.push(fact);
+        }
+        if facts.is_empty() {
+            for index in descriptors
+                .get(&(site.name.clone(), key.clone()))
+                .into_iter()
+                .flatten()
             {
-                facts.push(fact);
+                if let Some(fact) = dynamic_site_fact(class_file, *index, bootstrap_methods)
+                    .filter(|fact| !facts.contains(fact))
+                {
+                    facts.push(fact);
+                }
             }
         }
         if !facts.is_empty() {
@@ -760,6 +775,21 @@ pub fn dynamic_site_facts(
         }
     }
     sites
+}
+
+/// Extracts the constant-pool index from an `invokedynamic` instruction at
+/// the given bytecode offset. Returns `None` when the offset is out of
+/// bounds or the opcode is not 0xBA.
+fn cp_index_at_invokedynamic(bytes: &[u8], offset: u32) -> Option<ConstantPoolIndex> {
+    let at = usize::try_from(offset).ok()?;
+    // invokedynamic: 0xBA index1 index2 (3 bytes)
+    if bytes.get(at) != Some(&0xBA) {
+        return None;
+    }
+    let hi = u16::from(*bytes.get(at + 1)?);
+    let lo = u16::from(*bytes.get(at + 2)?);
+    let index = (hi << 8) | lo;
+    Some(ConstantPoolIndex(index))
 }
 
 /// The `BootstrapMethods` table of the class, when present.
@@ -2045,12 +2075,16 @@ fn convert_annotation(
 fn descriptor_type_ref(pool: &ConstantPool, index: ConstantPoolIndex) -> JavaTypeRef {
     let text = pool.utf8(index).unwrap_or("<unknown>");
     let internal = strip_descriptor_object(text);
+    let binary = binary_name_of(internal);
+    // The spelling kept here is already qualified, so import reconstruction has
+    // nothing to add for it (§4.4).
     JavaTypeRef::resolved(
         None,
-        binary_name_of(internal),
+        binary.clone(),
         TypeOrigin::ClassDescriptor,
         TypeResolutionStatus::PartiallyResolved,
     )
+    .with_binary(binary)
 }
 
 /// Strips the `L`/`;` wrapper of an object descriptor.

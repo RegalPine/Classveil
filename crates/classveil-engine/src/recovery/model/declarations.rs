@@ -129,10 +129,30 @@ pub fn formal_type_parameter_display(text: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The qualified class names a JVMS 4.7.9.1 signature mentions.
+///
+/// `signature_display` renders what the source *wrote* (`Map<String, ?>`), which
+/// drops the package a type lives in; import reconstruction cannot work from a
+/// simple name. The names are collected while the same grammar walk runs, so a
+/// nested type contributes its outermost class (`Ljava/util/Map$Entry;` reaches
+/// `java.util.Map`, JVMS 4.2.1) and a type in the default package contributes
+/// nothing, because no import statement can name one.
+///
+/// The walk is grammar-driven rather than a scan for `L`: an `L` inside an
+/// identifier (`.../LiteralValue;`) does not open a class type, and a package
+/// read from one would import a type that does not exist.
+pub fn signature_binary_names(text: &str) -> Vec<String> {
+    let mut cursor = SignatureCursor::new(text);
+    cursor.signature_binaries();
+    cursor.binaries
+}
+
 /// Position over a signature text.
 struct SignatureCursor {
     chars: Vec<char>,
     index: usize,
+    /// Qualified names collected by the walks above.
+    binaries: Vec<String>,
 }
 
 impl SignatureCursor {
@@ -140,6 +160,47 @@ impl SignatureCursor {
         Self {
             chars: text.chars().collect(),
             index: 0,
+            binaries: Vec::new(),
+        }
+    }
+
+    /// Walks a whole class, field or method signature, collecting names.
+    ///
+    /// `ClassSignature := FormalTypeParameters_opt ClassTypeSignature
+    ///                    SuperClassSignature InterfaceSignature*`
+    /// `MethodSignature := FormalTypeParameters_opt '(' ParameterType* ')' `
+    ///                    `ReturnType ThrowsSignature*` (JVMS 4.7.9.1). Both
+    /// shapes reduce to a type signature sequence, so the header and the
+    /// parameter list are stepped over and every remaining position is parsed
+    /// as a type. A position that fails to parse stops the walk: what was
+    /// already collected came from segments that parsed completely.
+    fn signature_binaries(&mut self) {
+        if self.peek() == Some('<') {
+            self.index += 1;
+            while self.peek().is_some_and(|ch| ch != '>') {
+                if self.formal_parameter().is_none() {
+                    return;
+                }
+            }
+            if self.take() != Some('>') {
+                return;
+            }
+        }
+        if self.peek() == Some('(') {
+            self.index += 1;
+            while self.peek().is_some_and(|ch| ch != ')') {
+                if self.type_signature().is_none() {
+                    return;
+                }
+            }
+            if self.take() != Some(')') {
+                return;
+            }
+        }
+        while !self.exhausted() {
+            if self.type_signature().is_none() {
+                return;
+            }
         }
     }
 
@@ -260,21 +321,30 @@ impl SignatureCursor {
     /// The part after `L`: package segments, then nested class segments with
     /// optional type arguments, closed by `;`.
     ///
-    /// Package segments are dropped rather than joined: recovered source names a
-    /// type by its simple name, because import reconstruction is out of scope, and
-    /// the erased descriptor path already renders `AtomicReference`. A `.` between
-    /// segments is a nested type and is kept, since that is how the source wrote it
-    /// (§4.4, JLS 6.7).
+    /// Package segments are dropped from the rendered name: recovered source
+    /// writes a type by its simple name. They are not dropped from the model —
+    /// the outermost qualified name is collected into `binaries`, which is what
+    /// an `import` line has to state (§4.4, JLS 7.5). A `.` between segments is a
+    /// nested type and is kept, since that is how the source wrote it (§4.4).
     fn class_type(&mut self) -> Option<String> {
         let mut rendered = String::new();
+        let mut package = String::new();
         loop {
             let name = self.identifier()?;
             if self.peek() == Some('/') {
                 // Still inside the package: nothing collected so far belongs to
                 // the rendered name.
+                package.push_str(&name);
+                package.push('.');
                 self.index += 1;
                 rendered.clear();
                 continue;
+            }
+            if rendered.is_empty() && !package.is_empty() {
+                // The first class segment is the outermost type; `Map.Entry` is
+                // imported as `java.util.Map` (§4.2.1).
+                let outer = name.split('.').next().unwrap_or(name.as_str());
+                self.binaries.push(format!("{package}{outer}"));
             }
             if !rendered.is_empty() {
                 rendered.push('.');
@@ -1342,6 +1412,51 @@ mod tests {
         assert_eq!(signature_display("Ljava/util/List<T"), None);
         assert_eq!(signature_display("Ljava/util/List<;>"), None);
         assert_eq!(signature_display(""), None);
+    }
+
+    #[test]
+    fn signature_binaries_keep_the_packages_display_drops() {
+        assert_eq!(
+            signature_binary_names("Ljava/util/concurrent/atomic/AtomicReference<Lio/x/State;>;"),
+            vec![
+                "java.util.concurrent.atomic.AtomicReference".to_string(),
+                "io.x.State".to_string()
+            ]
+        );
+        // A method signature: the formal's class bound and every parameter and
+        // return type are read, the type variable itself names nothing.
+        assert_eq!(
+            signature_binary_names("<V:Ljava/lang/Object;>(Ljava/util/List<TV;>;TV;)TV;"),
+            vec!["java.lang.Object".to_string(), "java.util.List".to_string()]
+        );
+        // A nested type contributes the outermost class, twice over: once for the
+        // raw type and once for the member (`java.util.Map` reaches `Map.Entry`).
+        assert_eq!(
+            signature_binary_names("Ljava/util/Map<Ljava/util/Map$Entry;Ljava/lang/String;>;"),
+            vec![
+                "java.util.Map".to_string(),
+                "java.util.Map".to_string(),
+                "java.lang.String".to_string()
+            ]
+        );
+        // An `L` inside an identifier is not a class-type start: reading one as
+        // such would import a package the class file never named.
+        assert_eq!(
+            signature_binary_names("Lcom/x/LiteralValue;"),
+            vec!["com.x.LiteralValue".to_string()]
+        );
+        // A base type, `void` and a type variable have no package to import, and
+        // neither has a class of the default package.
+        assert_eq!(signature_binary_names("I"), Vec::<String>::new());
+        assert_eq!(signature_binary_names("TV;"), Vec::<String>::new());
+        assert_eq!(signature_binary_names("LFoo;"), Vec::<String>::new());
+        // A name is only claimed once its package and outer class are read, so a
+        // truncated signature still reports the class that was fully parsed.
+        assert_eq!(
+            signature_binary_names("Ljava/util/List<T"),
+            vec!["java.util.List".to_string()]
+        );
+        assert_eq!(signature_binary_names(""), Vec::<String>::new());
     }
 
     #[test]

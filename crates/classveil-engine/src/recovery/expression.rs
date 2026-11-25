@@ -5547,6 +5547,12 @@ impl<'a> Resolver<'a> {
             if let Some(plan) = self.lambda_reference(&fact, &site.name) {
                 return plan;
             }
+            // A synthetic lambda$ body exists in the model: emit the
+            // invocation with the synthetic method name so the AST layer
+            // can graft it as a real lambda expression (§14.5).
+            if let Some(plan) = self.lambda_graft_site(&fact, &site, descriptor, &ids) {
+                return plan;
+            }
             return self.dynamic_invocation(
                 &site,
                 descriptor,
@@ -5611,6 +5617,55 @@ impl<'a> Resolver<'a> {
             UncertaintyReason::UnsupportedLanguageFeature,
             format!(
                 "lambda site {name} is published as the referenced method: the body is a synthetic method this stage does not inline"
+            ),
+            codes::RCV_EXPR_008,
+            FindingLevel::Info,
+        ))
+    }
+
+    /// Emits a dynamic invocation whose method name is the synthetic
+    /// `lambda$*` implementation target, so the AST layer can graft the
+    /// recovered body inline as a lambda expression (§14.5).
+    fn lambda_graft_site(
+        &mut self,
+        fact: &DynamicSiteFact,
+        site: &MethodInvocation,
+        descriptor: &str,
+        ids: &[u32],
+    ) -> Option<Plan> {
+        let Some(DynamicArgumentFact::MethodHandle {
+            owner: Some(owner),
+            name: referenced,
+            descriptor: impl_desc,
+            ..
+        }) = fact.implementation_handle().cloned()
+        else {
+            return None;
+        };
+        if !referenced.starts_with("lambda$") {
+            return None;
+        }
+        let _ = descriptor; // the site descriptor is the SAM type, not the impl type
+        let method_owner = Some(self.owner_ref(&owner));
+        Some(Plan::capability(
+            Spec::Invoke(InvokeSpec {
+                method: JavaMethodReference {
+                    owner: method_owner,
+                    name: referenced.clone(),
+                    descriptor: impl_desc,
+                    declaration_id: None,
+                },
+                invocation_kind: InvocationKind::Dynamic,
+                surface: InvocationSurface::Dynamic,
+                receiver: None,
+                arguments: ids.iter().copied().map(Child::Ssa).collect(),
+                constructor: false,
+            }),
+            SemanticNodeStatus::Approximate,
+            UncertaintyReason::UnsupportedLanguageFeature,
+            format!(
+                "lambda site {} grafts synthetic body {}",
+                site.name, referenced
             ),
             codes::RCV_EXPR_008,
             FindingLevel::Info,
@@ -8721,9 +8776,9 @@ mod tests {
     #[test]
     fn a_recognized_lambda_site_stays_an_explicit_dynamic_invocation() {
         // `Runnable task() { return () -> { ... }; }`: the bootstrap is
-        // recognized as LambdaMetafactory, the body is a synthetic method
-        // this stage does not inline, so the call site stays visible and
-        // says why (§14.5 rows 1 and 7, §14.6, P2 of PLAN-001 §7.1).
+        // recognized as LambdaMetafactory, the implementation handle names
+        // a synthetic `lambda$*` method, so the site is published with that
+        // name so the AST layer can graft the recovered body inline (§14.5).
         let (result, codes) = dynamic_outcome(
             |builder| {
                 metafactory_site(
@@ -8746,7 +8801,7 @@ mod tests {
         };
         assert_eq!(semantics.invocation_kind, InvocationKind::Dynamic);
         assert_eq!(semantics.surface, InvocationSurface::Dynamic);
-        assert_eq!(semantics.method.name, "run");
+        assert_eq!(semantics.method.name, "lambda$task$0");
         assert_eq!(calls[0].status, SemanticNodeStatus::Approximate);
         assert!(
             codes.iter().any(|code| code == codes::RCV_EXPR_008),

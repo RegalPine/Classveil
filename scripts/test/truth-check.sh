@@ -15,15 +15,13 @@
 #                       so the counts are followed by a breakdown of the distinct
 #                       reasons: a shrinking count with a changing mix is still a
 #                       regression report, and the reasons say what to fix next.
-#   2. javac errors   - the exported source must compile. Import statements are a
-#                       documented non-goal of the decompiler, so the imports
-#                       found in the ground-truth source are spliced into the
-#                       exported file first; that isolates *body* correctness,
-#                       which is what this roadmap changes. Each file is compiled
-#                       on its own, and `TRUTH_CHECK_CP` lists the sibling
-#                       artifacts the target refers to, so an unavailable
-#                       dependency is not counted as engine damage. Third-party
-#                       jars (`~/.m2/repository`) belong there too.
+#   2. javac errors   - the exported source must compile as it stands, imports
+#                       included: the engine reconstructs them, so a missing or
+#                       wrong `import` is an engine error and is counted here.
+#                       Each file is compiled on its own, and `TRUTH_CHECK_CP`
+#                       lists the sibling artifacts the target refers to, so an
+#                       unavailable dependency is not counted as engine damage.
+#                       Third-party jars (`~/.m2/repository`) belong there too.
 #   3. signature diff - method signatures present in the source but absent from
 #                       the output (a lost body renders as nothing).
 #
@@ -59,29 +57,50 @@ rm -rf "$WORK"; mkdir -p "$HOME_DIR" "$OUT" "$JC/classes"
 
 # --- drive the CLI -------------------------------------------------------
 cargo build -q -p classveil-cli 2>/dev/null || true
-cargo run -q -p classveil-cli -- --home "$HOME_DIR" init >/dev/null 2>&1
+# `set -e` plus a silent redirect used to end the run with an empty report: one
+# artifact whose export failed (a stale id, a wiped --home) stopped the script
+# between the CLI calls and nothing was printed at all. Export failures are
+# counted and named instead, so a short export is visible as such.
+if ! cargo run -q -p classveil-cli -- --home "$HOME_DIR" init >/dev/null 2>&1; then
+    echo "classveil init failed (is --home $HOME_DIR usable?)" >&2
+    exit 1
+fi
 PID=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
         project create --name truth-check 2>/dev/null \
       | grep -vE "$FILTER" \
       | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['id'])")
+if [ -z "$PID" ]; then
+    echo "project create returned no id" >&2
+    exit 1
+fi
 ARTIFACTS=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
         decompile "$KIND" --project "$PID" "$TARGET" 2>/dev/null \
       | grep -vE "$FILTER" \
       | python3 -c "import sys,json;print(' '.join(json.load(sys.stdin)['data']['result']['artifact_ids']))")
+if [ -z "$ARTIFACTS" ]; then
+    echo "decompile of $TARGET produced no artifacts" >&2
+    exit 1
+fi
 
+FAILED=""
 for A in $ARTIFACTS; do
     NAME=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
             artifact show "$A" 2>/dev/null | grep -vE "$FILTER" \
             | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['display_name'])" 2>/dev/null)
-    [ -n "$NAME" ] || continue
+    [ -n "$NAME" ] || { FAILED="$FAILED $A(unresolved display name)"; continue; }
     case "$NAME" in *.java);; *) NAME="$NAME.java";; esac
-    cargo run -q -p classveil-cli -- --home "$HOME_DIR" artifact export "$A" \
-        --output-file "$OUT/$NAME" >/dev/null 2>&1
+    if ! cargo run -q -p classveil-cli -- --home "$HOME_DIR" artifact export "$A" \
+            --output-file "$OUT/$NAME" >/dev/null 2>&1; then
+        FAILED="$FAILED $A($NAME)"
+    fi
 done
 
 echo "target:    $TARGET ($KIND)"
 echo "sources:   $SRC_ROOT"
-echo "exported:  $(find "$OUT" -name '*.java' | wc -l | tr -d ' ') files"
+echo "exported:  $(find "$OUT" -name '*.java' | wc -l | tr -d ' ')/$(echo "$ARTIFACTS" | wc -w | tr -d ' ') artifacts"
+if [ -n "$FAILED" ]; then
+    echo "export failed for:$FAILED"
+fi
 
 # --- metric 1: placeholders ---------------------------------------------
 count() { grep -rhoE "$1" "$OUT" 2>/dev/null | wc -l | tr -d ' ' || true; }
@@ -103,27 +122,11 @@ grep -rhoE 'classveil: unknown (expression|statement): [^*]*' "$OUT" 2>/dev/null
   | sed -E 's/ *$//; s/\bb[0-9]+\b/bN/g; s/\bv[0-9]+\b/vN/g; s/offset [0-9]+/offset N/g; s/[0-9]+ (>|<|=)/N \1/g' \
   | sort | uniq -c | sort -rn | head -12 || true
 
-# --- metric 2: javac, with ground-truth imports spliced in --------------
-python3 - "$OUT" "$SRC_ROOT" "$JC" <<'PY'
-import pathlib, re, shutil, sys
-out, src_root, jc = map(pathlib.Path, sys.argv[1:4])
-sources = {}
-for path in src_root.rglob('*.java'):
-    sources.setdefault(path.stem, path)
-imports = re.compile(r'^\s*import\s+[^;]+;', re.M)
-for java in sorted(out.glob('*.java')):
-    text = java.read_text(encoding='utf-8')
-    twin = sources.get(java.stem)
-    if twin is not None:
-        extra = [line for line in imports.findall(twin.read_text(encoding='utf-8'))
-                 if '.target/truth-check' not in line]
-        if extra:
-            lines = text.splitlines()
-            at = next((i for i, l in enumerate(lines) if not l.startswith('package ')), 0)
-            lines[at:at] = extra
-            text = "\n".join(lines) + "\n"
-    (jc / java.name).write_text(text, encoding='utf-8')
-PY
+# --- metric 2: javac, on the source as the engine wrote it --------------
+# The exported files are compiled verbatim. Nothing is patched in from the
+# ground-truth source: an `import` the engine failed to reconstruct has to show
+# up as the `cannot find symbol` it really is.
+cp "$OUT"/*.java "$JC"/ 2>/dev/null || true
 
 CP="$TARGET"
 [ -d "$TARGET" ] && CP="tests/corpus/truth"
@@ -181,9 +184,9 @@ printf '%-24s %s\n' "javac errors" "$JAVAC_ERRORS"
 # `missing method body, or declare abstract` is the one javac message that
 # proves a recovered body was thrown away: the method is spelled as a prototype
 # in a class, which is never legal. It is called out separately because it is
-# damage, while most `cannot find symbol` lines are the documented import
-# non-goal. A file that fails to parse never reaches attribution, so this count
-# is a floor, not a total - `illegal start of expression` has to go to zero
+# damage of a different class than the `cannot find symbol` lines a lost type or
+# import produces. A file that fails to parse never reaches attribution, so this
+# count is a floor, not a total - `illegal start of expression` has to go to zero
 # before it can be read.
 DROPPED=$(printf '%s\n' "$JAVAC_OUTPUT" | grep -c 'missing method body' || true)
 printf '%-24s %s\n' "bodies dropped" "${DROPPED:-0}"
