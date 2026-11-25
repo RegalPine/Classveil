@@ -508,6 +508,58 @@ fn truth_array_element_loads_keep_their_bodies() {
     );
 }
 
+/// Phase 2 ratchet: a static call on another class keeps its owner, a static
+/// call on the own class does not, and a `char` argument stays a character.
+///
+/// Dropping the owner left `currentTimeMillis()` - which compiles only if the
+/// class happens to define that method, and here it does not. The character
+/// needed two fixes: the AST had nowhere to put an owner, and the verifier type
+/// of `char` is `int` (JVMS 2.3.6), so `append('\'')` and `append(39)` are
+/// indistinguishable in the IR unless the constant pool's descriptor text is
+/// carried through (§8.8, §8.9).
+#[test]
+fn truth_static_calls_keep_their_owner_and_char_types() {
+    let source = truth_sources("TruthCallSite");
+    for expected in [
+        "System.currentTimeMillis()",
+        "Integer.parseInt(text)",
+        "Math.max(value, 0)",
+        "String.valueOf(value)",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    // Same-class calls are what Java wrote: unqualified.
+    assert!(
+        source.contains("return clamped(value) * 2;"),
+        "a same-class static call must not gain a qualifier:\n{source}"
+    );
+    assert!(
+        !source.contains("TruthCallSite.clamped"),
+        "qualifying an own-class call is a lie about the source:\n{source}"
+    );
+    // Characters survive both spellings: a call argument and a folded
+    // concatenation part.
+    assert!(
+        source.contains("append(']')"),
+        "a char argument must render as a character literal:\n{source}"
+    );
+    assert!(
+        source.contains("append('\\'')"),
+        "the escaped quote must keep its escape:\n{source}"
+    );
+    assert!(
+        source.contains("+ '}'"),
+        "a folded concatenation part lost its character type:\n{source}"
+    );
+    assert!(
+        !source.contains("append(39)") && !source.contains("+ 125"),
+        "a character still rendered as its code point:\n{source}"
+    );
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

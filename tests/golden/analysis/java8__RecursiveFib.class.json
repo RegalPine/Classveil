@@ -197,6 +197,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "()V",
                   "name": "<init>",
                   "owner": "java/lang/Object",
                   "parameters": [],
@@ -839,6 +840,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(I)J",
                   "name": "fib",
                   "owner": "RecursiveFib",
                   "parameters": [
@@ -908,6 +910,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(I)J",
                   "name": "fib",
                   "owner": "RecursiveFib",
                   "parameters": [
@@ -1685,6 +1688,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(I)Z",
                   "name": "isOdd",
                   "owner": "RecursiveFib",
                   "parameters": [
@@ -2476,6 +2480,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(I)Z",
                   "name": "isEven",
                   "owner": "RecursiveFib",
                   "parameters": [

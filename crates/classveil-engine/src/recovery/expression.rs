@@ -1614,6 +1614,9 @@ struct Folds {
     aliases: BTreeMap<u32, u32>,
     /// `toString` value → concatenation parts in evaluation order.
     concatenations: BTreeMap<u32, Vec<Child>>,
+    /// Concatenation parts whose `append` formal is declared `char`, mapped to
+    /// the code point the bytecode loaded as an int (§8.9, §13.1).
+    char_arguments: BTreeMap<u32, u32>,
 }
 
 /// Builder types whose append/toString chain javac emits for `+`.
@@ -1632,7 +1635,8 @@ impl Folds {
         // §8.8 must not hand those values a node of their own afterwards.
         if options.allow_string_concat_recovery {
             for value in &ssa.values {
-                let Some(parts) = concatenation_parts(ssa, def_use, value) else {
+                let mut chars = BTreeMap::new();
+                let Some(parts) = concatenation_parts(ssa, def_use, value, &mut chars) else {
                     continue;
                 };
                 let Some(members) = chain_members(ssa, def_use, value) else {
@@ -1645,6 +1649,9 @@ impl Folds {
                     folds.aliases.insert(member, value.id.0);
                 }
                 folds.concatenations.insert(value.id.0, parts);
+                // Only a chain that folded completely may rename its parts;
+                // a chain rejected later keeps its int constants untouched.
+                folds.char_arguments.extend(chars);
             }
         }
         // §8.8: `new` paired with the `<init>` that consumes it.
@@ -1742,6 +1749,7 @@ fn concatenation_parts(
     ssa: &SsaFunction,
     def_use: &DefUseInfo,
     value: &IrValue,
+    chars: &mut BTreeMap<u32, u32>,
 ) -> Option<Vec<Child>> {
     let IrOperation::Call { kind, site, inputs } = &value.operation else {
         return None;
@@ -1779,6 +1787,17 @@ fn concatenation_parts(
                     return None;
                 }
                 parts.push(Child::Ssa(inputs[1].0));
+                // `append` is overloaded on every primitive, and the verifier
+                // type of `char` is `int`, so only the descriptor separates
+                // `append('}')` from `append(125)`. Record the code point so the
+                // constant can be spelled as the character it was (§8.9).
+                if site.descriptor.starts_with("(C)")
+                    && let Some(argument) = ssa.value(inputs[1])
+                    && let IrOperation::Constant(IrConstant::Int(code)) = &argument.operation
+                    && let Some(0..=0x10_FFFF) = u32::try_from(*code).ok()
+                {
+                    chars.insert(inputs[1].0, *code as u32);
+                }
                 current = inputs[0].0;
             }
             IrOperation::ObjectCreation { .. } => {
@@ -3944,7 +3963,15 @@ impl<'a> Resolver<'a> {
     /// One materialized constant (§8.1).
     fn plan_constant(&mut self, value: u32, constant: IrConstant) -> Plan {
         let semantic = match constant {
-            IrConstant::Int(v) => JavaConstantSemantic::Int(v),
+            IrConstant::Int(v) => match self.folds.char_arguments.get(&value) {
+                // A character reaches the stack as an int (`bipush 39`); the
+                // consuming `append(C)` is what proves it was written as a
+                // character literal (§8.9).
+                Some(&code) => char::from_u32(code).map_or(JavaConstantSemantic::Int(v), |c| {
+                    JavaConstantSemantic::Char(c)
+                }),
+                None => JavaConstantSemantic::Int(v),
+            },
             IrConstant::Long(v) => JavaConstantSemantic::Long(v),
             IrConstant::Float(v) => JavaConstantSemantic::Float(v),
             IrConstant::Double(v) => JavaConstantSemantic::Double(v),
@@ -4454,7 +4481,12 @@ impl<'a> Resolver<'a> {
         let method = JavaMethodReference {
             owner,
             name: site.name.clone(),
-            descriptor: descriptor.clone(),
+            // The declared text, not the rebuilt one: reconstructing from
+            // `site.parameters` turns every `char`, `byte`, `short` and `boolean`
+            // formal into `I`, because that is their verifier category, and the
+            // AST would then have no way to know `append('\'')` was not
+            // `append(39)` (§8.9).
+            descriptor: site.descriptor.clone(),
             declaration_id: None,
         };
         let invocation_kind = match kind {

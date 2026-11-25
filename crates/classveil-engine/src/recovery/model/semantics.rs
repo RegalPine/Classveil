@@ -22,6 +22,14 @@ pub enum JavaConstantSemantic {
     /// `int` constant (also carries `boolean`/`byte`/`char`/`short`
     /// values widened per JVMS 4.4).
     Int(i32),
+    /// `char` constant.
+    ///
+    /// The JVM has no character verification type - `char` loads as `int`
+    /// (JVMS 2.3.6) - so the distinction only survives in the descriptor of the
+    /// method or field that consumes the value. Recovery records it here once a
+    /// call's declared parameter says `char`, so source generation can write
+    /// `'\''` rather than `39` (JRX-M4-003 §8.9, §13.1).
+    Char(char),
     /// `long` constant.
     Long(i64),
     /// `float` constant, raw value preserved.

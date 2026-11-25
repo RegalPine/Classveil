@@ -1039,7 +1039,14 @@ impl<'a> Generator<'a> {
                         self.render_expression(receiver),
                         invocation.name
                     ),
-                    None => format!("{}({joined})", invocation.name),
+                    None => {
+                        let owner = invocation
+                            .qualifier
+                            .as_deref()
+                            .map(|owner| format!("{owner}."))
+                            .unwrap_or_default();
+                        format!("{owner}{}({joined})", invocation.name)
+                    }
                 }
             }
             AstNodeKind::NewInstance { created, arguments } => {
@@ -1661,6 +1668,7 @@ mod tests {
         });
         let call = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {
             receiver: Some(count),
+            qualifier: None,
             name: "compute".to_string(),
             arguments: vec![one, two],
         }));
@@ -1681,6 +1689,7 @@ mod tests {
         });
         let add_all = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {
             receiver: None,
+            qualifier: None,
             name: "addAll".to_string(),
             arguments: vec![array_init],
         }));

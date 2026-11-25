@@ -261,6 +261,14 @@ pub struct MethodInvocation {
     pub parameters: Vec<VerificationType>,
     /// Return verification type; `None` for void.
     pub return_type: Option<VerificationType>,
+    /// Descriptor text exactly as the constant pool records it.
+    ///
+    /// `parameters` cannot carry this: the verifier category of `char`, `byte`,
+    /// `short` and `boolean` is `int` (JVMS 2.3.6, 2.11.1), so a resolved call
+    /// site cannot tell `append(C)` from `append(I)`. Source recovery needs the
+    /// distinction to write a character literal instead of the number 39
+    /// (JRX-M4-003 §8.9).
+    pub descriptor: String,
 }
 
 fn unresolved(index: ConstantPoolIndex, what: &str) -> SemanticError {
@@ -342,6 +350,7 @@ fn invocation_from_descriptor(
         name,
         parameters,
         return_type,
+        descriptor: descriptor.to_string(),
     })
 }
 

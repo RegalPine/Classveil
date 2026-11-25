@@ -18,11 +18,12 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::model::{
-    InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId, JavaExpressionKind,
-    JavaExpressionSemantic, JavaMethodId, JavaModifierSet, JavaOperator, JavaSemanticModel,
-    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, JavaVariableId,
-    JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
+    InvocationKind, InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId,
+    JavaExpressionKind, JavaExpressionSemantic, JavaMethodId, JavaModifierSet, JavaOperator,
+    JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef,
+    JavaVariableId, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
+use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor};
 
 /// Marker for a local whose name the variable stage never settled.
 ///
@@ -652,6 +653,9 @@ pub struct CatchPayload {
 pub struct MethodInvocationPayload {
     /// 接收者。
     pub receiver: Option<AstNodeId>,
+    /// Owner spelling of a static call on another type (`System` in
+    /// `System.currentTimeMillis()`), `None` when the call is unqualified.
+    pub qualifier: Option<String>,
     /// 方法名。
     pub name: String,
     /// 实参。
@@ -1299,6 +1303,11 @@ struct Builder {
     status: JavaAstStatus,
     diagnostics: Vec<AstDiagnostic>,
     method_id: Option<JavaMethodId>,
+    /// Simple name of the type being projected. A static call on another class
+    /// has to keep its owner (`System.currentTimeMillis()`), while one on the
+    /// current class must not gain a redundant qualifier, so the projection
+    /// needs to tell the two apart (§8.8).
+    class_name: Option<String>,
 }
 
 impl Builder {
@@ -1377,6 +1386,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         status: JavaAstStatus::Complete,
         diagnostics: Vec::new(),
         method_id: None,
+        class_name: None,
     };
 
     // A1：编译单元 + package。
@@ -1435,6 +1445,9 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
 /// A2–A9：类型声明及其成员。
 fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> AstNodeId {
     let class = &model.class;
+    // Members are projected under the class being declared, so a static call
+    // can decide whether its owner is `this` class or another one.
+    builder.class_name = Some(class.name.clone());
     let status = status_from_node(class.status);
     let superclass = class
         .superclass
@@ -1929,14 +1942,25 @@ fn build_expression(
                     .as_ref()
                     .map(|receiver| build_expression(builder, receiver, method_id, index)),
             };
+            // A static call on a *different* class has to carry its owner:
+            // dropping it leaves `currentTimeMillis()`, which resolves to
+            // nothing. Same-class and inherited-instance calls stay bare, which
+            // is the spelling Java used (§8.8).
+            let qualifier = match invocation.invocation_kind {
+                InvocationKind::Static if receiver.is_none() => invocation
+                    .method
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.display_name.as_deref())
+                    .filter(|owner| Some(*owner) != builder.class_name.as_deref())
+                    .map(str::to_owned),
+                _ => None,
+            };
             AstNodeKind::MethodInvocation(MethodInvocationPayload {
                 receiver,
+                qualifier,
                 name: invocation.method.name.clone(),
-                arguments: invocation
-                    .arguments
-                    .iter()
-                    .map(|argument| build_expression(builder, argument, method_id, index))
-                    .collect(),
+                arguments: typed_arguments(builder, invocation, method_id, index),
             })
         }
         // `new T(...)` becomes a NewInstance; a chained `super(...)` / `this(...)`
@@ -1953,8 +1977,17 @@ fn build_expression(
                         created: build_type_ref(builder, owner),
                         arguments,
                     },
-                    None => AstNodeKind::UnknownExpression("unresolved created type".to_string()),
+                    // `new` always names a type; when the pool entry never
+                    // resolved, the type is what is missing, so the marker says
+                    // that rather than dropping the whole call (§8.8).
+                    None => AstNodeKind::UnknownExpression("new <unresolved type>".to_string()),
                 },
+                // A constructor reached through `super(...)` / `this(...)` is an
+                // implicit-this delegation: `receiver` is provably slot zero, so
+                // the call is spelled without a member selector. `owner_is_super`
+                // decides `super` versus `this`; an unresolved owner stays
+                // explicit rather than guessing which one the source wrote
+                // (§8.7, JVMS 6.5 invokespecial).
                 InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer => {
                     let is_super = invocation.surface == InvocationSurface::SuperCall;
                     let receiver = builder.push(
@@ -1968,13 +2001,21 @@ fn build_expression(
                     );
                     AstNodeKind::MethodInvocation(MethodInvocationPayload {
                         receiver: Some(receiver),
+                        qualifier: None,
                         // An empty name is the generator's cue to spell
                         // `super(...)` / `this(...)` with no member selector.
                         name: String::new(),
                         arguments,
                     })
                 }
-                _ => AstNodeKind::UnknownExpression("constructor call".to_string()),
+                // A `Call`/`Dynamic`/`Unknown` surface has no provable Java
+                // spelling: `<init>` is only ever written as `new T(...)`,
+                // `super(...)` or `this(...)`, so the marker names the surface
+                // that blocked it instead of claiming a generic "constructor
+                // call" (§12.16).
+                other => AstNodeKind::UnknownExpression(format!(
+                    "`<init>` reached through a {other:?} surface"
+                )),
             }
         }
         JavaExpressionKind::NewObject { created, arguments } => AstNodeKind::NewInstance {
@@ -2113,6 +2154,7 @@ fn is_prefix_operator(operator: JavaOperator) -> bool {
 fn literal_text(constant: &JavaConstantSemantic) -> Option<String> {
     Some(match constant {
         JavaConstantSemantic::Int(value) => value.to_string(),
+        JavaConstantSemantic::Char(value) => char_literal(*value),
         JavaConstantSemantic::Long(value) => format!("{value}L"),
         // `{:?}` keeps the decimal point Java requires (`1.0f`, not `1f`).
         JavaConstantSemantic::Float(value) => format!("{value:?}f"),
@@ -2122,6 +2164,67 @@ fn literal_text(constant: &JavaConstantSemantic) -> Option<String> {
         JavaConstantSemantic::Null => "null".to_string(),
         JavaConstantSemantic::Class(_) | JavaConstantSemantic::Unknown => return None,
     })
+}
+
+/// Projects the arguments of one call against the parameter types its
+/// descriptor declares.
+///
+/// A `char` formal is the case that matters: javac loads a character constant as
+/// an int (`bipush 39`) and the JVM keeps it that way, so the byte code records
+/// the character type only in the invoked method's descriptor. Without that cue
+/// `builder.append('\'')` came out as `append(39)`, which compiles against the
+/// `append(int)` overload and changes the printed text (§8.9, JVMS 6.5).
+fn typed_arguments(
+    builder: &mut Builder,
+    invocation: &super::model::JavaInvocationSemantic,
+    method_id: &JavaMethodId,
+    index: &BodyIndex<'_>,
+) -> Vec<AstNodeId> {
+    let parameters = parse_method_descriptor(&invocation.method.descriptor)
+        .map(|parsed| parsed.parameters)
+        .unwrap_or_default();
+    invocation
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(position, argument)| {
+            if matches!(
+                parameters.get(position),
+                Some(FieldType::Base(BaseType::Char))
+            ) && let Some(expression) = index.expressions.get(argument)
+                && let JavaExpressionKind::Literal(JavaConstantSemantic::Int(value)) =
+                    &expression.expression_kind
+                && let Some(character) = u32::try_from(*value).ok().and_then(char::from_u32)
+            {
+                return builder.push(
+                    AstNodeKind::Literal(LiteralPayload {
+                        text: char_literal(character),
+                    }),
+                    status_from_node(expression.status),
+                    AstProvenance::synthetic(),
+                );
+            }
+            build_expression(builder, argument, method_id, index)
+        })
+        .collect()
+}
+
+/// Renders a `char` literal with the escapes JLS §3.10.5 requires.
+fn char_literal(character: char) -> String {
+    let body = match character {
+        '\'' => "\\'".to_string(),
+        '\\' => "\\\\".to_string(),
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        '\u{8}' => "\\b".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        other if (other as u32) < 0x20 || (other as u32) > 0x7e => {
+            format!("\\u{:04x}", other as u32)
+        }
+        other => other.to_string(),
+    };
+    format!("'{body}'")
 }
 
 /// Renders a Java string literal, escaping what JLS §3.10.6 requires so the
@@ -2256,6 +2359,7 @@ mod tests {
             status: JavaAstStatus::Complete,
             diagnostics: Vec::new(),
             method_id: None,
+            class_name: None,
         };
         builder.push(
             AstNodeKind::EmptyStatement,
@@ -2399,6 +2503,7 @@ mod tests {
             status: JavaAstStatus::Complete,
             diagnostics: Vec::new(),
             method_id: None,
+            class_name: None,
         };
         assert!(matches!(
             named_type_kind(&mut builder, "int"),

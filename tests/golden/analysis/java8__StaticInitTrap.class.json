@@ -197,6 +197,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "()V",
                   "name": "<init>",
                   "owner": "java/lang/Object",
                   "parameters": [],
@@ -1468,6 +1469,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(Ljava/lang/String;)Ljava/lang/Class;",
                   "name": "forName",
                   "owner": "java/lang/Class",
                   "parameters": [

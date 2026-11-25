@@ -197,6 +197,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "()V",
                   "name": "<init>",
                   "owner": "java/lang/Object",
                   "parameters": [],

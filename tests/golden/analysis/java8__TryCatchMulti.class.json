@@ -197,6 +197,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "()V",
                   "name": "<init>",
                   "owner": "java/lang/Object",
                   "parameters": [],
@@ -1145,6 +1146,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "(Ljava/lang/String;)V",
                   "name": "<init>",
                   "owner": "java/lang/ClassCastException",
                   "parameters": [
@@ -1220,6 +1222,7 @@
                 ],
                 "kind": "Static",
                 "site": {
+                  "descriptor": "(I)Ljava/lang/String;",
                   "name": "toString",
                   "owner": "java/lang/Integer",
                   "parameters": [

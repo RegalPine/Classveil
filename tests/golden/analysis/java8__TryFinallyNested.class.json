@@ -197,6 +197,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "()V",
                   "name": "<init>",
                   "owner": "java/lang/Object",
                   "parameters": [],
@@ -1707,6 +1708,7 @@
                 ],
                 "kind": "Special",
                 "site": {
+                  "descriptor": "(Ljava/lang/String;)V",
                   "name": "<init>",
                   "owner": "java/lang/IllegalArgumentException",
                   "parameters": [
