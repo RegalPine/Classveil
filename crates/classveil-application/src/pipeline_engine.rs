@@ -20,6 +20,7 @@
 //! - `Partial`/`Unsupported` are never promoted to `Completed` (§10.4);
 //! - a per-class failure is isolated and other classes still run (§11.2).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -124,7 +125,41 @@ impl EnginePipeline {
         let mut diagnostics: Vec<PipelineDiagnostic> = Vec::new();
         let mut totals = (0u64, 0u64, 0u64, 0u64); // total, completed, partial, failed
 
+        // Group member classes with their outer class so one
+        // `RecoveryRequest` carries `Outer.class` alongside every
+        // `Outer$Inner.class` the manifest can see (JVMS 4.7.3: an
+        // InnerClasses entry is the only evidence that the two files
+        // spell one Java declaration). Without the grouping the engine
+        // sees a lone member class file and, correctly, publishes it
+        // as a top-level unit - which then breaks the outer body's
+        // `State`/`Snapshot` references (JLS 8.5). A member whose
+        // outer is not in this manifest (split inputs, module-info
+        // filtering) is left alone so the entry is never silently
+        // dropped.
+        let mut binary_names: BTreeSet<&str> = BTreeSet::new();
+        for entry in &manifest.entries {
+            if let Some(name) = entry.binary_name.as_deref() {
+                binary_names.insert(name);
+            }
+        }
+        let mut members_of: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut claimed: BTreeSet<usize> = BTreeSet::new();
         for (index, entry) in manifest.entries.iter().enumerate() {
+            let Some(name) = entry.binary_name.as_deref() else {
+                continue;
+            };
+            let Some(at) = name.find('$') else { continue };
+            let outer = &name[..at];
+            if binary_names.contains(outer) {
+                members_of.entry(outer).or_default().push(index);
+                claimed.insert(index);
+            }
+        }
+
+        for (index, entry) in manifest.entries.iter().enumerate() {
+            if claimed.contains(&index) {
+                continue;
+            }
             if token.is_cancelled() {
                 cancelled = true;
                 break;
@@ -149,9 +184,27 @@ impl EnginePipeline {
                 }
             };
 
+            let mut inputs = vec![RecoveryInput::ClassBytes(bytes)];
+            // Feed every claimed member class alongside the outer one. A
+            // read failure drops just that member; the outer class then
+            // publishes it as a companion unit (the engine's default).
+            if let Some(name) = entry.binary_name.as_deref()
+                && let Some(members) = members_of.get(name)
+            {
+                for &member_index in members {
+                    let member = &manifest.entries[member_index];
+                    if let Ok(member_bytes) = self
+                        .content
+                        .read_entry(&member.source_locator, &self.limits)
+                    {
+                        inputs.push(RecoveryInput::ClassBytes(member_bytes));
+                    }
+                }
+            }
+
             let request = RecoveryRequest {
                 request_id: RecoveryRequestId(format!("{}#{index}", job.task_id.as_str())),
-                inputs: vec![RecoveryInput::ClassBytes(bytes)],
+                inputs,
                 scope: RecoveryScopeDescriptor::Class,
                 options: options.clone(),
             };
