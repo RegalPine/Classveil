@@ -445,6 +445,40 @@ fn truth_parameters_are_declared_with_their_debug_names() {
     );
 }
 
+/// Phase 3 ratchet: the first store of a `LocalVariableTable` slot becomes a
+/// typed declaration, and no statement is spelled with a variable identity.
+///
+/// Two defects met here. The debug range begins at the instruction *after* the
+/// store, so the equality test in `declaration_plan` never matched and every
+/// first write degraded to a bare assignment (`builder = ...`, which does not
+/// compile). And `build_statement` spelled a declarator with `format!("{var}")`,
+/// leaking `var:Class.method:(..)V:s2@9` into the source while M4-F had already
+/// settled both the name and the type.
+#[test]
+fn truth_locals_are_declared_with_name_and_type() {
+    let source = truth_sources("TruthTypeShapes");
+    assert!(
+        source.contains("StringBuilder builder = new StringBuilder(head);"),
+        "the first store of `builder` must read as a typed declaration:\n{source}"
+    );
+    assert!(
+        !source.contains("builder = builder ="),
+        "a declaration must not repeat the assignment it declares:\n{source}"
+    );
+    for class in [
+        "TruthNaming",
+        "TruthConditionValues",
+        "TruthCallSite",
+        "TruthTypeShapes",
+    ] {
+        let source = truth_sources(class);
+        assert!(
+            !source.contains("var:"),
+            "{class}: a variable identity leaked into the source:\n{source}"
+        );
+    }
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

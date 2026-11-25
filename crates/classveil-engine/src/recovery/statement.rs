@@ -1596,6 +1596,21 @@ impl<'a> StatementRun<'a> {
     }
 }
 
+/// Whether a `LocalVariableTable` range beginning at `start` identifies the
+/// store at `store` as the variable's declaration.
+///
+/// javac opens the range at the instruction *after* the store that brings the
+/// variable into scope, so strict equality against the store offset never
+/// matches and the first write degrades to a plain assignment (§9.3). The gap is
+/// the store instruction's own width: `astore_n` is one byte while the explicit
+/// `astore index` form is two, and `wide astore` reaches four (JVMS 6.11-6.12,
+/// 6.25). This is the same slack `MethodSemanticInput::debug_name_for_store`
+/// grants when it names the assignment target, so the declaration and the
+/// reference cannot disagree.
+fn debug_range_starts_at_store(start: u32, store: u32) -> bool {
+    start == store || (start > store && start - store <= 4)
+}
+
 /// Computes the slot access facts of §9.3 over the whole method.
 fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
     let mut facts = SlotFacts::default();
@@ -2376,21 +2391,42 @@ impl StatementRun<'_> {
             };
         }
         if self.options.preserve_debug_variables && self.has_debug_metadata {
-            let fact = self
+            // A slot can carry several ranges - javac reuses slots for distinct
+            // variables - so the row that matters is the one beginning at this
+            // store, not merely the first row mentioning the slot.
+            let rows = self
                 .request_input
                 .debug_variables
                 .iter()
-                .find(|fact| fact.slot == slot);
-            if let Some(fact) = fact {
+                .filter(|fact| fact.slot == slot)
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
                 // Debug metadata is direct evidence of where the
                 // variable begins: a write at the range start is the
                 // declaration, any other write is an assignment
                 // inside its lifetime (§9.3).
-                if fact.start_offset == site.bytecode_offset {
+                let declared_by = rows.iter().copied().find(|fact| {
+                    debug_range_starts_at_store(fact.start_offset, site.bytecode_offset)
+                });
+                if let Some(fact) = declared_by {
+                    // M4-F keys a variable's identity on the first range of its
+                    // (slot, name) group, so this reference has to be built the
+                    // same way. Minting it from the store offset names a variable
+                    // nobody declared, and the statement then degrades into a
+                    // synthetic temporary carrying a leaked `var:` id (§9.2,
+                    // ADR-037).
+                    let first_start = self
+                        .request_input
+                        .debug_variables
+                        .iter()
+                        .filter(|other| other.slot == slot && other.name == fact.name)
+                        .map(|other| other.start_offset)
+                        .min()
+                        .unwrap_or(fact.start_offset);
                     return DeclarationPlan::WithStatement {
                         evidence: DeclarationEvidence::DebugRangeStart,
                         placement: self.placement_for(slot),
-                        variable: self.variable_id(slot, site.bytecode_offset),
+                        variable: self.variable_id(slot, first_start),
                         value,
                     };
                 }

@@ -20,9 +20,31 @@ use serde::Serialize;
 use super::model::{
     InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId, JavaExpressionKind,
     JavaExpressionSemantic, JavaMethodId, JavaModifierSet, JavaOperator, JavaSemanticModel,
-    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, SemanticConfidence,
-    SemanticNodeStatus,
+    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, JavaVariableId,
+    JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
+
+/// Marker for a local whose name the variable stage never settled.
+///
+/// It is deliberately not a legal identifier: substituting a plausible `local3`
+/// would present a guess as recovered source, and the previous behaviour of
+/// printing the variable identity produced text that was neither valid nor
+/// obviously incomplete (JRX-CORE-009 §11.2).
+const UNNAMED_LOCAL: &str = "?";
+
+/// Reduces a declaration's anchored expression to its initializer.
+///
+/// The first write of a slot is modelled as an assignment, and a declaration
+/// statement anchors on it. Returning the assigned value drops the redundant
+/// target, which the declaration itself already states; anything that is not an
+/// assignment (a merge-fed declaration, say) is passed through untouched (§9.3).
+fn declaration_value(index: &BodyIndex<'_>, id: &JavaExpressionId) -> Option<JavaExpressionId> {
+    let expression = index.expressions.get(id)?;
+    match &expression.expression_kind {
+        JavaExpressionKind::Assignment => expression.operands.get(1).cloned(),
+        _ => Some(id.clone()),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 节点基础设施（§5）
@@ -1566,15 +1588,19 @@ fn build_method(
     )
 }
 
-/// 方法体索引：statements/expressions 按 id 建映射。
+/// 方法体索引：statements/expressions/variables 按 id 建映射。
 struct BodyIndex<'m> {
     statements: BTreeMap<JavaStatementId, &'m JavaStatementSemantic>,
     expressions: BTreeMap<JavaExpressionId, &'m JavaExpressionSemantic>,
+    /// M4-F's recovered variables, so a declaration can be spelled with the
+    /// name and type the variable stage settled on rather than its identity.
+    variables: BTreeMap<JavaVariableId, &'m JavaVariableSemantic>,
 }
 
 fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> BodyIndex<'m> {
     let mut statements = BTreeMap::new();
     let mut expressions = BTreeMap::new();
+    let mut variables = BTreeMap::new();
     for method in &model.class.methods {
         if method.method_id != *method_id {
             continue;
@@ -1588,10 +1614,14 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
         for expression in &body.expressions {
             expressions.insert(expression.expression_id.clone(), expression);
         }
+        for variable in &body.variables {
+            variables.insert(variable.variable_id.clone(), variable);
+        }
     }
     BodyIndex {
         statements,
         expressions,
+        variables,
     }
 }
 
@@ -1628,28 +1658,54 @@ fn build_statement(
             // A single declared variable takes the statement's one initializer
             // expression; with several declarators the mapping is not recoverable
             // from the model, so none is invented (§9.3).
+            //
+            // The statement anchors on the write itself, which for a first store
+            // is an assignment expression. A declaration already names that
+            // variable, so the assignment is unwrapped to its value: leaving it
+            // rendered `StringBuilder builder = builder = new StringBuilder(head)`.
             let initializer = if statement.declared.len() == 1 {
                 statement
                     .expressions
                     .first()
-                    .map(|id| build_expression(builder, id, method_id, index))
+                    .and_then(|id| declaration_value(index, id))
+                    .map(|id| build_expression(builder, &id, method_id, index))
             } else {
                 None
             };
+            // The name and the type come from M4-F. Spelling a declarator with
+            // its identity instead printed `var:Class.method:(...)V:s2@9 = ...`
+            // into the source: not Java, and it hid the fact that the variable
+            // stage had already settled both (§11.2, AC-021).
+            let resolved = statement
+                .declared
+                .iter()
+                .map(|var| index.variables.get(var).copied())
+                .collect::<Vec<Option<&JavaVariableSemantic>>>();
+            let declared_type = resolved
+                .iter()
+                .flatten()
+                .next()
+                .map(|variable| build_type_ref(builder, &variable.variable_type))
+                .unwrap_or_else(|| {
+                    builder.push(
+                        AstNodeKind::UnknownType,
+                        AstNodeStatus::Partial,
+                        AstProvenance::synthetic(),
+                    )
+                });
+            let declarators = resolved
+                .iter()
+                .map(|found| VariableDeclarator {
+                    name: found
+                        .and_then(|variable| variable.name.as_deref())
+                        .unwrap_or(UNNAMED_LOCAL)
+                        .to_string(),
+                    initializer,
+                })
+                .collect();
             AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
-                declared_type: builder.push(
-                    AstNodeKind::UnknownType,
-                    AstNodeStatus::Partial,
-                    AstProvenance::synthetic(),
-                ),
-                declarators: statement
-                    .declared
-                    .iter()
-                    .map(|var| VariableDeclarator {
-                        name: format!("{var}"),
-                        initializer,
-                    })
-                    .collect(),
+                declared_type,
+                declarators,
             })
         }
         JavaStatementKind::If { has_else } => {
