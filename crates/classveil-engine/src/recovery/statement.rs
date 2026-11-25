@@ -1829,6 +1829,18 @@ impl StatementRun<'_> {
             self.mark_emitted_for(anchor, kind, built);
             return;
         }
+        if self.graph.is_alias(site.value) {
+            // §6.3: this operation's value has no node of its own — the node
+            // the binding names also explains the value it was folded from
+            // (javac's `new`/`<init>`/`append` chain of a concatenation, an
+            // implicit widening, an invisible box). The operation is
+            // therefore an expression internal (§7.3) and opens no statement:
+            // publishing the shared anchor once per bytecode operation it
+            // explains is exactly the duplicate evaluation §7.5 forbids, and
+            // it used to fail every method that concatenates.
+            self.mark_emitted_for(anchor, kind, built);
+            return;
+        }
         let Some(node) = self.graph.node(anchor) else {
             return;
         };
@@ -5903,6 +5915,7 @@ mod tests {
             dependencies: Vec::new(),
             status: ExpressionRecoveryStatus::Unsupported,
             value_bindings: BTreeMap::new(),
+            value_aliases: BTreeSet::new(),
             phi_inputs: BTreeMap::new(),
             branch_conditions: BTreeMap::new(),
             folded_branches: BTreeSet::new(),

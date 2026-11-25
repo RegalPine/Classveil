@@ -896,6 +896,11 @@ pub struct ExpressionGraph {
     /// construction produced (§6.3: one expression may explain several
     /// SSA values).
     pub value_bindings: BTreeMap<u32, JavaExpressionId>,
+    /// SSA values with no node of their own: the node their binding names
+    /// explains several values at once (§6.3). An IR operation whose result
+    /// is aliased is an expression internal (§7.3), so it opens no
+    /// statement and may not publish that node a second time (§7.5).
+    pub value_aliases: BTreeSet<u32>,
     /// Phi nodes kept unexpanded, with their incoming SSA values (§7.4).
     pub phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
     /// CFG block → the boolean comparison a branch's opcode tests on its
@@ -936,6 +941,11 @@ impl ExpressionGraph {
     /// Node explaining one SSA value.
     pub fn binding(&self, value: u32) -> Option<&JavaExpressionId> {
         self.value_bindings.get(&value)
+    }
+
+    /// Whether one SSA value is spelled by another value's node (§6.3).
+    pub fn is_alias(&self, value: u32) -> bool {
+        self.value_aliases.contains(&value)
     }
 
     /// Number of residual (unrecovered) nodes.
@@ -3188,6 +3198,10 @@ struct Resolver<'a> {
     context: &'a str,
     /// SSA value → published node, including folded aliases (§6.3).
     bindings: BTreeMap<u32, JavaExpressionId>,
+    /// SSA values that got no node of their own because another value's
+    /// node explains them (§6.3: the `new`/`<init>`/builder chain, an
+    /// implicit widening, an invisible box).
+    aliases: BTreeSet<u32>,
     /// Planned-but-not-yet-committed values.
     plans: BTreeMap<u32, Plan>,
     /// Values on the current path: the cycle detector of §19.2.
@@ -3257,6 +3271,7 @@ impl<'a> Resolver<'a> {
             types,
             context,
             bindings: BTreeMap::new(),
+            aliases: BTreeSet::new(),
             plans: BTreeMap::new(),
             on_path: BTreeSet::new(),
             nodes: Vec::new(),
@@ -3724,6 +3739,10 @@ impl<'a> Resolver<'a> {
             Build::Alias { target } => {
                 if let Some(id) = self.bindings.get(&target).cloned() {
                     self.bindings.insert(value, id);
+                    // §6.3: the value lives inside another value's
+                    // expression, so no statement of its own may spell it
+                    // again. The set is what later stages need to know.
+                    self.aliases.insert(value);
                     // §19.1: folding adds no syntax level, so the
                     // consumer sees the depth of the value folded into.
                     let depth = self.depths.get(&target).copied().unwrap_or(1);
@@ -4266,29 +4285,32 @@ impl<'a> Resolver<'a> {
                 operands.push(self.added_node(parent, &implicit));
             }
         }
-        // §11.2 with §7.5 rows 4-6: a comparison synthesized for a branch guard
-        // is an expression over the values the branch consumed, so it may not
-        // claim more than they allow. `this.content == null` reads a field, and a
-        // field read is recorded as shared-and-possibly-throwing; leaving the
-        // guard pure while its operand is not is what `check_side_effects`
-        // rejects, and the class then degrades to `Failed` instead of reporting a
-        // partial method.
+        // §11.2 with §7.5 rows 4-6: an added node is spelled around SSA values
+        // it does not own, so it may not claim more purity than they allow.
+        // `this.content == null` reads a field, and a field read is recorded as
+        // shared-and-possibly-throwing; `foo().field = x` evaluates `foo()`
+        // before the write; `a[i] = x` evaluates `a` and `i` first, so a node
+        // that reads like `a[i]` while hiding that `a` is a `newarray` drops an
+        // effect its own operand declares (the `new int[] { 1, 2 }` shape).
+        // Leaving any of those behind is what `check_side_effects` rejects, and
+        // the class then degrades to `Failed` instead of reporting a partial
+        // method.
         //
-        // Only guards aggregate. A store target is not an expression over its
-        // operands - the write's own effect is the whole story, and inheriting
-        // the stored value's flags there would suppress the target's inlining and
-        // cost entire statement chains, e.g. an enum's `<clinit>`.
-        if matches!(spec, AddedSpec::Guard { .. }) {
-            for operand in &operands {
-                if let Some(summary) = self
-                    .nodes
-                    .iter()
-                    .find(|node| &node.id == operand)
-                    .map(|node| node.side_effects.clone())
-                {
-                    effects = effects.merge(&summary);
-                }
-            }
+        // Aggregating exactly `spec.dependencies()` is what makes the node agree
+        // with its parent: `child_effect` charges the parent with the same base
+        // effect plus the same dependencies, so the two sides can no longer
+        // diverge. Targets that read no value (a local store, a static field,
+        // a literal) have no dependencies and therefore keep their own effect
+        // as the whole story - inheriting the *stored* value's flags there would
+        // suppress the target's inlining and cost entire statement chains, e.g.
+        // an enum's `<clinit>`.
+        for dependency in spec.dependencies() {
+            let summary = self
+                .effects
+                .get(&dependency)
+                .cloned()
+                .unwrap_or_else(SideEffectSummary::unknown);
+            effects = effects.merge(&summary);
         }
         let expression_type = match spec {
             AddedSpec::Guard { .. } => self.primitive_ref(PrimitiveType::Boolean),
@@ -7048,6 +7070,7 @@ fn primitive_of(reference: &JavaTypeRef) -> Option<PrimitiveType> {
 struct Resolved {
     nodes: Vec<ExpressionNode>,
     bindings: BTreeMap<u32, JavaExpressionId>,
+    aliases: BTreeSet<u32>,
     local_slots: BTreeMap<JavaExpressionId, u16>,
     parenthesized: BTreeSet<JavaExpressionId>,
     phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
@@ -7068,6 +7091,7 @@ impl<'a> Resolver<'a> {
         Resolved {
             nodes: self.nodes,
             bindings: self.bindings,
+            aliases: self.aliases,
             local_slots: self.local_slots,
             parenthesized: self.parenthesized,
             phi_inputs: self.phi_inputs,
@@ -7159,6 +7183,7 @@ pub fn recover_expressions(
     let Resolved {
         nodes,
         bindings,
+        aliases,
         local_slots,
         parenthesized,
         phi_inputs,
@@ -7181,6 +7206,7 @@ pub fn recover_expressions(
         dependencies: dependency_edges(&nodes),
         status: stage_status,
         value_bindings: bindings,
+        value_aliases: aliases,
         phi_inputs,
         branch_conditions,
         folded_branches: ternaries.subsumed,

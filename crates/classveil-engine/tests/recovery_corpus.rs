@@ -342,12 +342,10 @@ fn code_only(text: &str) -> String {
 /// brace-balanced and reproduces byte-identically. This holds today and must
 /// keep holding while the later phases change the spelled output.
 ///
-/// The aggregate status is deliberately not asserted here: `TruthNaming`
-/// currently reports `Failed` even though it publishes full source, because the
-/// value of `describe`'s concatenated key is published by four statements at
-/// once (`CV-RCV-INT-001`, "would evaluate it twice"). That is the
-/// duplicate-publication defect, not a determinism or panic problem, and
-/// [`truth_well_formed_input_never_hard_fails`] is the ratchet for it.
+/// The aggregate status is asserted by
+/// [`truth_well_formed_input_never_hard_fails`], not here: a placeholder inside a
+/// body is a quality gap, while a status that turns a readable method into a
+/// failure is a defect.
 #[test]
 fn truth_corpus_recovers_and_is_deterministic() {
     let files = class_files("truth");
@@ -775,18 +773,14 @@ fn truth_generics_survive_erasure() {
 
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
-/// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet
-/// `TruthNaming` fails today because the concatenated key of `describe` is
-/// published by four statements at once (`CV-RCV-INT-001`). That follows from
-/// the first write of the slot staying an assignment - `CV-RCV-STMT-004`, "the
-/// variable identity is not established" - which leaves every later read
-/// re-spelling the expression instead of naming a variable. The same mechanism
-/// duplicated `buildRequest(...)` three times in a real-world jar.
-///
-/// Ignored until the variable-identity phase turns it green; `cargo test` prints
-/// it as ignored so the debt stays visible.
+/// `JRX-M4-012` allows a hard failure only for genuinely malformed input. It used
+/// to fail on `TruthNaming`, where the folded builder chain published one
+/// concatenation under five statements (`CV-RCV-INT-001`, "would evaluate it
+/// twice"), and on `TruthArrays.filled`, where an array store target hid the
+/// `newarray` effect its own operand declared. Both escalated a readable, partly
+/// recovered method to a hard failure and deleted its body, which is the worst
+/// outcome a decompiler can produce silently.
 #[test]
-#[ignore = "pending: duplicate expression publication (CV-RCV-INT-001) escalates a well-formed class to Failed"]
 fn truth_well_formed_input_never_hard_fails() {
     for class in [
         "TruthNaming",
@@ -927,5 +921,37 @@ fn truth_dense_switch_keeps_shared_labels_and_breaks() {
     assert!(
         source.matches("break;").count() == 2,
         "the arms' breaks were lost:\n{source}"
+    );
+}
+
+/// Phase 4 ratchet: an IR operation whose value was folded into another
+/// value's node opens no statement of its own.
+///
+/// javac spells `tenant + separator + limit` as `new StringBuilder()`, three
+/// `append` calls and a `toString` - six SSA values that JRX-M4-003 §13.1
+/// folds into one concatenation. The fold gives the six values the *same* node
+/// id, and statement recovery published that anchor once per bytecode operation
+/// it explained, so §7.5's "one expression, one owner" check reported
+/// `CV-RCV-INT-001` five times, escalated the method to `Failed` and the body
+/// vanished: the export read `public String describe(String separator);` - a
+/// concrete class declaring an abstract-looking method, which does not compile
+/// and which no placeholder comment ever marks.
+#[test]
+fn truth_folded_operations_open_one_statement() {
+    let source = truth_sources("TruthNaming");
+    assert!(
+        source.contains("String key = this.tenant + separator + this.limit;"),
+        "the folded concatenation lost the one statement it should spell:\n{source}"
+    );
+    assert!(
+        source
+            .matches("this.tenant + separator + this.limit")
+            .count()
+            == 1,
+        "one concatenation was spelled once per bytecode operation it explains:\n{source}"
+    );
+    assert!(
+        !source.contains("describe(String separator);"),
+        "a duplicate publication dropped the whole method body:\n{source}"
     );
 }
