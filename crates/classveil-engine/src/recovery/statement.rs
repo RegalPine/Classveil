@@ -1698,7 +1698,7 @@ fn aggregate_uses(
 /// (§9.4: a slot the caller already filled is never declared by a store).
 /// A zero result means the descriptor was unreadable, in which case no
 /// slot is treated as a parameter slot.
-fn parameter_slot_end(input: &MethodSemanticInput) -> u16 {
+pub(crate) fn parameter_slot_end(input: &MethodSemanticInput) -> u16 {
     let Ok(descriptor) = parse_method_descriptor(&input.method_descriptor) else {
         return 0;
     };

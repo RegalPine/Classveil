@@ -6,7 +6,7 @@
 //! [`super::model::JavaScopeSemantic`]）。遵循冻结决策 10 与 ADR-061..070：
 //! 变量身份优先于命名；区分 Slot、SSA Value 与 Java 变量；同一 Slot 的
 //! 不相交生命周期不得误合并；类型取 TypePropagation/调试签名为唯一依据、
-//! Unknown 不猜测；命名优先级 调试元数据 > 合成 `var{slot}_{首偏移}`；
+//! Unknown 不猜测；命名优先级 调试元数据 > 合成 `local{slot}`；
 //! 作用域由 Java 结构推导（LVT offset 区间不直接当 Scope）；声明放置遵守
 //! definite assignment，不可证则保留 Partial。
 //!
@@ -227,7 +227,8 @@ pub struct LocalSlotBinding {
 pub enum NameOrigin {
     /// `LocalVariableTable` / `LocalVariableTypeTable`。
     DebugMetadata,
-    /// 合成名 `var{slot}_{offset}`。
+    /// 合成名 `local{slot}`（读侧只能看到 slot，见
+    /// `expression::synthetic_local_name`）。
     Synthetic,
     /// 尚无名称。
     Unknown,
@@ -1047,6 +1048,111 @@ impl<'a> VariableRun<'a> {
 // 入口（§17）
 // ---------------------------------------------------------------------------
 
+/// Gives a declaration the statement stage minted for an unnamed slot its
+/// variable record.
+///
+/// javac's own temporaries - the array, length and counter of
+/// `for (T x : arr)`, the `Iterator` of an enhanced for - live in slots no
+/// `LocalVariableTable` row mentions. §9.3 still lets their first write stand
+/// as a declaration, and the expression stage reads the slot under the name
+/// `local{slot}`; without a variable record here the projector printed
+/// `/*?*/ ? = coll.iterator();`, a line that declares nothing while the loop
+/// head calls `coll.iterator()` again. The type comes from the stored value's
+/// own conclusion; when that is Unknown the variable is left unrecorded rather
+/// than given a guessed one (§11.1 "Unknown 不猜测").
+fn mint_anonymous_slots(
+    built: &mut Built,
+    input: &MethodSemanticInput,
+    ir: &MethodIR,
+    statements: &StatementRecoveryResult,
+    graph: &ExpressionGraph,
+) {
+    for candidate in &statements.declarations {
+        let variable_id = candidate.variable_id.clone();
+        if built
+            .variables
+            .iter()
+            .any(|found| found.variable_id == variable_id)
+        {
+            continue;
+        }
+        let [slot] = candidate.local_slots.as_slice() else {
+            continue;
+        };
+        let Some(name) = super::expression::synthetic_local_name(input, *slot) else {
+            continue;
+        };
+        // The candidate's own conclusion first, the stored value's type second;
+        // both are evidence and neither is a guess (§11.1).
+        let variable_type = if candidate.variable_type.resolution == TypeResolutionStatus::Unknown {
+            candidate
+                .initializer
+                .as_ref()
+                .and_then(|value| graph.node(value))
+                .map(|node| node.expression_type.clone())
+                .unwrap_or_else(JavaTypeRef::unknown)
+        } else {
+            candidate.variable_type.clone()
+        };
+        if variable_type.resolution == TypeResolutionStatus::Unknown {
+            continue;
+        }
+        let start = candidate
+            .statement
+            .as_ref()
+            .and_then(|statement_id| {
+                statements
+                    .statements
+                    .iter()
+                    .find(|statement| statement.statement_id == *statement_id)
+            })
+            .and_then(|statement| {
+                statement
+                    .origin
+                    .sources
+                    .iter()
+                    .find_map(|source| match source {
+                        SourceOrigin::BytecodeOffset { offset } => Some(*offset),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(0);
+        let wide = variable_type
+            .display_name
+            .as_deref()
+            .is_some_and(|text| text == "long" || text == "double");
+        let binding = LocalSlotBinding {
+            slot_index: *slot,
+            start_offset: start,
+            end_offset: ir.cfg.code_length(),
+            wide,
+            confidence: SemanticConfidence::Low,
+        };
+        built.variables.push(JavaVariable {
+            variable_id,
+            name: Some(name),
+            variable_type,
+            role: VariableRole::Local,
+            scope: None,
+            slot_bindings: vec![binding],
+            definitions: vec![JavaVariableDefinition {
+                statement_id: None,
+                bytecode_offset: Some(start),
+                slot_binding: Some(binding),
+                definition_kind: VariableDefinitionKind::Initialization,
+            }],
+            metadata: VariableMetadata {
+                name_origin: NameOrigin::Synthetic,
+                has_generic_signature: false,
+            },
+            confidence: SemanticConfidence::Low,
+            status: VariableRecoveryStatus::Partial,
+            provenance: SemanticOrigin::from_analysis(vec![SourceOrigin::bytecode(start)]),
+            uncertainty: Vec::new(),
+        });
+    }
+}
+
 /// 恢复一个方法的变量与作用域（§5.3 V0-V9）。
 pub fn recover_variables(
     request: VariableRecoveryRequest<'_>,
@@ -1101,6 +1207,7 @@ pub fn recover_variables(
     let charged_before = request.budget.used();
     let run = VariableRun::new(input, ir, &request.options, request.cancellation.clone());
     let mut built = run.build(request.budget);
+    mint_anonymous_slots(&mut built, input, ir, statements, request.graph);
     if input_status == VariableRecoveryInputStatus::Partial {
         built.degrade(VariableRecoveryStatus::Partial);
     }

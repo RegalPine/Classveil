@@ -2750,6 +2750,24 @@ fn invert_guard_relation(guard: GuardCondition) -> GuardCondition {
     }
 }
 
+/// The name of a slot the debug metadata never names.
+///
+/// javac's desugaring keeps its own temporaries in slots with no
+/// `LocalVariableTable` row: the array of `for (T x : arr)`, its length and
+/// counter, and the `Iterator` of an enhanced for. The slot is still exactly
+/// one variable in the source, and §9.3's first-write path already declares it,
+/// so naming it after the slot gives the read and the write the same spelling
+/// instead of inlining the stored value at every use (which for an iterator
+/// means calling `coll.iterator()` again inside the loop head).
+///
+/// A parameter slot is left unnamed - the signature declares it, not a store -
+/// and so is a slot that carries any debug row, whose ranges decide the name.
+pub(crate) fn synthetic_local_name(input: &MethodSemanticInput, slot: u16) -> Option<String> {
+    let is_parameter = slot < super::statement::parameter_slot_end(input);
+    let is_named = input.debug_variables.iter().any(|fact| fact.slot == slot);
+    (!is_parameter && !is_named).then(|| format!("local{slot}"))
+}
+
 /// The one local slot every arm of a merge wrote, when there is one (§7.4).
 ///
 /// An incoming value is the value an arm *stored* (SSA keeps the store as an
@@ -4114,7 +4132,8 @@ impl<'a> Resolver<'a> {
                     name: self
                         .input
                         .debug_name_for_store(*slot, *offset)
-                        .map(|fact| fact.name.clone()),
+                        .map(|fact| fact.name.clone())
+                        .or_else(|| synthetic_local_name(self.input, *slot)),
                 },
                 SideEffectSummary::pure(),
                 Some(*slot),
@@ -4762,7 +4781,7 @@ impl<'a> Resolver<'a> {
                 // `result`, and the slot's value at the merge is exactly what
                 // the merge holds.
                 if let Some(slot) = merged_local_slot(self.ssa, incoming)
-                    && self.input.debug_name_for(slot, offset).is_some()
+                    && self.local_name(slot, offset).is_some()
                 {
                     return self.plan_local(slot, offset);
                 }
@@ -4836,14 +4855,21 @@ impl<'a> Resolver<'a> {
         if slot == 0 && !self.input.method_is_static {
             return Plan::node(Spec::Plain(JavaExpressionKind::ThisReference));
         }
-        let name = self
-            .input
-            .debug_name_for(slot, offset)
-            .map(|fact| fact.name.clone());
+        let name = self.local_name(slot, offset);
         Plan::node(Spec::Plain(JavaExpressionKind::VariableReference {
             variable: None,
             name,
         }))
+    }
+
+    /// How one read of a slot is spelled: the debug range's name when there is
+    /// one, the slot's own synthetic name for a compiler temporary, and nothing
+    /// for a slot whose identity the input does not carry at all.
+    fn local_name(&self, slot: u16, offset: u32) -> Option<String> {
+        self.input
+            .debug_name_for(slot, offset)
+            .map(|fact| fact.name.clone())
+            .or_else(|| synthetic_local_name(self.input, slot))
     }
 
     /// One materialized constant (§8.1).
