@@ -297,8 +297,8 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
 /// central "no three implementations" proof.
 #[test]
 fn ce001_services_harness_and_cli_agree_on_the_same_case() {
-    let class = corpus_class("Constants");
-    assert!(class.exists(), "corpus Constants.class must exist");
+    let class = corpus_class("Switches");
+    assert!(class.exists(), "corpus Switches.class must exist");
 
     let harness_home = tempfile::tempdir().expect("harness temp");
     let cli_home = tempfile::tempdir().expect("cli temp");
@@ -307,7 +307,7 @@ fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     let cli = cli_decompile(cli_home.path(), &class);
 
     // Both must reach a definite terminal state and report the honest Partial
-    // outcome for Constants (a known M4 partial case) — never an inflated
+    // outcome for Switches (a known M4 partial case) — never an inflated
     // Complete (§9.1, DT-010, SK-011 all assert the same invariant per entry).
     assert_eq!(harness.task_status, "Partial", "harness task status");
     assert_eq!(cli.task_status, "Partial", "cli task status");
@@ -612,8 +612,8 @@ fn services_record(home: &Path, task_id: &str) -> ServicesRecord {
 /// `--output jsonl` actually sees.
 #[test]
 fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
-    let class = corpus_class("Constants");
-    assert!(class.exists(), "corpus Constants.class must exist");
+    let class = corpus_class("Switches");
+    assert!(class.exists(), "corpus Switches.class must exist");
     let home = tempfile::tempdir().expect("jsonl home");
     let path = class.to_str().expect("utf8 path");
 
@@ -752,10 +752,7 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         Some(record.status.as_str()),
         "the terminal event reports the stored task status"
     );
-    assert_eq!(
-        record.status, "Partial",
-        "Constants is a known partial case"
-    );
+    assert_eq!(record.status, "Partial", "Switches is a known partial case");
     assert_eq!(
         last["success"],
         Value::Bool(true),
@@ -1220,8 +1217,8 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
         );
     }
 
-    let class = corpus_class("Constants");
-    assert!(class.exists(), "corpus Constants.class must exist");
+    let class = corpus_class("Switches");
+    assert!(class.exists(), "corpus Switches.class must exist");
     let home = tempfile::tempdir().expect("skill doc home");
     let (jar, dir) = archive_fixtures(home.path());
     let mut ctx = DocContext {
@@ -1322,7 +1319,7 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
             "`class_results[]` omits the documented `{key}`"
         );
     }
-    assert_eq!(first_class["class_name"], Value::String("Constants".into()));
+    assert_eq!(first_class["class_name"], Value::String("Switches".into()));
 
     // 5. inspect-diagnostics.md — count, filtered list, then one finding.
     let count = ctx.run_documented(&commands, &["diagnostic", "count"], 10);

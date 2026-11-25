@@ -435,7 +435,7 @@ fn sk011_partial_result_is_never_reported_as_complete() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
     let prj = create_project(home, "skill");
-    let (r, _task) = decompile(home, &prj, &corpus_class("Constants"));
+    let (r, _task) = decompile(home, &prj, &corpus_class("Switches"));
     // The command honestly marks the outcome `partial` (not `success`), and the
     // task status is `Partial` — never `Completed` (§9.1, §11.3, DT-010).
     assert_eq!(

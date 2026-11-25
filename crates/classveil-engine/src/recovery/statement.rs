@@ -913,6 +913,11 @@ struct SlotFacts {
     store_sites: BTreeMap<u16, usize>,
     /// First store in walk order: (block, stored value, offset).
     first_store: BTreeMap<u16, (BasicBlockId, u32, u32)>,
+    /// SSA values a real local store writes. Such a value already has a
+    /// variable binding (the assignment names it), so §9.6 must not also mint a
+    /// synthetic temporary for it — that duplicates the expression under an
+    /// unresolvable `var:` id.
+    stored_values: BTreeSet<u32>,
 }
 
 /// One terminator statement phase two still has to publish at the end of
@@ -1427,7 +1432,14 @@ impl<'a> StatementRun<'a> {
         let offset = source.bytecode_offset;
         match &block.terminator {
             IrTerminator::Branch { condition, .. } => {
-                let nodes = self.bound_nodes(condition.iter().map(|value| value.0));
+                // Prefer the materialized comparison (§8.3): the opcode's
+                // relation read on the fall-through arm, which the bare
+                // operand list cannot express. Fall back to the raw operands
+                // when none was minted (a proven-boolean truth test).
+                let nodes = match self.graph.branch_conditions.get(&id.0) {
+                    Some(node) => vec![node.clone()],
+                    None => self.bound_nodes(condition.iter().map(|value| value.0)),
+                };
                 self.claim(id, offset, ClaimRole::IfCondition, nodes, built);
             }
             IrTerminator::Switch { selector, .. } => {
@@ -1602,6 +1614,7 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
                 IrOperation::LocalStore { index, value } => {
                     facts.accesses.entry(*index).or_default().insert(block.id);
                     *facts.store_sites.entry(*index).or_default() += 1;
+                    facts.stored_values.insert(value.0);
                     let offset = producer.source.bytecode_offset;
                     let first = facts
                         .first_store
@@ -1813,9 +1826,13 @@ impl StatementRun<'_> {
             .options
             .temporary_variable_policy
             .binding_required(node, uses);
-        if consumed.contains(anchor) && !bound {
-            // The value is an operand of a statement that spells it
-            // (§7.2 rule 3): publishing it again would evaluate it twice.
+        // The value is an operand of a statement that spells it (§7.2 rule 3):
+        // publishing it again would evaluate it twice. A value a real local store
+        // binds to a named variable is already spelled there too, so it needs no
+        // synthetic temporary — minting one duplicated the expression under an
+        // unresolvable `var:` id (§9.6).
+        let bound_to_slot = self.facts.stored_values.contains(&site.value);
+        if consumed.contains(anchor) && (!bound || bound_to_slot) {
             return;
         }
         match kind {
@@ -5851,6 +5868,7 @@ mod tests {
             status: ExpressionRecoveryStatus::Unsupported,
             value_bindings: BTreeMap::new(),
             phi_inputs: BTreeMap::new(),
+            branch_conditions: BTreeMap::new(),
             deferred_conditionals: Vec::new(),
             local_slots: BTreeMap::new(),
             parenthesized: BTreeSet::new(),

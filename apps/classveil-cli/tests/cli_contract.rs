@@ -332,7 +332,7 @@ fn ct005_exit_code_table_matches_spec() {
             "json",
             "decompile",
             "class",
-            corpus_class("Constants").to_str().unwrap(),
+            corpus_class("Switches").to_str().unwrap(),
             "--project",
             &project,
             "--require-complete",

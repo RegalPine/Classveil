@@ -898,6 +898,10 @@ pub struct ExpressionGraph {
     pub value_bindings: BTreeMap<u32, JavaExpressionId>,
     /// Phi nodes kept unexpanded, with their incoming SSA values (§7.4).
     pub phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
+    /// CFG block → the boolean comparison a branch's opcode tests on its
+    /// fall-through (`then`) arm (§8.3). Statement recovery claims it as the
+    /// `if`/`while` header so the source is real Java, not a bare operand.
+    pub branch_conditions: BTreeMap<u32, JavaExpressionId>,
     /// Conditional (ternary) candidates found but not recoverable here,
     /// handed to control-flow recovery (§12.3, JRX-M4-005).
     pub deferred_conditionals: Vec<DeferredConditional>,
@@ -1081,6 +1085,9 @@ enum AddedSpec {
         ordinal: u32,
         /// Slot the variable lives in.
         slot: u16,
+        /// Bytecode offset of the store, used to reach the debug range that
+        /// starts just after it (§8.10).
+        offset: u32,
     },
     /// `receiver.name`, the target of a `putfield`.
     FieldTarget {
@@ -2182,6 +2189,45 @@ fn branch_relation(opcode: u8) -> Option<BranchRelation> {
     }
 }
 
+/// Re-reads a branch relation on the *fall-through* arm (§8.3). The opcode
+/// relation is true when the jump is taken; the `if`/`while` header tests the
+/// other side because the structurizer orders the fall-through block first.
+fn invert_guard_relation(guard: GuardCondition) -> GuardCondition {
+    match guard {
+        GuardCondition::AgainstNull { operator, value } => GuardCondition::AgainstNull {
+            operator: invert_compare(operator),
+            value,
+        },
+        GuardCondition::AgainstZero { operator, value } => GuardCondition::AgainstZero {
+            operator: invert_compare(operator),
+            value,
+        },
+        GuardCondition::Relation {
+            operator,
+            left,
+            right,
+        } => GuardCondition::Relation {
+            operator: invert_compare(operator),
+            left,
+            right,
+        },
+        truth @ GuardCondition::Truth { .. } => truth,
+    }
+}
+
+/// De Morgan dual of a comparison operator.
+fn invert_compare(operator: JavaOperator) -> JavaOperator {
+    match operator {
+        JavaOperator::Equal => JavaOperator::NotEqual,
+        JavaOperator::NotEqual => JavaOperator::Equal,
+        JavaOperator::LessThan => JavaOperator::GreaterThanOrEqual,
+        JavaOperator::GreaterThanOrEqual => JavaOperator::LessThan,
+        JavaOperator::GreaterThan => JavaOperator::LessThanOrEqual,
+        JavaOperator::LessThanOrEqual => JavaOperator::GreaterThan,
+        other => other,
+    }
+}
+
 /// What the input proves about one value being a Java `boolean` (§8.3).
 fn boolean_evidence(input: &MethodSemanticInput, ssa: &SsaFunction, value: u32) -> BooleanEvidence {
     let Some(producer) = ssa.value(ValueId(value)) else {
@@ -2533,6 +2579,10 @@ struct Resolver<'a> {
     parenthesized: BTreeSet<JavaExpressionId>,
     /// Phi node → incoming SSA values, unexpanded (§7.4).
     phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
+    /// CFG block → the boolean comparison a branch's opcode tests, read on
+    /// its *fall-through* (`then`) arm (§8.3). Statement recovery claims it
+    /// as the `if`/`while` condition so the header is real Java.
+    branch_conditions: BTreeMap<u32, JavaExpressionId>,
     /// Per-value counter feeding the synthetic node identities of §6.3.
     ordinals: BTreeMap<u32, u32>,
     /// SSA value → Java nesting depth of the expression explaining it
@@ -2588,6 +2638,7 @@ impl<'a> Resolver<'a> {
             local_slots: BTreeMap::new(),
             parenthesized: BTreeSet::new(),
             phi_inputs: BTreeMap::new(),
+            branch_conditions: BTreeMap::new(),
             ordinals: BTreeMap::new(),
             depths: BTreeMap::new(),
             effects: BTreeMap::new(),
@@ -2656,6 +2707,81 @@ impl<'a> Resolver<'a> {
             }
             self.resolve(value);
         }
+    }
+
+    /// Materializes each branch's comparison (§8.3) so an `if`/`while` header
+    /// tests a real boolean instead of a bare operand (`if (n)` for
+    /// `if (n < 2)`, `if (ref)` for `if (ref != null)`) — text that otherwise
+    /// does not compile. The opcode relation is true when the jump is taken;
+    /// the structurizer orders the *fall-through* arm first (the `then`), so
+    /// the condition is the inversion of the opcode relation. Only non-boolean
+    /// tests are minted: a proven-boolean `Truth` already reads as its own
+    /// condition, and an operand that never recovered is left alone rather
+    /// than wrapped into `if (<unrecovered> != null)` (§4.3 rule 4).
+    fn mint_branch_conditions(&mut self) {
+        if self.stop.is_some() {
+            return;
+        }
+        let branches: Vec<(u32, Vec<u32>, u32)> = self
+            .ssa
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let IrTerminator::Branch { condition, .. } = &block.terminator else {
+                    return None;
+                };
+                let values: Vec<u32> = condition.iter().map(|value| value.0).collect();
+                let offset = block_offset(self.input, block)?;
+                Some((block.id.0, values, offset))
+            })
+            .collect();
+        for (block, values, offset) in branches {
+            let Some(first) = values.first().copied() else {
+                continue;
+            };
+            let Some(guard) = guard_condition(self.input, self.ssa, offset, &values) else {
+                continue;
+            };
+            if matches!(guard, GuardCondition::Truth { .. }) {
+                continue;
+            }
+            if values.iter().any(|value| self.is_unrecovered(*value)) {
+                continue;
+            }
+            let guard = invert_guard_relation(guard);
+            let ordinal = self.next_ordinal(first);
+            let node = self.added_node(first, &AddedSpec::Guard { ordinal, guard });
+            // `added_node` marks a comparison pure, but its operand may carry
+            // effects (a call in `if (m() < 2)`); aggregate the operand
+            // summaries so the side-effect validator sees a consistent parent,
+            // and re-derive the §10.3 parentheses the late publish skips.
+            if let Some(index) = self.nodes.iter().position(|published| published.id == node) {
+                let operands = self.nodes[index].operands.clone();
+                let kind = self.nodes[index].expression_kind.clone();
+                let mut total = SideEffectSummary::pure();
+                for operand in &operands {
+                    if let Some(child) = self.nodes.iter().find(|n| n.id == *operand) {
+                        total = total.merge(&child.side_effects);
+                    }
+                }
+                let properties = properties_of(&kind, &total);
+                let observed = &mut self.nodes[index];
+                observed.side_effects = total;
+                observed.properties = properties;
+                let operands = observed.operands.clone();
+                let kind = observed.expression_kind.clone();
+                self.note_parentheses(&kind, &[], &operands);
+            }
+            self.branch_conditions.insert(block, node);
+        }
+    }
+
+    /// Whether a value's planned expression is an unrecovered placeholder.
+    fn is_unrecovered(&self, value: u32) -> bool {
+        self.bindings
+            .get(&value)
+            .and_then(|id| self.nodes.iter().find(|node| node.id == *id))
+            .is_some_and(|node| node.is_residual())
     }
 
     /// Depth-first resolution of one value over an explicit stack.
@@ -3128,10 +3254,18 @@ impl<'a> Resolver<'a> {
             return id.clone();
         }
         let (kind, effects, slot) = match spec {
-            AddedSpec::LocalTarget { slot, .. } => (
+            AddedSpec::LocalTarget { slot, offset, .. } => (
                 JavaExpressionKind::VariableReference {
                     variable: None,
-                    name: None,
+                    // A store target is spelled with the name the debug range
+                    // gives the slot. `debug_name_for_store` reaches the range
+                    // starting just after the store, which the plain lookup
+                    // misses; a class stripped of debug info leaves it `None`
+                    // and the projector renders a marker, never a guess (§8.10).
+                    name: self
+                        .input
+                        .debug_name_for_store(*slot, *offset)
+                        .map(|fact| fact.name.clone()),
                 },
                 SideEffectSummary::pure(),
                 Some(*slot),
@@ -3531,6 +3665,35 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    /// Whether one SSA value is the instance receiver `this` at a *call site*.
+    ///
+    /// Two producers spell `this`: a re-read of slot zero
+    /// (`LocalLoad { index: 0 }`) and — before any store, as in a constructor's
+    /// `super(...)` / `this(...)` delegation — the entry parameter for slot zero
+    /// (`BlockParam { which: Local(0) }`, typed `UninitializedThis`). A call must
+    /// accept both, or a chained constructor call loses its receiver, keeps
+    /// `InvocationSurface::Call` and degrades to an unknown expression (§8.8).
+    ///
+    /// This is deliberately separate from [`Self::is_this`]: field access relies
+    /// on the narrow form staying `false` for the entry parameter so it renders
+    /// an explicit `this.field`, which a bare field name would make ambiguous
+    /// when a parameter shadows the field.
+    fn is_this_receiver(&self, value: u32) -> bool {
+        if self.input.method_is_static {
+            return false;
+        }
+        matches!(
+            self.ssa
+                .value(ValueId(value))
+                .map(|producer| &producer.operation),
+            Some(IrOperation::LocalLoad { index: 0 })
+                | Some(IrOperation::BlockParam {
+                    which: BlockParamSource::Local(0),
+                    ..
+                })
+        )
+    }
+
     /// Whether one SSA value is a freshly created object reference.
     fn is_creation(&self, value: u32) -> bool {
         matches!(
@@ -3608,7 +3771,7 @@ impl<'a> Resolver<'a> {
         let offset = producer.source.bytecode_offset;
         match &producer.operation {
             IrOperation::Constant(constant) => self.plan_constant(value, constant.clone()),
-            IrOperation::LocalLoad { index } => self.plan_local(*index),
+            IrOperation::LocalLoad { index } => self.plan_local(*index, offset),
             IrOperation::LocalStore {
                 index,
                 value: stored,
@@ -3617,7 +3780,11 @@ impl<'a> Resolver<'a> {
                 let stored = stored.0;
                 let ordinal = self.next_ordinal(value);
                 Plan::node(Spec::Assignment {
-                    target: Child::Added(AddedSpec::LocalTarget { ordinal, slot }),
+                    target: Child::Added(AddedSpec::LocalTarget {
+                        ordinal,
+                        slot,
+                        offset,
+                    }),
                     value: Child::Ssa(stored),
                 })
             }
@@ -3625,7 +3792,11 @@ impl<'a> Resolver<'a> {
                 let slot = *index;
                 let delta = *delta;
                 let ordinal = self.next_ordinal(value);
-                let target = Child::Added(AddedSpec::LocalTarget { ordinal, slot });
+                let target = Child::Added(AddedSpec::LocalTarget {
+                    ordinal,
+                    slot,
+                    offset,
+                });
                 let spec = match delta {
                     // §15.1: the value an `iinc` produces is the updated
                     // one, which is exactly what `++x` evaluates to;
@@ -3736,7 +3907,7 @@ impl<'a> Resolver<'a> {
                 )
             }
             IrOperation::BlockParam { block, which } => match which {
-                BlockParamSource::Local(slot) => self.plan_local(*slot),
+                BlockParamSource::Local(slot) => self.plan_local(*slot, offset),
                 BlockParamSource::Stack(depth) => {
                     let block = block.0;
                     self.residual(
@@ -3752,14 +3923,21 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// A local read, spelled as the variable M4-F names (§8.10).
-    fn plan_local(&mut self, slot: u16) -> Plan {
+    /// A local read, spelled with the name the `LocalVariableTable` gives the
+    /// slot at this offset (§8.10). A class stripped of debug info has no name
+    /// to offer, so it stays `None` and the projector renders a marker rather
+    /// than inventing one.
+    fn plan_local(&mut self, slot: u16, offset: u32) -> Plan {
         if slot == 0 && !self.input.method_is_static {
             return Plan::node(Spec::Plain(JavaExpressionKind::ThisReference));
         }
+        let name = self
+            .input
+            .debug_name_for(slot, offset)
+            .map(|fact| fact.name.clone());
         Plan::node(Spec::Plain(JavaExpressionKind::VariableReference {
             variable: None,
-            name: None,
+            name,
         }))
     }
 
@@ -4257,7 +4435,7 @@ impl<'a> Resolver<'a> {
             );
         }
         let mut surface = InvocationSurface::Call;
-        if receiver.is_some_and(|target| self.is_this(target)) {
+        if receiver.is_some_and(|target| self.is_this_receiver(target)) {
             let owner_is_super = site.owner.as_deref() == self.input.super_class.as_deref();
             if owner_is_super && kind == InvokeKind::Special {
                 // `super.m(...)` keeps no receiver expression of its own.
@@ -5925,6 +6103,7 @@ struct Resolved {
     local_slots: BTreeMap<JavaExpressionId, u16>,
     parenthesized: BTreeSet<JavaExpressionId>,
     phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
+    branch_conditions: BTreeMap<u32, JavaExpressionId>,
     findings: Vec<(u32, Finding)>,
     status: ExpressionRecoveryStatus,
     stop: Option<String>,
@@ -5942,6 +6121,7 @@ impl<'a> Resolver<'a> {
             local_slots: self.local_slots,
             parenthesized: self.parenthesized,
             phi_inputs: self.phi_inputs,
+            branch_conditions: self.branch_conditions,
             findings: self.findings,
             status: self.status,
             stop: self.stop,
@@ -6024,12 +6204,14 @@ pub fn recover_expressions(
         request.cancellation.clone(),
     );
     resolver.run();
+    resolver.mint_branch_conditions();
     let Resolved {
         nodes,
         bindings,
         local_slots,
         parenthesized,
         phi_inputs,
+        branch_conditions,
         findings,
         status: stage_status,
         stop,
@@ -6048,6 +6230,7 @@ pub fn recover_expressions(
         status: stage_status,
         value_bindings: bindings,
         phi_inputs,
+        branch_conditions,
         deferred_conditionals: ternaries.deferred,
         local_slots,
         parenthesized,

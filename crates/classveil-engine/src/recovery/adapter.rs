@@ -278,6 +278,28 @@ impl MethodSemanticInput {
             .find(|fact| fact.slot == slot && covers(fact, offset))
     }
 
+    /// Looks up the name a *store* to one slot at one offset writes.
+    ///
+    /// A store that brings a variable into scope sits immediately before the
+    /// debug range `javac` emits for it — the range starts at the next
+    /// instruction, so [`Self::debug_name_for`] (which needs the offset inside
+    /// the range) misses it and the target would render as a marker. This
+    /// accepts a range already live at `offset` (a later assignment) or the
+    /// first range for the slot beginning within one store instruction of it
+    /// (`astore`/`lstore`/`wide` are at most four bytes), which is the variable
+    /// the store defines (§8.10).
+    pub fn debug_name_for_store(&self, slot: u16, offset: u32) -> Option<&DebugVariableFact> {
+        self.debug_variables
+            .iter()
+            .filter(|fact| fact.slot == slot)
+            .filter(|fact| {
+                covers(fact, offset)
+                    || (fact.start_offset >= offset
+                        && fact.start_offset <= offset.saturating_add(4))
+            })
+            .min_by_key(|fact| fact.start_offset)
+    }
+
     /// Type conclusion for one SSA value, when propagation produced one.
     pub fn type_state(&self, value: u32) -> Option<&TypeState> {
         self.types.as_ref()?.per_value.get(&value)

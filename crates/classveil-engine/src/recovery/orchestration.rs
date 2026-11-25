@@ -1114,6 +1114,7 @@ fn push_statement(
     id: JavaStatementId,
     kind: JavaStatementKind,
     children: Vec<JavaStatementId>,
+    expressions: Vec<JavaExpressionId>,
     status: SemanticNodeStatus,
     out: &mut Vec<JavaStatementSemantic>,
 ) -> JavaStatementId {
@@ -1124,6 +1125,7 @@ fn push_statement(
         status,
     );
     statement.children = children;
+    statement.expressions = expressions;
     out.push(statement);
     id
 }
@@ -1140,7 +1142,14 @@ fn block_body(
         return items[0].clone();
     }
     let id = JavaStatementId::from(format!("stmt-region:{region_id}:body"));
-    push_statement(id, JavaStatementKind::Block, items.to_vec(), status, out)
+    push_statement(
+        id,
+        JavaStatementKind::Block,
+        items.to_vec(),
+        Vec::new(),
+        status,
+        out,
+    )
 }
 
 /// Orders a region's own statements and its materialized child regions by
@@ -1179,10 +1188,23 @@ fn materialize_region(
     let items = ordered_items(forest, region, out);
     let status = region_node_status(region.status);
     let id = JavaStatementId::from(format!("stmt-region:{region_id}"));
+    // A structured `if` / loop / `switch` carries its condition (or selector) as
+    // the first expression of the materialized statement, so the AST projector
+    // renders `while (c)` / `if (c)` instead of a placeholder. A short-circuit
+    // condition is not a single expression yet and stays empty (§9).
+    let condition =
+        control_condition(region.condition.as_ref()).map_or_else(Vec::new, |node| vec![node]);
     match region.kind {
         RegionKind::Loop => {
             let body = block_body(&items, region_id, status, out);
-            push_statement(id, JavaStatementKind::While, vec![body], status, out)
+            push_statement(
+                id,
+                JavaStatementKind::While,
+                vec![body],
+                condition,
+                status,
+                out,
+            )
         }
         RegionKind::Conditional => {
             let body = block_body(&items, region_id, status, out);
@@ -1190,6 +1212,7 @@ fn materialize_region(
                 id,
                 JavaStatementKind::If { has_else: false },
                 vec![body],
+                condition,
                 status,
                 out,
             )
@@ -1200,6 +1223,7 @@ fn materialize_region(
                 has_else: items.len() >= 2,
             },
             items,
+            condition,
             status,
             out,
         ),
@@ -1209,17 +1233,27 @@ fn materialize_region(
                 is_expression: false,
             },
             items,
+            condition,
             status,
             out,
         ),
         RegionKind::Exception => {
             let body = block_body(&items, region_id, status, out);
-            push_statement(id, JavaStatementKind::Try, vec![body], status, out)
+            push_statement(
+                id,
+                JavaStatementKind::Try,
+                vec![body],
+                Vec::new(),
+                status,
+                out,
+            )
         }
         RegionKind::Sequence
         | RegionKind::Irreducible
         | RegionKind::Unstructured
-        | RegionKind::Unknown => push_statement(id, JavaStatementKind::Block, items, status, out),
+        | RegionKind::Unknown => {
+            push_statement(id, JavaStatementKind::Block, items, Vec::new(), status, out)
+        }
     }
 }
 

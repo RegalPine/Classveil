@@ -406,6 +406,10 @@ struct Generator<'a> {
     mappings: Vec<GeneratedSourceMapping>,
     status: GeneratedUnitStatus,
     options: &'a SourceGenerationOptions,
+    /// The simple names of the types currently being rendered, outermost first.
+    /// A constructor is spelled with its enclosing type's simple name, which the
+    /// `<init>` JVM name does not carry, so the renderer tracks it here.
+    enclosing: Vec<String>,
 }
 
 impl<'a> Generator<'a> {
@@ -477,9 +481,13 @@ impl<'a> Generator<'a> {
         self.writer
             .line(&format!("{modifiers}{head}{extends}{implements} {{"));
         self.writer.indentation += 1;
+        // A constructor is spelled with its enclosing type's simple name, so the
+        // name sits on the stack for every member rendered inside this type.
+        self.enclosing.push(decl.name.clone());
         for member in &decl.members {
             self.render_member(*member);
         }
+        self.enclosing.pop();
         for nested in &decl.nested_types {
             self.render_node(*nested);
         }
@@ -545,7 +553,7 @@ impl<'a> Generator<'a> {
             format!(
                 "{}{}({}){throws}",
                 format_modifiers(&method.modifiers),
-                constructor_name(&method.name),
+                self.constructor_name(&method.name),
                 params.join(", ")
             )
         } else {
@@ -572,6 +580,19 @@ impl<'a> Generator<'a> {
             None => self.writer.line(&format!("{head};")),
         }
         self.record(id, &self.ast.node(id).unwrap().header.provenance, start);
+    }
+
+    /// 构造方法名：`<init>` 用其外层类型的简单名（JVM 名不带类名）；无外层
+    /// 类型时回退到占位，绝不臆造标识符。
+    fn constructor_name(&self, name: &str) -> String {
+        if name == "<init>" {
+            self.enclosing
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "/*constructor*/".to_string())
+        } else {
+            name.to_string()
+        }
     }
 
     fn render_parameter(&mut self, id: AstNodeId) -> String {
@@ -632,6 +653,7 @@ impl<'a> Generator<'a> {
                     mappings: Vec::new(),
                     status: GeneratedUnitStatus::Generated,
                     options: self.options,
+                    enclosing: Vec::new(),
                 };
                 body.writer.indentation = 1;
                 for child in children {
@@ -1005,11 +1027,20 @@ impl<'a> Generator<'a> {
                     .iter()
                     .map(|a| self.render_expression(*a))
                     .collect();
-                let receiver = invocation
-                    .receiver
-                    .map(|r| format!("{}.", self.render_expression(r)))
-                    .unwrap_or_default();
-                format!("{receiver}{}({})", invocation.name, args.join(", "))
+                let joined = args.join(", ");
+                match invocation.receiver {
+                    // An empty name is a chained `super(...)` / `this(...)`: no
+                    // member selector, so no dot between receiver and parens.
+                    Some(receiver) if invocation.name.is_empty() => {
+                        format!("{}({joined})", self.render_expression(receiver))
+                    }
+                    Some(receiver) => format!(
+                        "{}.{}({joined})",
+                        self.render_expression(receiver),
+                        invocation.name
+                    ),
+                    None => format!("{}({joined})", invocation.name),
+                }
             }
             AstNodeKind::NewInstance { created, arguments } => {
                 let args: Vec<String> = arguments
@@ -1027,26 +1058,19 @@ impl<'a> Generator<'a> {
                 dimensions,
                 initializer,
             } => {
-                let dims: Vec<String> = dimensions
-                    .iter()
-                    .map(|d| format!("[{}]", self.render_expression(*d)))
-                    .collect();
+                let base = self.render_type_inline(*element);
                 if initializer.is_empty() {
-                    format!(
-                        "new {}[0]{}",
-                        self.render_type_inline(*element),
-                        dims.join("")
-                    )
+                    let dims: Vec<String> = dimensions
+                        .iter()
+                        .map(|d| format!("[{}]", self.render_expression(*d)))
+                        .collect();
+                    format!("new {base}{}", dims.join(""))
                 } else {
                     let items: Vec<String> = initializer
                         .iter()
                         .map(|i| self.render_expression(*i))
                         .collect();
-                    format!(
-                        "new {}[] {{ {} }}",
-                        self.render_type_inline(*element),
-                        items.join(", ")
-                    )
+                    format!("new {base}[] {{ {} }}", items.join(", "))
                 }
             }
             AstNodeKind::Binary {
@@ -1195,15 +1219,6 @@ fn format_modifiers(modifiers: &JavaModifierSet) -> String {
     }
 }
 
-/// 构造方法名（`<init>` → 类简单名占位）。
-fn constructor_name(name: &str) -> String {
-    if name == "<init>" {
-        "/*constructor*/".to_string()
-    } else {
-        name.to_string()
-    }
-}
-
 /// 运算符优先级（越大越紧）。
 fn precedence(operator: &str) -> u8 {
     match operator {
@@ -1272,6 +1287,7 @@ pub fn generate_source(
                     mappings: Vec::new(),
                     status: GeneratedUnitStatus::Generated,
                     options: &request.options,
+                    enclosing: Vec::new(),
                 };
                 if let Some(package) = &package_name {
                     generator.writer.line(&format!("package {package};"));
@@ -2039,7 +2055,7 @@ mod tests {
             "void act();",
             "enum Season {",
             "@interface Shaped {",
-            "public /*constructor*/() {",
+            "public Foo() {",
             "public static int[][] all(final int[][] value, List<? extends String> arg1) throws String {",
             "this.total += 2;",
             "int x = count + 1, y;",
@@ -2053,7 +2069,7 @@ mod tests {
             "(x) ->",
             "String::valueOf;",
             "String.class;",
-            "new int[0][1];",
+            "new int[1];",
             "addAll({ 1, 2 });",
             "count.compute(1, 2);",
             "if (flag)",

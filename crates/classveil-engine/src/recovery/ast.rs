@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::model::{
-    JavaClassKind, JavaExpressionId, JavaMethodId, JavaModifierSet, JavaSemanticModel,
+    InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId, JavaExpressionKind,
+    JavaExpressionSemantic, JavaMethodId, JavaModifierSet, JavaOperator, JavaSemanticModel,
     JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, SemanticConfidence,
     SemanticNodeStatus,
 };
@@ -1568,10 +1569,12 @@ fn build_method(
 /// 方法体索引：statements/expressions 按 id 建映射。
 struct BodyIndex<'m> {
     statements: BTreeMap<JavaStatementId, &'m JavaStatementSemantic>,
+    expressions: BTreeMap<JavaExpressionId, &'m JavaExpressionSemantic>,
 }
 
 fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> BodyIndex<'m> {
     let mut statements = BTreeMap::new();
+    let mut expressions = BTreeMap::new();
     for method in &model.class.methods {
         if method.method_id != *method_id {
             continue;
@@ -1582,8 +1585,14 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
         for statement in &body.statements {
             statements.insert(statement.statement_id.clone(), statement);
         }
+        for expression in &body.expressions {
+            expressions.insert(expression.expression_id.clone(), expression);
+        }
     }
-    BodyIndex { statements }
+    BodyIndex {
+        statements,
+        expressions,
+    }
 }
 
 /// A8：语句投影。
@@ -1611,11 +1620,22 @@ fn build_statement(
             let expr = statement
                 .expressions
                 .first()
-                .map(|_| builder.unknown_expr("expression statement"))
+                .map(|id| build_expression(builder, id, method_id, index))
                 .unwrap_or_else(|| builder.unknown_expr("empty expression statement"));
             AstNodeKind::ExpressionStatement(expr)
         }
         JavaStatementKind::VariableDeclaration => {
+            // A single declared variable takes the statement's one initializer
+            // expression; with several declarators the mapping is not recoverable
+            // from the model, so none is invented (§9.3).
+            let initializer = if statement.declared.len() == 1 {
+                statement
+                    .expressions
+                    .first()
+                    .map(|id| build_expression(builder, id, method_id, index))
+            } else {
+                None
+            };
             AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
                 declared_type: builder.push(
                     AstNodeKind::UnknownType,
@@ -1627,13 +1647,17 @@ fn build_statement(
                     .iter()
                     .map(|var| VariableDeclarator {
                         name: format!("{var}"),
-                        initializer: None,
+                        initializer,
                     })
                     .collect(),
             })
         }
         JavaStatementKind::If { has_else } => {
-            let condition = builder.unknown_expr("if condition");
+            let condition = statement
+                .expressions
+                .first()
+                .map(|id| build_expression(builder, id, method_id, index))
+                .unwrap_or_else(|| builder.unknown_expr("if condition"));
             let then = statement
                 .children
                 .first()
@@ -1655,12 +1679,24 @@ fn build_statement(
         }
         JavaStatementKind::Return { carries_value } => AstNodeKind::Return {
             value: if *carries_value {
-                Some(builder.unknown_expr("return value"))
+                Some(
+                    statement
+                        .expressions
+                        .first()
+                        .map(|id| build_expression(builder, id, method_id, index))
+                        .unwrap_or_else(|| builder.unknown_expr("return value")),
+                )
             } else {
                 None
             },
         },
-        JavaStatementKind::Throw => AstNodeKind::Throw(builder.unknown_expr("thrown value")),
+        JavaStatementKind::Throw => AstNodeKind::Throw(
+            statement
+                .expressions
+                .first()
+                .map(|id| build_expression(builder, id, method_id, index))
+                .unwrap_or_else(|| builder.unknown_expr("thrown value")),
+        ),
         JavaStatementKind::Break => AstNodeKind::Break { label: None },
         JavaStatementKind::Continue => AstNodeKind::Continue { label: None },
         JavaStatementKind::While
@@ -1681,7 +1717,10 @@ fn build_statement(
             AstNodeKind::Loop(LoopPayload {
                 shape,
                 init: Vec::new(),
-                condition: None,
+                condition: statement
+                    .expressions
+                    .first()
+                    .map(|id| build_expression(builder, id, method_id, index)),
                 update: Vec::new(),
                 foreach_variable: None,
                 foreach_iterable: None,
@@ -1689,7 +1728,11 @@ fn build_statement(
             })
         }
         JavaStatementKind::Switch { is_expression } => {
-            let selector = builder.unknown_expr("switch selector");
+            let selector = statement
+                .expressions
+                .first()
+                .map(|id| build_expression(builder, id, method_id, index))
+                .unwrap_or_else(|| builder.unknown_expr("switch selector"));
             let cases = statement
                 .children
                 .iter()
@@ -1715,7 +1758,11 @@ fn build_statement(
             })
         }
         JavaStatementKind::Synchronized => {
-            let lock = builder.unknown_expr("monitored lock");
+            let lock = statement
+                .expressions
+                .first()
+                .map(|id| build_expression(builder, id, method_id, index))
+                .unwrap_or_else(|| builder.unknown_expr("monitored lock"));
             let body = statement
                 .children
                 .first()
@@ -1735,11 +1782,16 @@ fn build_statement(
             }
         }
         JavaStatementKind::Assert => {
-            let condition = builder.unknown_expr("assert condition");
-            AstNodeKind::Assert {
-                condition,
-                detail: None,
-            }
+            let condition = statement
+                .expressions
+                .first()
+                .map(|id| build_expression(builder, id, method_id, index))
+                .unwrap_or_else(|| builder.unknown_expr("assert condition"));
+            let detail = statement
+                .expressions
+                .get(1)
+                .map(|id| build_expression(builder, id, method_id, index));
+            AstNodeKind::Assert { condition, detail }
         }
         JavaStatementKind::Empty => AstNodeKind::EmptyStatement,
         JavaStatementKind::Unknown => {
@@ -1747,6 +1799,297 @@ fn build_statement(
         }
     };
     builder.push(kind, status, provenance)
+}
+
+/// A8b：表达式投影。把语义模型里已恢复的 [`JavaExpressionSemantic`] 投影成表达式
+/// AST 节点，递归解析 `operands` 与各类自带的子表达式 id。无法表示的形式
+/// （Lambda / 方法引用 / 未恢复）仍落 [`AstNodeKind::UnknownExpression`]，绝不
+/// 静默丢弃、也绝不臆造语法（ADR-076，JRX-M4-008 §12.16）。
+// `method_id` is threaded for signature symmetry with `build_statement` and for
+// the expression provenance a later pass attaches; today it only reaches the
+// recursive calls, which is exactly what the lint below would otherwise flag.
+#[allow(clippy::only_used_in_recursion)]
+fn build_expression(
+    builder: &mut Builder,
+    id: &JavaExpressionId,
+    method_id: &JavaMethodId,
+    index: &BodyIndex<'_>,
+) -> AstNodeId {
+    let Some(expression) = index.expressions.get(id) else {
+        return builder.unknown_expr(format!("unresolved expression {id}"));
+    };
+    let status = status_from_node(expression.status);
+    let operands = &expression.operands;
+    let kind = match &expression.expression_kind {
+        JavaExpressionKind::Literal(constant) => match constant {
+            // `X.class` is a type reference, not a value literal: it renders
+            // through `ClassLiteral`, so it must not fall into `literal_text`
+            // (which has no spelling for a class constant and would degrade it
+            // to an unreadable constant).
+            JavaConstantSemantic::Class(type_ref) => {
+                AstNodeKind::ClassLiteral(build_type_ref(builder, type_ref))
+            }
+            other => match literal_text(other) {
+                Some(text) => AstNodeKind::Literal(LiteralPayload { text }),
+                None => AstNodeKind::UnknownExpression("unreadable constant".to_string()),
+            },
+        },
+        JavaExpressionKind::VariableReference { name, .. } => AstNodeKind::Name(NamePayload {
+            name: name.clone().unwrap_or_else(|| "?".to_string()),
+            symbol: None,
+        }),
+        JavaExpressionKind::ThisReference => AstNodeKind::This,
+        JavaExpressionKind::SuperReference => AstNodeKind::Super,
+        JavaExpressionKind::FieldAccess {
+            target,
+            name,
+            is_super,
+            ..
+        } => AstNodeKind::FieldAccess {
+            receiver: target
+                .as_ref()
+                .map(|target| build_expression(builder, target, method_id, index)),
+            name: name.clone(),
+            is_super: *is_super,
+        },
+        JavaExpressionKind::ArrayAccess => match (operands.first(), operands.get(1)) {
+            (Some(array), Some(position)) => AstNodeKind::ArrayAccess {
+                array: build_expression(builder, array, method_id, index),
+                index: build_expression(builder, position, method_id, index),
+            },
+            _ => AstNodeKind::UnknownExpression("malformed array access".to_string()),
+        },
+        JavaExpressionKind::MethodInvocation(invocation) => {
+            // `super.m(...)` keeps no receiver expression of its own, so the
+            // qualifier is rebuilt here; every other call renders its receiver.
+            let receiver = match invocation.surface {
+                InvocationSurface::SuperCall => Some(builder.push(
+                    AstNodeKind::Super,
+                    AstNodeStatus::Complete,
+                    AstProvenance::synthetic(),
+                )),
+                _ => invocation
+                    .receiver
+                    .as_ref()
+                    .map(|receiver| build_expression(builder, receiver, method_id, index)),
+            };
+            AstNodeKind::MethodInvocation(MethodInvocationPayload {
+                receiver,
+                name: invocation.method.name.clone(),
+                arguments: invocation
+                    .arguments
+                    .iter()
+                    .map(|argument| build_expression(builder, argument, method_id, index))
+                    .collect(),
+            })
+        }
+        // `new T(...)` becomes a NewInstance; a chained `super(...)` / `this(...)`
+        // renders as a nameless invocation on the `super` / `this` receiver.
+        JavaExpressionKind::ConstructorInvocation(invocation) => {
+            let arguments: Vec<AstNodeId> = invocation
+                .arguments
+                .iter()
+                .map(|argument| build_expression(builder, argument, method_id, index))
+                .collect();
+            match invocation.surface {
+                InvocationSurface::NewInstance => match invocation.method.owner.as_ref() {
+                    Some(owner) => AstNodeKind::NewInstance {
+                        created: build_type_ref(builder, owner),
+                        arguments,
+                    },
+                    None => AstNodeKind::UnknownExpression("unresolved created type".to_string()),
+                },
+                InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer => {
+                    let is_super = invocation.surface == InvocationSurface::SuperCall;
+                    let receiver = builder.push(
+                        if is_super {
+                            AstNodeKind::Super
+                        } else {
+                            AstNodeKind::This
+                        },
+                        AstNodeStatus::Complete,
+                        AstProvenance::synthetic(),
+                    );
+                    AstNodeKind::MethodInvocation(MethodInvocationPayload {
+                        receiver: Some(receiver),
+                        // An empty name is the generator's cue to spell
+                        // `super(...)` / `this(...)` with no member selector.
+                        name: String::new(),
+                        arguments,
+                    })
+                }
+                _ => AstNodeKind::UnknownExpression("constructor call".to_string()),
+            }
+        }
+        JavaExpressionKind::NewObject { created, arguments } => AstNodeKind::NewInstance {
+            created: build_type_ref(builder, created),
+            arguments: arguments
+                .iter()
+                .map(|argument| build_expression(builder, argument, method_id, index))
+                .collect(),
+        },
+        JavaExpressionKind::NewArray {
+            created,
+            dimensions,
+            initializer,
+        } => {
+            // The element type is the array type with one dimension stripped;
+            // `named_type_kind` rebuilds `int` from `int[]`.
+            let array_name = created
+                .display_name
+                .clone()
+                .unwrap_or_else(|| "?".to_string());
+            let element_name = array_name
+                .strip_suffix("[]")
+                .unwrap_or(array_name.as_str())
+                .to_string();
+            let element_kind = named_type_kind(builder, &element_name);
+            let element = builder.push(
+                element_kind,
+                status_from_confidence(created.confidence),
+                AstProvenance::synthetic(),
+            );
+            AstNodeKind::NewArray {
+                element,
+                dimensions: dimensions
+                    .iter()
+                    .map(|dimension| build_expression(builder, dimension, method_id, index))
+                    .collect(),
+                initializer: initializer
+                    .iter()
+                    .map(|item| build_expression(builder, item, method_id, index))
+                    .collect(),
+            }
+        }
+        JavaExpressionKind::Unary { operator } => match operands.first() {
+            Some(operand) => AstNodeKind::Unary {
+                operator: operator.symbol().to_string(),
+                prefix: is_prefix_operator(*operator),
+                operand: build_expression(builder, operand, method_id, index),
+            },
+            None => AstNodeKind::UnknownExpression("malformed unary".to_string()),
+        },
+        JavaExpressionKind::Binary { operator } => match (operands.first(), operands.get(1)) {
+            (Some(left), Some(right)) => AstNodeKind::Binary {
+                left: build_expression(builder, left, method_id, index),
+                operator: operator.symbol().to_string(),
+                right: build_expression(builder, right, method_id, index),
+            },
+            _ => AstNodeKind::UnknownExpression("malformed binary".to_string()),
+        },
+        JavaExpressionKind::Assignment | JavaExpressionKind::CompoundAssignment { .. } => {
+            let operator = match &expression.expression_kind {
+                JavaExpressionKind::CompoundAssignment { operator } => operator.symbol(),
+                _ => "=",
+            };
+            match (operands.first(), operands.get(1)) {
+                (Some(target), Some(value)) => AstNodeKind::Assignment {
+                    target: build_expression(builder, target, method_id, index),
+                    operator: operator.to_string(),
+                    value: build_expression(builder, value, method_id, index),
+                },
+                _ => AstNodeKind::UnknownExpression("malformed assignment".to_string()),
+            }
+        }
+        JavaExpressionKind::Cast { target, .. } => match operands.first() {
+            Some(operand) => AstNodeKind::Cast {
+                target: build_type_ref(builder, target),
+                operand: build_expression(builder, operand, method_id, index),
+            },
+            None => AstNodeKind::UnknownExpression("malformed cast".to_string()),
+        },
+        JavaExpressionKind::Conditional => {
+            match (operands.first(), operands.get(1), operands.get(2)) {
+                (Some(condition), Some(then), Some(otherwise)) => AstNodeKind::Conditional {
+                    condition: build_expression(builder, condition, method_id, index),
+                    then: build_expression(builder, then, method_id, index),
+                    else_branch: build_expression(builder, otherwise, method_id, index),
+                },
+                _ => AstNodeKind::UnknownExpression("malformed conditional".to_string()),
+            }
+        }
+        JavaExpressionKind::InstanceOf { tested, .. } => match operands.first() {
+            Some(operand) => AstNodeKind::InstanceOf {
+                operand: build_expression(builder, operand, method_id, index),
+                tested: build_type_ref(builder, tested),
+                pattern_name: None,
+            },
+            None => AstNodeKind::UnknownExpression("malformed instanceof".to_string()),
+        },
+        JavaExpressionKind::ClassLiteral { literal_type } => {
+            AstNodeKind::ClassLiteral(build_type_ref(builder, literal_type))
+        }
+        JavaExpressionKind::ArrayInitializer => AstNodeKind::ArrayInitializer(
+            operands
+                .iter()
+                .map(|item| build_expression(builder, item, method_id, index))
+                .collect(),
+        ),
+        JavaExpressionKind::Parenthesized => match operands.first() {
+            Some(inner) => {
+                AstNodeKind::Parenthesized(build_expression(builder, inner, method_id, index))
+            }
+            None => AstNodeKind::UnknownExpression("malformed parenthesized".to_string()),
+        },
+        // P2 surface forms stay honest placeholders until they are modelled.
+        JavaExpressionKind::Lambda { .. } => AstNodeKind::UnknownExpression("lambda".to_string()),
+        JavaExpressionKind::MethodReference { .. } => {
+            AstNodeKind::UnknownExpression("method reference".to_string())
+        }
+        JavaExpressionKind::Unknown => {
+            AstNodeKind::UnknownExpression("unrecovered expression".to_string())
+        }
+    };
+    builder.push(kind, status, AstProvenance::synthetic())
+}
+
+/// Whether a unary operator is written before its operand. Only the two
+/// post-fix forms are suffixes; every other unary operator is a prefix.
+fn is_prefix_operator(operator: JavaOperator) -> bool {
+    !matches!(
+        operator,
+        JavaOperator::PostIncrement | JavaOperator::PostDecrement
+    )
+}
+
+/// Source text of a recovered constant, or `None` when it is not readable as a
+/// value (the caller then degrades to an Unknown node instead of inventing one).
+fn literal_text(constant: &JavaConstantSemantic) -> Option<String> {
+    Some(match constant {
+        JavaConstantSemantic::Int(value) => value.to_string(),
+        JavaConstantSemantic::Long(value) => format!("{value}L"),
+        // `{:?}` keeps the decimal point Java requires (`1.0f`, not `1f`).
+        JavaConstantSemantic::Float(value) => format!("{value:?}f"),
+        JavaConstantSemantic::Double(value) => format!("{value:?}"),
+        JavaConstantSemantic::String(text) => java_string_literal(text),
+        JavaConstantSemantic::Bool(value) => value.to_string(),
+        JavaConstantSemantic::Null => "null".to_string(),
+        JavaConstantSemantic::Class(_) | JavaConstantSemantic::Unknown => return None,
+    })
+}
+
+/// Renders a Java string literal, escaping what JLS §3.10.6 requires so the
+/// generated source re-parses to the same value.
+fn java_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// A5：类型引用投影。
