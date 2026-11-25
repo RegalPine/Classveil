@@ -404,13 +404,21 @@ pub fn resolve_dynamic_call(
 }
 
 /// Resolves the verification type pushed by ldc/ldc_w/ldc2_w
-/// (JVMS 6.5.ldc*; `wide` selects ldc2_w). Version gates: MethodHandle
+/// (JVMS 6.5.ldc*); `category_2` must come from the opcode being `ldc2_w`
+/// (0x14) and nothing else. Version gates: MethodHandle
 /// and MethodType require major >= 51, Dynamic (condy) >= 55.
+///
+/// `ldc_w` is *not* the wide form of this restriction: its `w` describes the
+/// constant pool index width, which the instruction decoder has already
+/// consumed, and it loads the same non-category-2 constants `ldc` does. A class
+/// large enough to hold a string past index 255 reaches `ldc_w` for it through
+/// normal javac output, so treating the `w` as `ldc2_w` rejects every such
+/// constant with "ldc2_w requires a Long/Double constant".
 pub fn resolve_loadable(
     pool: &ConstantPool,
     index: ConstantPoolIndex,
     major: u16,
-    wide: bool,
+    category_2: bool,
 ) -> Result<VerificationType, SemanticError> {
     let entry = pool
         .get(index)
@@ -450,9 +458,9 @@ pub fn resolve_loadable(
         }
         _ => return Err(unresolved(index, "loadable constant")),
     };
-    if wide != value.is_category2() {
+    if category_2 != value.is_category2() {
         return Err(SemanticError::InvalidOperand {
-            detail: if wide {
+            detail: if category_2 {
                 format!(
                     "ldc2_w requires a Long/Double constant, found {}",
                     value.describe()

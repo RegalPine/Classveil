@@ -631,8 +631,15 @@ impl Lifter<'_> {
             InstructionOperands::ConstantPool(index) => index,
             _ => return Step::Unsupported("ldc operand missing".into()),
         };
-        let wide = instruction.opcode != 0x12;
-        let ty = match resolve_loadable(self.pool, index, input.version.major, wide) {
+        // Only `ldc2_w` is confined to a Long/Double. `ldc_w` differs from `ldc`
+        // in how many bytes its index occupies, which the decoder has already
+        // read, so deriving the restriction from "not 0x12" made every `ldc_w`
+        // of a String or Class fail to lift ("requires a Long/Double constant,
+        // found java/lang/String") - and a class whose pool runs past index 255
+        // has javac emit exactly that for its string literals. M2 accepts the
+        // same instruction, so the loss appeared only as an abandoned block.
+        let category_2 = instruction.opcode == 0x14;
+        let ty = match resolve_loadable(self.pool, index, input.version.major, category_2) {
             Ok(ty) => ty,
             Err(error) => return Step::Unsupported(format!("ldc resolve failed: {error}")),
         };
@@ -1751,6 +1758,55 @@ mod tests {
             &ops[0],
             IrOperation::Constant(IrConstant::Int(42))
         ));
+    }
+
+    #[test]
+    fn ldc_w_loads_a_reference_and_ldc2_w_still_needs_category_2() {
+        // javac reaches for `ldc_w` (0x13) as soon as a string literal's pool
+        // index passes 255, which is routine for any large class: 16 of the 22
+        // blocks M3 abandoned in a real jar were exactly this, refused with
+        // "ldc2_w requires a Long/Double constant, found java/lang/String".
+        // ldc_w #str; astore_1; aload_1; areturn
+        let fixture = Fixture {
+            code: vec![0x13, 0x00, 0x00, 0x4C, 0x1B, 0xB0],
+            descriptor: "()Ljava/lang/Object;".to_string(),
+            ..Fixture::default()
+        };
+        let outcome = lift(&fixture, |b| {
+            let text = b.utf8("tenant");
+            let index = b.push(CpEntry::String(text));
+            vec![(1, index, 2)]
+        });
+        assert_eq!(
+            outcome.status,
+            AnalysisStatus::Complete,
+            "{:?}",
+            outcome.diagnostics
+        );
+        let ops = ops_of(&outcome);
+        let IrOperation::Constant(IrConstant::Reference(_index)) = &ops[0] else {
+            panic!("a string must lift as a reference constant: {ops:?}");
+        };
+        assert!(matches!(ops[1], IrOperation::LocalStore { index: 1, .. }));
+        // The restriction itself stays: 0x14 has no reading other than a
+        // Long/Double, so the same pool entry must still stop the block.
+        // ldc2_w #str; lstore_1; return
+        let wide = Fixture {
+            code: vec![0x14, 0x00, 0x00, 0x3C, 0xB1],
+            ..Fixture::default()
+        };
+        let outcome = lift(&wide, |b| {
+            let text = b.utf8("tenant");
+            let index = b.push(CpEntry::String(text));
+            vec![(1, index, 2)]
+        });
+        let ir = outcome.result.as_ref().expect("ir");
+        assert!(
+            matches!(&ir.blocks[0].lifted, Lifted::Unsupported { reason }
+                if reason.contains("ldc2_w")),
+            "ldc2_w must stay confined to category 2: {:?}",
+            ir.blocks[0].lifted
+        );
     }
 
     #[test]
