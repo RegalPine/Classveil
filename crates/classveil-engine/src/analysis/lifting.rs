@@ -1415,7 +1415,12 @@ fn lift_stack_algebra(opcode: u8, stack: &mut Vec<Tracked>) -> Step {
             if n < 1 || is_cat2(0) {
                 Err("dup requires a category 1 value")
             } else {
-                Ok((1, vec![0]))
+                // JVMS 6.5: `..., value` becomes `..., value, value`, so the
+                // one consumed value is rebuilt twice. Spelling it once made
+                // `dup` a no-op, and every `new T[]{…}` / `dup; *astore` chain
+                // then underflowed at its second `dup` and lost the whole
+                // block to "not lifted into IR".
+                Ok((1, vec![0, 0]))
             }
         }
         0x5a => {

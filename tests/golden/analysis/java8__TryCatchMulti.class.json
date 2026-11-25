@@ -657,6 +657,12 @@
               16
             ]
           },
+          "17": {
+            "Phi": [
+              4,
+              17
+            ]
+          },
           "2": {
             "Incoming": [
               0,
@@ -710,9 +716,10 @@
           "1": 1,
           "13": 2,
           "16": 1,
+          "17": 1,
           "2": 1,
           "5": 3,
-          "8": 2,
+          "8": 3,
           "9": 1
         },
         "uses": {
@@ -731,8 +738,8 @@
             },
             {
               "block": 4,
-              "operand": 0,
-              "user": 15
+              "operand": 1,
+              "user": 17
             }
           ],
           "16": [
@@ -740,6 +747,13 @@
               "block": 4,
               "operand": 0,
               "user": 16
+            }
+          ],
+          "17": [
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 15
             }
           ],
           "2": [
@@ -776,6 +790,11 @@
               "block": 1,
               "operand": 0,
               "user": 11
+            },
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 17
             }
           ],
           "9": [
@@ -926,7 +945,9 @@
               15,
               16
             ],
-            "phis": [],
+            "phis": [
+              17
+            ],
             "terminator": {
               "Return": {
                 "value": 16
@@ -934,7 +955,15 @@
             }
           }
         ],
-        "phi_index": [],
+        "phi_index": [
+          [
+            4,
+            {
+              "Stack": 0
+            },
+            17
+          ]
+        ],
         "values": [
           {
             "id": 0,
@@ -1281,7 +1310,7 @@
             "operation": {
               "LocalStore": {
                 "index": 3,
-                "value": 13
+                "value": 17
               }
             },
             "result_type": null,
@@ -1307,6 +1336,28 @@
             "source": {
               "bytecode_offset": 24,
               "instruction_index": 15
+            }
+          },
+          {
+            "id": 17,
+            "operation": {
+              "Phi": {
+                "incoming": [
+                  [
+                    1,
+                    8
+                  ],
+                  [
+                    2,
+                    13
+                  ]
+                ]
+              }
+            },
+            "result_type": null,
+            "source": {
+              "bytecode_offset": 0,
+              "instruction_index": 4294967295
             }
           }
         ]
@@ -1354,7 +1405,7 @@
         "confidence_profile": {
           "conservative": 3,
           "exact": 2,
-          "unknown": 8
+          "unknown": 9
         },
         "iterations": 6,
         "per_value": [
@@ -1452,7 +1503,8 @@
           10,
           11,
           12,
-          15
+          15,
+          17
         ]
       }
     }

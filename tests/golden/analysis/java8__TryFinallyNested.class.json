@@ -915,7 +915,7 @@
           },
           "14": {
             "Incoming": [
-              4,
+              0,
               14
             ]
           },
@@ -1069,7 +1069,6 @@
           "1": 1,
           "10": 1,
           "13": 2,
-          "14": 2,
           "16": 3,
           "18": 2,
           "19": 1,
@@ -1079,7 +1078,7 @@
           "26": 1,
           "30": 1,
           "6": 2,
-          "9": 2
+          "9": 4
         },
         "uses": {
           "0": [
@@ -1118,18 +1117,6 @@
               "block": 9,
               "operand": 0,
               "user": 30
-            }
-          ],
-          "14": [
-            {
-              "block": 4,
-              "operand": 0,
-              "user": 15
-            },
-            {
-              "block": 6,
-              "operand": 0,
-              "user": 22
             }
           ],
           "16": [
@@ -1225,6 +1212,16 @@
               "block": 2,
               "operand": 0,
               "user": 12
+            },
+            {
+              "block": 4,
+              "operand": 0,
+              "user": 15
+            },
+            {
+              "block": 6,
+              "operand": 0,
+              "user": 22
             }
           ]
         }
@@ -1808,7 +1805,7 @@
             "operation": {
               "LocalStore": {
                 "index": 3,
-                "value": 14
+                "value": 9
               }
             },
             "result_type": null,
@@ -1919,7 +1916,7 @@
             "operation": {
               "LocalStore": {
                 "index": 4,
-                "value": 14
+                "value": 9
               }
             },
             "result_type": null,

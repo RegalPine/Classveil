@@ -1306,7 +1306,7 @@
           },
           "17": {
             "Incoming": [
-              5,
+              0,
               17
             ]
           },
@@ -1429,13 +1429,12 @@
           "0": 1,
           "1": 1,
           "10": 1,
-          "17": 2,
           "2": 1,
           "20": 2,
           "24": 1,
           "5": 1,
           "6": 7,
-          "9": 2
+          "9": 4
         },
         "uses": {
           "0": [
@@ -1457,18 +1456,6 @@
               "block": 2,
               "operand": 1,
               "user": 11
-            }
-          ],
-          "17": [
-            {
-              "block": 5,
-              "operand": 0,
-              "user": 18
-            },
-            {
-              "block": 7,
-              "operand": 0,
-              "user": 25
             }
           ],
           "2": [
@@ -1551,6 +1538,16 @@
               "block": 2,
               "operand": 0,
               "user": 12
+            },
+            {
+              "block": 5,
+              "operand": 0,
+              "user": 18
+            },
+            {
+              "block": 7,
+              "operand": 0,
+              "user": 25
             }
           ]
         }
@@ -2119,7 +2116,7 @@
             "operation": {
               "LocalStore": {
                 "index": 3,
-                "value": 17
+                "value": 9
               }
             },
             "result_type": null,
@@ -2232,7 +2229,7 @@
             "operation": {
               "LocalStore": {
                 "index": 5,
-                "value": 17
+                "value": 9
               }
             },
             "result_type": null,
