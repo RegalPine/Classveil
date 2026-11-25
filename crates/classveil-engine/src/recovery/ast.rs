@@ -2536,6 +2536,14 @@ fn booleanize(builder: &mut Builder, node: AstNodeId) {
                         operator: flipped.to_string(),
                         right,
                     }),
+                    // The condition is already a negation, so negating it again
+                    // would print `!(!x)` for what the source wrote as `x`
+                    // (JLS 15.15.6).
+                    Some(AstNodeKind::Unary {
+                        operator,
+                        prefix: true,
+                        operand,
+                    }) if operator == "!" => kind_at(builder, operand),
                     Some(_) => {
                         let guarded = builder.push(
                             AstNodeKind::Parenthesized(condition),
