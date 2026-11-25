@@ -7028,22 +7028,17 @@ fn dependency_edges(nodes: &[ExpressionNode]) -> Vec<ExpressionDependency> {
 }
 
 /// Number of parameters a JVM method descriptor declares (§8.7 check 4).
+///
+/// This asks the M1 descriptor parser instead of scanning characters. An array
+/// is one parameter however many dimensions precede its base type, and the
+/// previous loop counted every `[` as a parameter of its own, so
+/// `([Ljava/lang/Object;)Ljava/util/List;` read as two. Every call passing an
+/// array then looked short by one operand, §8.7 raised CV-RCV-INT-001 as an
+/// error, and the whole recovered body was discarded for it.
 fn descriptor_parameter_count(descriptor: &str) -> Option<usize> {
-    let body = descriptor.strip_prefix('(')?.split_once(')')?.0;
-    let bytes = body.as_bytes();
-    let mut index = 0usize;
-    let mut count = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'L' => {
-                let end = body[index..].find(';')?;
-                index += end + 1;
-            }
-            _ => index += 1,
-        }
-        count += 1;
-    }
-    Some(count)
+    parse_method_descriptor(descriptor)
+        .ok()
+        .map(|parsed| parsed.parameters.len())
 }
 
 /// Primitive spelling of a type reference, when it is one (§9.4).

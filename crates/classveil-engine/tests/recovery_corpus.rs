@@ -571,6 +571,47 @@ fn truth_array_creations_keep_their_dimensions() {
     );
 }
 
+/// A call that passes an array has one operand, not one per `[`.
+///
+/// `Arrays.asList(values)` is compiled against `([Ljava/lang/Object;)`, and
+/// counting the array's leading bracket as a parameter of its own made that call
+/// look short by one argument. §8.7 answers a short call with an error, an error
+/// fails the method, and a failed method publishes no body - so the fixture used
+/// to reach javac only as `void asList(String values);` plus
+/// `missing method body, or declare abstract` (JVMS 4.3.3, 6.5).
+///
+/// A varargs *parameter* is spelled with `...`, which the descriptor says only as
+/// `[`, and an indexed array creation needs its own brackets: `new int[2][0]` is
+/// an element of a two-dimensional array type, not an access (JLS 15.10).
+#[test]
+fn truth_array_arguments_count_as_one_operand() {
+    let source = truth_sources("TruthArrayArgs");
+    for expected in [
+        "public static List asList(String... values) {",
+        "return Arrays.asList(values);",
+        "return String.join(",
+        "return rows(grid);",
+        "return cells.length;",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("missing method body") && !source.contains("asList(String values);"),
+        "a body was thrown away over an operand count:\n{source}"
+    );
+    assert!(
+        !source.contains("classveil:"),
+        "an array argument still lost its body:\n{source}"
+    );
+    assert!(
+        !source.contains("new CharSequence[3]["),
+        "an indexed array creation was spelled without its own brackets:\n{source}"
+    );
+}
+
 /// Phase 2 ratchet: a static call on another class keeps its owner, a static
 /// call on the own class does not, and a `char` argument stays a character.
 ///
