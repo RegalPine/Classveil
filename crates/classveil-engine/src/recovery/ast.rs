@@ -2103,6 +2103,28 @@ impl BodyIndex<'_> {
     }
 }
 
+/// Whether the node already in the arena is a block holding no statement.
+/// p3c uses it to spot an `if` whose arms collapsed to nothing, in which case
+/// the shape is noise the source never had.
+fn is_empty_block(builder: &Builder, id: AstNodeId) -> bool {
+    builder.nodes.get(id.0 as usize).is_some_and(
+        |node| matches!(&node.kind, AstNodeKind::Block(children) if children.is_empty()),
+    )
+}
+
+/// Whether the node in the arena is one JLS 14.8 accepts as an expression
+/// statement: a method invocation, an assignment or an increment. p3c drops an
+/// `if` whose arms are empty; the guard is kept as a bare statement only when
+/// that spelling is legal Java, otherwise the whole shape disappears.
+fn is_statement_shaped(builder: &Builder, id: AstNodeId) -> bool {
+    builder.nodes.get(id.0 as usize).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            AstNodeKind::MethodInvocation(_) | AstNodeKind::Assignment { .. }
+        )
+    })
+}
+
 /// A8：语句投影。
 fn build_statement(
     builder: &mut Builder,
@@ -2212,10 +2234,29 @@ fn build_statement(
             } else {
                 None
             };
-            AstNodeKind::If {
-                condition,
-                then,
-                else_branch,
+            // p3c: when both arms collapsed to an empty block the source had no
+            // `if` here at all - the region tree kept a branch the expression
+            // stage short-circuited out. Drop the shape. Keep the guard's
+            // evaluation only when the expression grammar accepts it as a
+            // statement (a method call or a `new`); a bare `x == 16;` would be
+            // an `illegal start of expression` for javac, so those get dropped
+            // along with the surrounding shape.
+            let both_arms_empty = is_empty_block(builder, then)
+                && else_branch
+                    .as_ref()
+                    .is_none_or(|id| is_empty_block(builder, *id));
+            if both_arms_empty {
+                if is_statement_shaped(builder, condition) {
+                    AstNodeKind::ExpressionStatement(condition)
+                } else {
+                    AstNodeKind::Block(Vec::new())
+                }
+            } else {
+                AstNodeKind::If {
+                    condition,
+                    then,
+                    else_branch,
+                }
             }
         }
         JavaStatementKind::Return { carries_value } => AstNodeKind::Return {
