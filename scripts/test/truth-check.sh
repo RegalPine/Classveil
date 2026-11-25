@@ -8,6 +8,13 @@
 #
 #   1. placeholders   - `classveil:` comments, `?` markers, `arg<N>` parameter
 #                       declarations and leaked `var:`/`s65535` SSA identifiers.
+#                       A `?` only counts when no operand sits around it: a
+#                       recovered ternary is real Java, so `a ? b : c` must not
+#                       be reported as a placeholder.
+#                       Each placeholder comment spells the engine's own reason,
+#                       so the counts are followed by a breakdown of the distinct
+#                       reasons: a shrinking count with a changing mix is still a
+#                       regression report, and the reasons say what to fix next.
 #   2. javac errors   - the exported source must compile. Import statements are a
 #                       documented non-goal of the decompiler, so the imports
 #                       found in the ground-truth source are spliced into the
@@ -79,12 +86,21 @@ echo "exported:  $(find "$OUT" -name '*.java' | wc -l | tr -d ' ') files"
 count() { grep -rhoE "$1" "$OUT" 2>/dev/null | wc -l | tr -d ' ' || true; }
 printf '%-24s %s\n' "classveil comments"  "$(count 'classveil:')"
 printf '%-24s %s\n' "unknown expression"  "$(count 'unknown expression')"
-printf '%-24s %s\n' "unrecovered expr"    "$(count 'unrecovered expression')"
+printf '%-24s %s\n' "reasonless exprs"    "$(count 'unknown expression: unrecovered expression')"
 printf '%-24s %s\n' "unknown statement"   "$(count 'unknown statement:')"
 printf '%-24s %s\n' "unreadable constant" "$(count 'unreadable constant')"
 printf '%-24s %s\n' "SSA id leaks"        "$(count 'var:[A-Za-z_$][^ ]*:s[0-9]+@')"
-printf '%-24s %s\n' "'?' markers"         "$(count '[?]')"
+printf '%-24s %s\n' "'?' placeholders"    "$(count 'for \(\?|\? :')"
 printf '%-24s %s\n' "arg<N> params"       "$(count 'arg[0-9]+')"
+
+# A placeholder only says "not recovered" once per line, which stops being a
+# worklist the moment the reasons differ per site. Group them, numbers folded
+# away so `v18` and `v19` are one finding, most frequent first.
+echo
+echo "placeholder reasons (most frequent first):"
+grep -rhoE 'classveil: unknown (expression|statement): [^*]*' "$OUT" 2>/dev/null \
+  | sed -E 's/ *$//; s/\bb[0-9]+\b/bN/g; s/\bv[0-9]+\b/vN/g; s/offset [0-9]+/offset N/g; s/[0-9]+ (>|<|=)/N \1/g' \
+  | sort | uniq -c | sort -rn | head -12 || true
 
 # --- metric 2: javac, with ground-truth imports spliced in --------------
 python3 - "$OUT" "$SRC_ROOT" "$JC" <<'PY'
