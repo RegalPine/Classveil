@@ -2273,12 +2273,23 @@ fn boolean_evidence(input: &MethodSemanticInput, ssa: &SsaFunction, value: u32) 
             which: BlockParamSource::Local(index),
             ..
         } => slot_boolean_evidence(input, *index),
-        // A call or a field read does have a descriptor, but M2 resolves
-        // it into a verification type and `boolean` is `Integer` there:
-        // the evidence is genuinely missing, so the merge is deferred
-        // rather than spelled by guesswork (§12.3). A materialized
-        // `int` constant is no help either, because `iconst_1` is how
-        // both `true` and `1` reach the stack.
+        // A call or a field read used to be reported as lacking evidence, but
+        // only the *verification type* collapses `boolean` into `int` (JVMS
+        // 2.3.6): the constant pool descriptor keeps `Z` distinct from `I` (JVMS
+        // 4.3.2), and both facts now reach here. A materialized `int` constant is
+        // still no help, because `iconst_1` is how both `true` and `1` reach the
+        // stack, so those keep returning `Unknown` (§8.3, §12.3).
+        IrOperation::Field { access, .. } => {
+            descriptor_boolean_evidence(&access.descriptor).unwrap_or(BooleanEvidence::Unknown)
+        }
+        IrOperation::Call { site, .. } => {
+            // JVMS 4.3.3: the return type is whatever follows the closing paren.
+            match site.descriptor.rfind(')') {
+                Some(at) => descriptor_boolean_evidence(&site.descriptor[at + 1..])
+                    .unwrap_or(BooleanEvidence::Unknown),
+                None => BooleanEvidence::Unknown,
+            }
+        }
         _ => BooleanEvidence::Unknown,
     }
 }

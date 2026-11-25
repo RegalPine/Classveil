@@ -742,20 +742,28 @@ fn truth_field_guard_values_still_fold() {
     );
 }
 
-/// Phase 4b follow-up ratchet: a guard that compares against zero must keep the
+/// Phase 4b follow-up ratchet: a guard that compares against zero keeps its
 /// comparison when it is folded into a value.
 ///
-/// `branch_relation` maps `0x9b..=0x9e` (iflt/ifge/ifgt/ifle) to a relation
-/// against zero, and the branch header renders it correctly. A *value* position
-/// loses it: `return limit > 0;` came back as `if (this.limit)` plus an
-/// unrecovered return, so the operand was tested for truthiness instead of
-/// against 0 (§8.3, JVMS 6.5 if<op>).
+/// `guard_condition` only spelled an `iflt/ifge/ifgt/ifle` branch as a relation
+/// against zero when `boolean_evidence` proved the operand was not a `boolean`,
+/// and that proof was reported as missing for any field read or call. It is not
+/// missing: only the *verification type* collapses `boolean` into `int` (JVMS
+/// 2.3.6), while the constant pool descriptor keeps `Z` distinct from `I` (JVMS
+/// 4.3.2). `FieldAccess` now carries that descriptor, as `MethodInvocation`
+/// already did, so the evidence is decided rather than deferred.
+///
+/// Before this, `return limit > 0;` printed `if (this.limit)` plus an unrecovered
+/// return - a truth test on an `int`, which does not compile.
 #[test]
-#[ignore = "pending: a zero comparison folded into a value degenerates to truthiness"]
 fn truth_zero_guard_values_keep_their_comparison() {
     let source = truth_sources("TruthNaming");
     assert!(
         source.contains("return this.limit > 0;"),
         "a zero guard folded into a value lost its comparison:\n{source}"
+    );
+    assert!(
+        !source.contains("if (this.limit)"),
+        "an int was tested for truthiness:\n{source}"
     );
 }

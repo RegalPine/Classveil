@@ -248,6 +248,13 @@ pub struct FieldAccess {
     pub name: String,
     /// Field verification type from the descriptor.
     pub value_type: VerificationType,
+    /// Field type descriptor exactly as the constant pool records it.
+    ///
+    /// `value_type` cannot carry this: the verifier collapses `boolean`,
+    /// `byte`, `char` and `short` into `int` (JVMS 2.3.6), while the descriptor
+    /// keeps `Z` distinct from `I` (JVMS 4.3.2). Recovery needs that distinction
+    /// to tell `if (flag)` from `if (count == 0)` (JRX-M4-003 §8.3).
+    pub descriptor: String,
 }
 
 /// Resolved invocation facts (JRX-M2-006 §4.4).
@@ -327,6 +334,7 @@ pub fn resolve_field(
         owner,
         name,
         value_type: VerificationType::from_field_type(&field),
+        descriptor,
     })
 }
 

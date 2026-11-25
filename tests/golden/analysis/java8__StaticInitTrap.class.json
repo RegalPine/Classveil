@@ -414,6 +414,7 @@
             "operation": {
               "Field": {
                 "access": {
+                  "descriptor": "Ljava/lang/Class;",
                   "name": "LOADED",
                   "owner": "StaticInitTrap",
                   "value_type": {
@@ -657,6 +658,7 @@
             "operation": {
               "Field": {
                 "access": {
+                  "descriptor": "I",
                   "name": "MARK",
                   "owner": "StaticInitTrap",
                   "value_type": "Integer"
@@ -1628,6 +1630,7 @@
             "operation": {
               "Field": {
                 "access": {
+                  "descriptor": "Ljava/lang/Class;",
                   "name": "LOADED",
                   "owner": "StaticInitTrap",
                   "value_type": {
@@ -1716,6 +1719,7 @@
             "operation": {
               "Field": {
                 "access": {
+                  "descriptor": "I",
                   "name": "MARK",
                   "owner": "StaticInitTrap",
                   "value_type": "Integer"
