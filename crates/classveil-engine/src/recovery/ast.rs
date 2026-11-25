@@ -19,9 +19,9 @@ use serde::Serialize;
 
 use super::model::{
     InvocationKind, InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId,
-    JavaExpressionKind, JavaExpressionSemantic, JavaMethodId, JavaModifierSet, JavaOperator,
-    JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef,
-    JavaVariableId, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
+    JavaExpressionKind, JavaExpressionSemantic, JavaMethodId, JavaModifier, JavaModifierSet,
+    JavaOperator, JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic,
+    JavaTypeRef, JavaVariableId, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
 use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor};
 
@@ -494,7 +494,12 @@ pub struct TypeDeclarationPayload {
     pub class_kind: JavaClassKind,
     /// 修饰符。
     pub modifiers: JavaModifierSet,
-    /// 父类（extends）。
+    /// Enum constants in declaration order, for `class_kind` of `Enum` only.
+    ///
+    /// Each one is a field carrying `ACC_ENUM` (JVMS 4.6 table 4.6-E), which is
+    /// what makes the list evidence rather than a guess from field names
+    /// (JLS 8.9).
+    pub enum_constants: Vec<String>,
     pub superclass: Option<AstNodeId>,
     /// 接口（implements/extends）。
     pub interfaces: Vec<AstNodeId>,
@@ -1455,28 +1460,64 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     // can decide whether its owner is `this` class or another one.
     builder.class_name = Some(class.name.clone());
     let status = status_from_node(class.status);
-    let superclass = class
-        .superclass
-        .as_ref()
-        .map(|ty| build_type_ref(builder, ty));
+    let is_enum = class.class_kind == JavaClassKind::Enum;
+    // An enum's direct superclass is `java.lang.Enum<E>` implicitly and cannot
+    // be written in source (JLS 8.9), and `final` is set by javac on every enum
+    // that declares no constant-specific body, which the language also forbids
+    // declaring (JLS 8.9.1). Printing either would claim a modifier the author
+    // never wrote, so both are dropped for this kind (§5.3).
+    let superclass = if is_enum {
+        None
+    } else {
+        class
+            .superclass
+            .as_ref()
+            .map(|ty| build_type_ref(builder, ty))
+    };
+    let mut modifiers = class.modifiers.clone();
+    if is_enum {
+        modifiers.flags.retain(|flag| *flag != JavaModifier::Final);
+    }
     let interfaces: Vec<AstNodeId> = class
         .interfaces
         .iter()
         .map(|ty| build_type_ref(builder, ty))
         .collect();
     // A3：成员声明（字段 + 方法，类文件序）。
+    // An enum's constants are declared in the body header, not as fields, and
+    // its compiler-made members are not source at all: `$VALUES` and `$values()`
+    // carry ACC_SYNTHETIC, while `values()`/`valueOf(String)` are implicit per
+    // JLS 8.9.3. The static initializer is the compiler's own constant
+    // bootstrap, and emitting `static void <clinit>()` would print a name no
+    // source can contain (§5.4, §17).
+    let mut enum_constants = Vec::new();
     let mut members = Vec::new();
     for field in &class.fields {
+        if field.is_enum_constant {
+            enum_constants.push(field.name.clone());
+            continue;
+        }
+        if field.is_synthetic {
+            continue;
+        }
         members.push(build_field(builder, field));
     }
     for method in &class.methods {
+        if method.is_synthetic
+            || (is_enum
+                && (method.method_kind == super::model::JavaMethodKind::StaticInitializer
+                    || is_implicit_enum_method(method, &class.name)))
+        {
+            continue;
+        }
         members.push(build_method(builder, method, model));
     }
     let payload = TypeDeclarationPayload {
         name: class.name.clone(),
         binary_name: class.binary_name.clone(),
         class_kind: class.class_kind,
-        modifiers: class.modifiers.clone(),
+        modifiers,
+        enum_constants,
         superclass,
         interfaces,
         type_parameters: Vec::new(),
@@ -1497,6 +1538,107 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     );
     builder.add_symbol(class.name.clone(), SymbolKind::Type, node_id);
     node_id
+}
+
+/// Whether a method is one of the two members JLS 8.9.3 declares implicitly for
+/// every enum type.
+///
+/// Methods carry no `ACC_MANDATED` bit (JVMS table 4.6-A has no such flag for
+/// methods), so identity comes from the shape the specification fixes exactly:
+/// `E[] values()` and `E valueOf(String)` on the enum type itself, both static.
+/// A source method with either signature would be a compile error, so matching
+/// them is evidence rather than a name guess.
+fn is_implicit_enum_method(method: &super::model::JavaMethodSemantic, enum_name: &str) -> bool {
+    if !method.modifiers.contains(JavaModifier::Static) {
+        return false;
+    }
+    match method.name.as_str() {
+        "values" => {
+            method.parameters.is_empty()
+                && method
+                    .return_type
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|name| name == format!("{enum_name}[]"))
+        }
+        "valueOf" => {
+            method.parameters.len() == 1
+                && method.parameters[0].parameter_type.display_name.as_deref() == Some("String")
+                && method.return_type.display_name.as_deref() == Some(enum_name)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an enum constructor's first two formals are the pair the compiler
+/// prepends (`String name, int ordinal` per JLS 8.9.2).
+///
+/// The check is on the declared types rather than on the count alone, so a source
+/// constructor whose own first parameter is not this pair is left untouched.
+fn enum_implicit_formals(parameters: &[super::model::JavaParameterSemantic]) -> bool {
+    let (Some(name), Some(ordinal)) = (parameters.first(), parameters.get(1)) else {
+        return false;
+    };
+    name.parameter_type.display_name.as_deref() == Some("String")
+        && ordinal.parameter_type.display_name.as_deref() == Some("int")
+}
+
+/// Removes the leading `super(name, ordinal)` statement from an enum constructor.
+///
+/// JLS 8.9.3 has the compiler emit that call, and writing a superclass
+/// constructor invocation inside an enum constructor is a compile error - so a
+/// statement of that shape is proof it came from javac and must not be printed.
+/// Its arguments are also invisible to the source (the compiler passes values it
+/// invented), which is what made them render as `super(?, ?)`.
+fn strip_implicit_enum_super_call(builder: &mut Builder, body: Option<AstNodeId>) {
+    let Some(body) = body else { return };
+    let first_is_super = builder
+        .nodes
+        .iter()
+        .find(|node| node.header.node_id == body)
+        .and_then(|node| match &node.kind {
+            AstNodeKind::Block(children) => children.first().copied(),
+            _ => None,
+        })
+        .is_some_and(|statement| is_implicit_super_statement(builder, statement));
+    if !first_is_super {
+        return;
+    }
+    if let Some(node) = builder
+        .nodes
+        .iter_mut()
+        .find(|node| node.header.node_id == body)
+        && let AstNodeKind::Block(children) = &mut node.kind
+    {
+        children.remove(0);
+    }
+}
+
+/// Whether one statement is an expression statement calling `super(...)` with no
+/// selected member, the shape of the implicit enum delegation.
+fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId) -> bool {
+    let Some(AstNodeKind::ExpressionStatement(expr)) = builder
+        .nodes
+        .iter()
+        .find(|node| node.header.node_id == statement)
+        .map(|node| &node.kind)
+    else {
+        return false;
+    };
+    let invocation = builder
+        .nodes
+        .iter()
+        .find(|node| node.header.node_id == *expr)
+        .map(|node| &node.kind);
+    let Some(AstNodeKind::MethodInvocation(payload)) = invocation else {
+        return false;
+    };
+    payload.name.is_empty()
+        && payload.receiver.is_some_and(|receiver| {
+            builder.nodes.iter().any(|node| {
+                node.header.node_id == receiver && matches!(node.kind, AstNodeKind::Super)
+            })
+        })
 }
 
 /// A3/A5：字段。
@@ -1536,6 +1678,8 @@ fn build_method(
 ) -> AstNodeId {
     builder.method_id = Some(method.method_id.clone());
     builder.return_is_boolean = method.return_type.display_name.as_deref() == Some("boolean");
+    let is_enum_constructor = model.class.class_kind == JavaClassKind::Enum
+        && method.method_kind == super::model::JavaMethodKind::Constructor;
     let return_type = if method.method_kind == super::model::JavaMethodKind::Constructor {
         None
     } else {
@@ -1544,7 +1688,15 @@ fn build_method(
     let parameters: Vec<AstNodeId> = method
         .parameters
         .iter()
-        .map(|parameter| {
+        .enumerate()
+        // JLS 8.9.2: the compiler prepends `String name, int ordinal` to every
+        // declared enum constructor, and writing that pair by hand is not what
+        // the source did. Dropping the two - only when the shape matches exactly -
+        // recovers the declared parameter list (§5.4).
+        .filter(|(index, _parameter)| {
+            !(is_enum_constructor && *index < 2 && enum_implicit_formals(&method.parameters))
+        })
+        .map(|(_, parameter)| {
             let ty = build_type_ref(builder, &parameter.parameter_type);
             builder.push(
                 AstNodeKind::Parameter(ParameterPayload {
@@ -1575,6 +1727,9 @@ fn build_method(
             )
         })
     });
+    if is_enum_constructor {
+        strip_implicit_enum_super_call(builder, body);
+    }
     let payload = MethodPayload {
         name: method.name.clone(),
         method_id: method.method_id.clone(),

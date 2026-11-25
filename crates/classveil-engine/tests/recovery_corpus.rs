@@ -616,6 +616,50 @@ fn truth_member_types_are_spelled_in_source_form() {
     );
 }
 
+/// Phase 5b ratchet: an enum is rendered as an enum.
+///
+/// The recovered unit used to read
+///
+///     public final enum State extends Enum {
+///         public static final State CLOSED;
+///         private static final State[] $VALUES;
+///         public static State[] values();
+///         private State(String arg0, int arg1) { super(?, ?); }
+///         static void <clinit>() { ... }
+///
+/// - `final` and `extends Enum` are implicit and illegal to write (JLS 8.9.1);
+/// - the constants are fields marked ACC_ENUM and belong in the body header;
+/// - `$VALUES` and `$values()` carry ACC_SYNTHETIC, so no source declared them;
+/// - `values()`/`valueOf(String)` are implicit per JLS 8.9.3 (methods have no
+///   ACC_MANDATED bit, so their exact descriptor is the evidence);
+/// - `<clinit>` is the compiler's bootstrap, and `static void <clinit>()` is not
+///   even a Java method name;
+/// - the constructor's leading `(String name, int ordinal)` pair and its
+///   `super(name, ordinal)` call are both added by javac (JLS 8.9.2, 8.9.3).
+#[test]
+fn truth_enum_renders_as_an_enum() {
+    let source = truth_sources("TruthTypeShapes$State");
+    assert!(
+        source.contains("public enum State {") && source.contains("CLOSED, OPEN, HALF_OPEN;"),
+        "the constants must open the enum body:\n{source}"
+    );
+    for forbidden in [
+        "final enum",
+        "extends Enum",
+        "$VALUES",
+        "values();",
+        "valueOf(",
+        "<clinit>",
+        "super(",
+        "arg0",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "an enum still carried {forbidden:?}:\n{source}"
+        );
+    }
+}
+
 /// Phase 3 ratchet: a well-formed class must never report `Failed`.
 ///
 /// `JRX-M4-012` allows a hard failure only for genuinely malformed input, yet

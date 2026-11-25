@@ -1360,6 +1360,10 @@ fn method_semantic(
     );
     semantic.signature = signature.clone();
     semantic.is_varargs = flags & method_flags::VARARGS != 0;
+    // `ACC_SYNTHETIC` (JVMS 4.6 table 4.6-A) is the only evidence that a method
+    // has no source declaration, so it must survive into the model or projection
+    // has nothing to filter a compiler-generated member against.
+    semantic.is_synthetic = flags & method_flags::SYNTHETIC != 0;
     semantic.thrown_types =
         exceptions_attribute(&method.attributes).map_or_else(Vec::new, |list| {
             resolved_names(class_file, &list.exception_index_table)

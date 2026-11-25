@@ -484,6 +484,13 @@ impl<'a> Generator<'a> {
         // A constructor is spelled with its enclosing type's simple name, so the
         // name sits on the stack for every member rendered inside this type.
         self.enclosing.push(decl.name.clone());
+        // Enum constants open the body, comma separated and closed by a semicolon
+        // (JLS 8.9.1). The semicolon is legal with nothing after it, so one
+        // spelling covers both shapes instead of guessing which was written.
+        if !decl.enum_constants.is_empty() {
+            self.writer
+                .line(&format!("{};", decl.enum_constants.join(", ")));
+        }
         for member in &decl.members {
             self.render_member(*member);
         }
@@ -1498,6 +1505,7 @@ mod tests {
             node(
                 4,
                 AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+                    enum_constants: Vec::new(),
                     name: "Foo".to_string(),
                     binary_name: "Foo".to_string(),
                     class_kind: JavaClassKind::Class,
@@ -1992,6 +2000,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let walkable = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Walk".to_string(),
             binary_name: "Foo$Walk".to_string(),
             class_kind: JavaClassKind::Interface,
@@ -2004,6 +2013,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let season = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Season".to_string(),
             binary_name: "Foo$Season".to_string(),
             class_kind: JavaClassKind::Enum,
@@ -2016,6 +2026,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let shaped = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Shaped".to_string(),
             binary_name: "Foo$Shaped".to_string(),
             class_kind: JavaClassKind::Annotation,
@@ -2028,6 +2039,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let class_decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Foo".to_string(),
             binary_name: "Foo".to_string(),
             class_kind: JavaClassKind::Class,
@@ -2163,6 +2175,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Bar".to_string(),
             binary_name: "Bar".to_string(),
             class_kind: JavaClassKind::Unknown,
@@ -2264,6 +2277,7 @@ mod tests {
             annotations: Vec::new(),
         }));
         let decl = arena.add(AstNodeKind::TypeDeclaration(TypeDeclarationPayload {
+            enum_constants: Vec::new(),
             name: "Baz".to_string(),
             binary_name: "Baz".to_string(),
             class_kind: JavaClassKind::Class,

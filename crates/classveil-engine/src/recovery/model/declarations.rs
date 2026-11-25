@@ -760,6 +760,13 @@ pub struct JavaMethodSemantic {
     pub signature: Option<SignatureFacts>,
     /// Whether the method is varargs in source.
     pub is_varargs: bool,
+    /// `ACC_SYNTHETIC`: the compiler emitted this method and no source
+    /// declaration exists (JVMS 4.6 table 4.6-A, 4.7.8).
+    ///
+    /// Methods have no `ACC_MANDATED` bit, so a language-mandated member such as
+    /// an enum's `values()` is recognised by its exact descriptor instead
+    /// (JLS 8.9.3).
+    pub is_synthetic: bool,
     /// Evidence.
     pub origin: SemanticOrigin,
     /// Node status.
@@ -802,6 +809,7 @@ impl JavaMethodSemantic {
             body: None,
             signature: None,
             is_varargs: false,
+            is_synthetic: false,
             origin,
             status,
         }
