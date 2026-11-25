@@ -1081,11 +1081,18 @@ impl<'a> Generator<'a> {
                 }
             }
             AstNodeKind::ArrayAccess { array, index } => {
-                format!(
-                    "{}[{}]",
-                    self.render_expression(*array),
-                    self.render_expression(*index)
-                )
+                // An array creation is the one primary that cannot be an
+                // array-access base unaided: `new int[2][0]` parses as an
+                // element of a two-dimensional array *type*, and javac answers
+                // "unexpected type". A name, a call or another access is
+                // already unambiguous, so only the creation is wrapped.
+                let base = self.render_expression(*array);
+                let creation = self
+                    .ast
+                    .node(*array)
+                    .is_some_and(|node| matches!(node.kind, AstNodeKind::NewArray { .. }));
+                let base = if creation { format!("({base})") } else { base };
+                format!("{base}[{}]", self.render_expression(*index))
             }
             AstNodeKind::MethodInvocation(invocation) => {
                 let args: Vec<String> = invocation

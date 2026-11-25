@@ -558,6 +558,17 @@ fn truth_array_creations_keep_their_dimensions() {
         !source.contains("[B"),
         "an array descriptor leaked into the source spelling:\n{source}"
     );
+    // `filled()` builds its array with `new int[2]; dup; iconst_0; ...` and every
+    // store repeats the creation node, so the base has to keep its own brackets:
+    // `new int[2][0]` is a two-dimensional array type, and javac rejects it.
+    assert!(
+        source.contains("(new int[2])[0] = 1;"),
+        "an indexed array creation lost its brackets:\n{source}"
+    );
+    assert!(
+        !source.contains("new int[2][0] ="),
+        "an array access on a fresh creation parses as a type:\n{source}"
+    );
 }
 
 /// Phase 2 ratchet: a static call on another class keeps its owner, a static
