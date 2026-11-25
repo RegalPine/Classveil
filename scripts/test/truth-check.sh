@@ -22,7 +22,8 @@
 #                       which is what this roadmap changes. Each file is compiled
 #                       on its own, and `TRUTH_CHECK_CP` lists the sibling
 #                       artifacts the target refers to, so an unavailable
-#                       dependency is not counted as engine damage.
+#                       dependency is not counted as engine damage. Third-party
+#                       jars (`~/.m2/repository`) belong there too.
 #   3. signature diff - method signatures present in the source but absent from
 #                       the output (a lost body renders as nothing).
 #
@@ -177,6 +178,15 @@ JAVAC_OUTPUT=$(cat "$LOGS"/*.log 2>/dev/null || true)
 JAVAC_ERRORS=$(printf '%s\n' "$JAVAC_OUTPUT" | grep -cE 'error:|错误:' || true)
 [ -n "$JAVAC_ERRORS" ] || JAVAC_ERRORS=0
 printf '%-24s %s\n' "javac errors" "$JAVAC_ERRORS"
+# `missing method body, or declare abstract` is the one javac message that
+# proves a recovered body was thrown away: the method is spelled as a prototype
+# in a class, which is never legal. It is called out separately because it is
+# damage, while most `cannot find symbol` lines are the documented import
+# non-goal. A file that fails to parse never reaches attribution, so this count
+# is a floor, not a total - `illegal start of expression` has to go to zero
+# before it can be read.
+DROPPED=$(printf '%s\n' "$JAVAC_OUTPUT" | grep -c 'missing method body' || true)
+printf '%-24s %s\n' "bodies dropped" "${DROPPED:-0}"
 if [ "$JAVAC_ERRORS" -gt 0 ]; then
     printf '%s\n' "$JAVAC_OUTPUT" | grep -E 'error:|错误:' | sed "s#$JC/##" | sort | uniq -c | sort -rn | head -12 || true
 fi
