@@ -779,6 +779,71 @@ fn truth_member_types_are_spelled_in_source_form() {
     );
 }
 
+/// Phase 5d ratchet: a member type is declared inside the class that declares it.
+///
+/// `TruthTypeShapes$State.class` is a file of its own on disk, and recovering each
+/// class file in isolation published it as a top-level `enum State` in a sibling
+/// compilation unit. Java has no top-level type named `State` inside
+/// `TruthTypeShapes`, so the outer class's own `State current()` became
+/// `cannot find symbol`, and reading the export back gives a program that was
+/// never written (JLS 7.6, 8.5, JVMS 4.7.3).
+#[test]
+fn truth_member_types_are_nested_in_their_outer_class() {
+    let root = corpus_root().join("truth");
+    let mut inputs = vec![RecoveryInput::ClassBytes(
+        std::fs::read(root.join("TruthTypeShapes.class")).unwrap(),
+    )];
+    for member in [
+        "TruthTypeShapes$State.class",
+        "TruthTypeShapes$Snapshot.class",
+    ] {
+        inputs.push(RecoveryInput::ClassBytes(
+            std::fs::read(root.join(member)).unwrap(),
+        ));
+    }
+    let request = RecoveryRequest {
+        request_id: classveil_engine::recovery::orchestration::RecoveryRequestId(
+            "nesting".to_string(),
+        ),
+        inputs,
+        scope: RecoveryScopeDescriptor::Class,
+        options: RecoveryOptions::default(),
+    };
+    let result = recover_with_cancellation(&request, CancellationToken::new())
+        .result
+        .expect("a grouped recovery must publish a result");
+    let files: Vec<String> = result
+        .compilation_units
+        .iter()
+        .map(|unit| unit.file_name.clone())
+        .collect();
+    assert_eq!(
+        files,
+        ["TruthTypeShapes.java".to_string()],
+        "both member types belong in the outer compilation unit"
+    );
+    let source = first_source(&result).expect("a grouped recovery must emit source");
+    // Indentation is the visible half of ownership: a member declaration sits
+    // inside the outer braces, which the generator only does for `nested_types`.
+    assert!(
+        source.contains("    enum State {") || source.contains("    public enum State {"),
+        "the member enum was not rendered inside the outer class:\n{source}"
+    );
+    assert!(
+        source.contains("    static class Snapshot {")
+            || source.contains("    public static class Snapshot {"),
+        "the member class was not rendered inside the outer class:\n{source}"
+    );
+    assert!(
+        source.contains("public State current()"),
+        "the outer class lost its use of the member type:\n{source}"
+    );
+    assert!(
+        !source.contains("TruthTypeShapes$"),
+        "a binary name leaked into the nested spelling:\n{source}"
+    );
+}
+
 /// Phase 5b ratchet: an enum is rendered as an enum.
 ///
 /// The recovered unit used to read

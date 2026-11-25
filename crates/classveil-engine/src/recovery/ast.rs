@@ -1279,6 +1279,12 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
 pub struct AstConstructionRequest<'a> {
     /// 语义模型（class/method/body 结构来源，§19.1）。
     pub model: &'a JavaSemanticModel,
+    /// 成员类模型：`Outer$Inner.class` 一类随外部类一同交付的 class 文件，
+    /// 投影为外部类 `nested_types` 下的嵌套类型声明（§5.2，JVMS 4.7.3）。
+    pub nested_models: Vec<&'a JavaSemanticModel>,
+    /// 随请求提供、但不是本类成员（匿名类/局部类）的 class 文件，发布为同一
+    /// AST 中的独立编译单元，以免丢失源码。
+    pub extra_models: Vec<&'a JavaSemanticModel>,
     /// 目标语言版本。
     pub language_version: super::exception::JavaLanguageVersion,
     /// 资源上限。
@@ -1434,6 +1440,38 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
     });
     // A2：类型声明。
     let type_decl = build_type_declaration(&mut builder, model);
+    // A2b：成员类挂到外部类的声明体内（§5.2）。一个 `$` 后缀的 class 文件在
+    // Java 里从来不是独立的顶层类型，把它写成另一个文件会让外部类的
+    // `State` 引用找不到符号；而匿名类与局部类由调用方分到 extra_models。
+    let mut nested = Vec::new();
+    for member in &request.nested_models {
+        nested.push(build_type_declaration(&mut builder, member));
+    }
+    if !nested.is_empty() {
+        attach_nested_types(&mut builder, type_decl, nested);
+    }
+    // A2c：不属于本类成员的伴随 class 文件，各自成为独立编译单元。
+    let mut units = Vec::new();
+    for other in &request.extra_models {
+        let package = other.class.package_name.clone().map(|name| {
+            builder.push(
+                AstNodeKind::Package(name),
+                AstNodeStatus::Complete,
+                AstProvenance::synthetic(),
+            )
+        });
+        let declaration = build_type_declaration(&mut builder, other);
+        let unit = builder.push(
+            AstNodeKind::CompilationUnit(CompilationUnitPayload {
+                package,
+                imports: Vec::new(),
+                declarations: vec![declaration],
+            }),
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        );
+        units.push(unit);
+    }
     let unit_id = builder.allocator.count();
     let _ = unit_id;
     let unit = builder.push(
@@ -1446,7 +1484,9 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         AstProvenance::synthetic(),
     );
 
-    let compilation_units = vec![unit];
+    // The outer class is the requested one, so its unit leads.
+    let mut compilation_units = vec![unit];
+    compilation_units.append(&mut units);
 
     let ast_id = JavaAstId(format!("ast:{}", model.class.binary_name));
     let source_map = JavaAstSourceMap {
@@ -1475,6 +1515,23 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         ast.status = JavaAstStatus::worst(ast.status, JavaAstStatus::Invalid);
     }
     AstConstructionResult { ast, validation }
+}
+
+/// A2b：把成员类声明挂到外部类的 `nested_types` 上（§5.2）。
+///
+/// 生成器本来就会递归 `nested_types`，所以投影只需要把节点 id 填进去；
+/// 一个成员类如果以顶层声明的形式抵达生成器，就是在声称一个并不存在的 Java
+/// 程序结构，并使外部类对它的引用变成 `cannot find symbol`。
+fn attach_nested_types(builder: &mut Builder, outer: AstNodeId, nested: Vec<AstNodeId>) {
+    let Some(slot) = usize::try_from(outer.0)
+        .ok()
+        .and_then(|at| builder.nodes.get_mut(at))
+    else {
+        return;
+    };
+    if let AstNodeKind::TypeDeclaration(payload) = &mut slot.kind {
+        payload.nested_types = nested;
+    }
 }
 
 /// A2–A9：类型声明及其成员。

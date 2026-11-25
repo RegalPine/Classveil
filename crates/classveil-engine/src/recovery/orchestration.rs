@@ -32,10 +32,11 @@ use super::generator::{
 };
 use super::limits::CancellationToken;
 use super::model::{
-    ControlTransferKind, JavaControlId, JavaControlKind, JavaControlSemantic, JavaControlTransfer,
-    JavaExpressionId, JavaMethodBodySemantic, JavaMethodId, JavaScopeSemantic, JavaStatementId,
-    JavaStatementKind, JavaStatementSemantic, JavaTypeTable, JavaVariableKind,
-    JavaVariableSemantic, SemanticNodeStatus, SemanticOrigin,
+    ControlTransferKind, JavaClassKind, JavaControlId, JavaControlKind, JavaControlSemantic,
+    JavaControlTransfer, JavaExpressionId, JavaMethodBodySemantic, JavaMethodId, JavaModifier,
+    JavaScopeSemantic, JavaSemanticModel, JavaStatementId, JavaStatementKind,
+    JavaStatementSemantic, JavaTypeTable, JavaVariableKind, JavaVariableSemantic,
+    SemanticNodeStatus, SemanticOrigin, Visibility,
 };
 use super::quality::{
     EvaluationScope, EvaluationTarget, QualityAssessmentRequest, QualityAssessmentResult,
@@ -349,6 +350,89 @@ pub struct MethodOutcome {
     pub diagnostics: Vec<RecoveryDiagnostic>,
 }
 
+/// R3–R6 对一个 class 文件的结果：携带全部已恢复方法体的声明骨架。
+///
+/// 成员类需要走完全相同的链路才能与外部类渲染在同一份源码里，所以这一段
+/// 不依赖“本次请求只有一个类”的假设（§5.2）。
+pub struct RecoveredClass {
+    /// 语义模型（含逐方法装配的 body）。
+    model: JavaSemanticModel,
+    /// 逐方法装配结果，顺序与模型中的方法一致。
+    outcomes: Vec<MethodOutcome>,
+    /// 逐方法恢复记账。
+    method_results: Vec<MethodRecoveryResult>,
+}
+
+/// R3/R4 + R5/R6：逐方法分析、装配模型 body，并保留失败隔离（ADR-103）。
+fn recover_class(
+    class_file: &crate::classfile::structure::ClassFile,
+    request: &RecoveryRequest,
+    limits: &RecoveryLimits,
+    budget: &mut RecoveryBudget,
+    cancellation: &CancellationToken,
+) -> RecoveredClass {
+    let mut analyses = Vec::new();
+    for method in &class_file.methods {
+        analyses.push(MethodAnalyzer::analyze_method(
+            class_file,
+            method,
+            &AnalysisOptions::default(),
+        ));
+    }
+    let mut model = build_model(class_file, &analyses);
+    let mut outcomes: Vec<MethodOutcome> = Vec::new();
+    let mut method_results: Vec<MethodRecoveryResult> = Vec::new();
+    for (index, method) in class_file.methods.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        let access = method.access_flags;
+        let is_abstract = access & 0x0400 != 0;
+        let is_native = access & 0x0100 != 0;
+        let is_synthetic = access & 0x1000 != 0;
+        if is_synthetic && !request.options.include_synthetic_methods {
+            continue;
+        }
+        if is_native && !request.options.include_native_methods {
+            continue;
+        }
+        let analysis = &analyses[index];
+        let input = adapt_method_analysis(class_file, method, analysis);
+        let method_id = model.class.methods[index].method_id.clone();
+        let outcome = recover_method(
+            &input,
+            &method_id,
+            is_abstract,
+            is_native,
+            limits,
+            budget,
+            cancellation,
+        );
+        if let Some(body) = &outcome.body {
+            model.class.methods[index].body = Some(body.clone());
+            model.class.methods[index].status = semantic_status_of(outcome.status);
+            model.method_bodies.push(method_id.clone());
+        }
+        method_results.push(MethodRecoveryResult {
+            method_id: method_id.clone(),
+            status: outcome.status,
+            has_body: outcome.body.is_some(),
+            diagnostics: outcome.diagnostics.clone(),
+        });
+        // ADR-103 失败隔离：除非配置为不继续，Failed 方法不阻断其它方法。
+        if outcome.status == RecoveryStatus::Failed && !request.options.continue_on_method_failure {
+            outcomes.push(outcome);
+            break;
+        }
+        outcomes.push(outcome);
+    }
+    RecoveredClass {
+        model,
+        outcomes,
+        method_results,
+    }
+}
+
 fn run_recovery(
     request: &RecoveryRequest,
     cancellation: CancellationToken,
@@ -389,71 +473,94 @@ fn run_recovery(
     let class_file = parsed.class_file;
 
     // R3/R4：Class Validation + Method Discovery（构建声明骨架）。
-    let mut analyses = Vec::new();
-    for method in &class_file.methods {
-        analyses.push(MethodAnalyzer::analyze_method(
-            &class_file,
-            method,
-            &AnalysisOptions::default(),
-        ));
-    }
-    let mut model = build_model(&class_file, &analyses);
-
     // R5/R6：Method Analysis + Method Recovery，逐方法装配。
-    let mut outcomes: Vec<MethodOutcome> = Vec::new();
-    let mut method_results: Vec<MethodRecoveryResult> = Vec::new();
-    for (index, method) in class_file.methods.iter().enumerate() {
+    let recovered = recover_class(&class_file, request, &limits, &mut budget, &cancellation);
+    let RecoveredClass {
+        model,
+        outcomes,
+        method_results,
+    } = recovered;
+    if cancellation.is_cancelled() {
+        return RecoveryOutcome::cancelled(Default::default());
+    }
+
+    // 成员类：随请求一同交到的 `Outer$Inner.class`。每个成员走与外部类完全
+    // 相同的链路（自己的分析与方法体恢复），然后根据它自己的 `InnerClasses`
+    // 条目判定为嵌套成员还是伴随类文件（§5.2）。
+    let outer_name = super::adapter::class_internal_name(&class_file)
+        .unwrap_or_default()
+        .to_string();
+    let mut members: Vec<(bool, RecoveredClass)> = Vec::new();
+    for extra in request.inputs.iter().skip(1) {
         if cancellation.is_cancelled() {
             break;
         }
-        let access = method.access_flags;
-        let is_abstract = access & 0x0400 != 0;
-        let is_native = access & 0x0100 != 0;
-        let is_synthetic = access & 0x1000 != 0;
-        if is_synthetic && !request.options.include_synthetic_methods {
+        let RecoveryInput::ClassBytes(bytes) = extra;
+        let Ok(parsed) = ClassParser::parse(bytes, &ParseOptions::default()) else {
             continue;
-        }
-        if is_native && !request.options.include_native_methods {
-            continue;
-        }
-        let analysis = &analyses[index];
-        let input = adapt_method_analysis(&class_file, method, analysis);
-        let method_id = model.class.methods[index].method_id.clone();
-        let outcome = recover_method(
-            &input,
-            &method_id,
-            is_abstract,
-            is_native,
-            &limits,
-            &mut budget,
-            &cancellation,
-        );
-        if let Some(body) = &outcome.body {
-            model.class.methods[index].body = Some(body.clone());
-            model.class.methods[index].status = semantic_status_of(outcome.status);
-            model.method_bodies.push(method_id.clone());
-        }
-        method_results.push(MethodRecoveryResult {
-            method_id: method_id.clone(),
-            status: outcome.status,
-            has_body: outcome.body.is_some(),
-            diagnostics: outcome.diagnostics.clone(),
-        });
-        // ADR-103 失败隔离：除非配置为不继续，Failed 方法不阻断其它方法。
-        if outcome.status == RecoveryStatus::Failed && !request.options.continue_on_method_failure {
-            outcomes.push(outcome);
-            break;
-        }
-        outcomes.push(outcome);
+        };
+        let member_file = parsed.class_file;
+        let member_name = super::adapter::member_type_name(&member_file, &outer_name);
+        let inner_flags = super::adapter::member_type_access_flags(&member_file, &outer_name);
+        let mut member = recover_class(&member_file, request, &limits, &mut budget, &cancellation);
+        let nested = if member_name.is_some() {
+            // 成员类的 `static` / 可见性来自 `InnerClasses`，而不是类头（JVMS
+            // 4.1 的 class 访问标志表根本没有 ACC_STATIC 这一栏）。类头只有
+            // ACC_PUBLIC，所以 `private static class` / `protected static class`
+            // 只能从成员条目里拿回来（JVMS 4.7.8）。
+            if let Some(flags) = inner_flags {
+                // 只有普通嵌套类需要写 `static`。`enum` / `interface` /
+                // `@interface` / `record` 在 JLS 8.9.1、9.1.1、9.6、8.10 里
+                // 已经是隐式 static，javac 1.8 对显式 `static enum` 直接
+                // 拒绝——不能把 InnerClasses 的 ACC_STATIC 无脑塑回模型。
+                if flags & super::adapter::INNER_CLASS_STATIC != 0
+                    && matches!(
+                        member.model.class.class_kind,
+                        JavaClassKind::Class | JavaClassKind::Unknown
+                    )
+                {
+                    member.model.class.modifiers.push(JavaModifier::Static);
+                }
+                match flags
+                    & (super::adapter::INNER_CLASS_PRIVATE | super::adapter::INNER_CLASS_PROTECTED)
+                {
+                    super::adapter::INNER_CLASS_PRIVATE => {
+                        member.model.class.modifiers.visibility = Visibility::Private;
+                    }
+                    super::adapter::INNER_CLASS_PROTECTED => {
+                        member.model.class.modifiers.visibility = Visibility::Protected;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        } else {
+            false
+        };
+        members.push((nested, member));
     }
-
-    if cancellation.is_cancelled() {
-        return RecoveryOutcome::cancelled(Default::default());
+    let nested_models: Vec<&JavaSemanticModel> = members
+        .iter()
+        .filter(|(nested, _)| *nested)
+        .map(|(_, member)| &member.model)
+        .collect();
+    let extra_models: Vec<&JavaSemanticModel> = members
+        .iter()
+        .filter(|(nested, _)| !*nested)
+        .map(|(_, member)| &member.model)
+        .collect();
+    // 一个成员方法 Failed 同样是这次恢复的失败，所以聚合状态跨整个类组
+    // （ADR-103）。
+    let mut all_method_results: Vec<MethodRecoveryResult> = method_results.clone();
+    for (_, member) in &members {
+        all_method_results.extend(member.method_results.iter().cloned());
     }
 
     // R7/R8：Class AST Assembly + Compilation Unit Assembly（复用 M4-008）。
     let ast_result = construct_ast(AstConstructionRequest {
         model: &model,
+        nested_models,
+        extra_models,
         language_version: request.options.target_java_version,
         limits,
         budget: &mut budget,
@@ -516,6 +623,9 @@ fn run_recovery(
         .iter()
         .flat_map(|o| o.diagnostics.clone())
         .collect();
+    for (_, member) in &members {
+        diagnostics.extend(member.outcomes.iter().flat_map(|o| o.diagnostics.clone()));
+    }
     diagnostics.extend(generation.diagnostics.clone());
     if let Some(diag) = quality
         .as_ref()
@@ -525,7 +635,7 @@ fn run_recovery(
     }
 
     let aggregate = aggregate_status(
-        &method_results,
+        &all_method_results,
         ast.status,
         generated.status,
         &ast_result.validation.status,
@@ -536,12 +646,38 @@ fn run_recovery(
     let class_result = ClassRecoveryResult {
         class_id: model.class.binary_name.clone(),
         status: aggregate,
-        methods: method_results,
+        methods: method_results.clone(),
         source_artifact: compilation_units
             .first()
             .map(|_| ArtifactId("artifact:source".to_string())),
         diagnostics: diagnostics.clone(),
     };
+    // 每个成员类自己是一条恢复记录：它的方法不能算到外部类头上，而它的
+    // 源码现在居住在外部的文件里（§5.2）。
+    let mut classes = vec![class_result];
+    for (nested, member) in &members {
+        let status = if *nested {
+            aggregate
+        } else {
+            aggregate_status(
+                &member.method_results,
+                ast.status,
+                generated.status,
+                &ast_result.validation.status,
+            )
+        };
+        classes.push(ClassRecoveryResult {
+            class_id: member.model.class.binary_name.clone(),
+            status,
+            methods: member.method_results.clone(),
+            source_artifact: Some(ArtifactId("artifact:source".to_string())),
+            diagnostics: member
+                .outcomes
+                .iter()
+                .flat_map(|o| o.diagnostics.clone())
+                .collect(),
+        });
+    }
 
     let artifacts = if generated
         .generated_units
@@ -560,7 +696,7 @@ fn run_recovery(
         task_id,
         status: aggregate,
         scope: request.scope,
-        classes: vec![class_result],
+        classes,
         compilation_units,
         diagnostics,
         quality,

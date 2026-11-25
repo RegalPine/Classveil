@@ -2244,6 +2244,80 @@ fn nested_type_ids(
     ids
 }
 
+/// The simple name this class file carries as a *named* member of `outer`.
+///
+/// A nested class is compiled into a class file of its own, so recovering one
+/// Java declaration out of `Outer.class` plus `Outer$Inner.class` first needs to
+/// know which side owns the other. `InnerClasses` is that evidence: an entry
+/// whose inner class is this file, that names an outer class, and that carries
+/// an `inner_name_index` (JVMS 4.7.3). The last test is what separates a member
+/// type from the two shapes that must not be pulled into the outer body: an
+/// anonymous class has no name at all, and a local class is declared inside a
+/// method, where the outer class body is the wrong place for it.
+pub fn member_type_name(class_file: &ClassFile, outer_internal_name: &str) -> Option<String> {
+    let entries = known_attributes(&class_file.attributes).find_map(|known| match known {
+        KnownAttribute::InnerClasses(classes) => Some(classes),
+        _ => None,
+    })?;
+    let entry = entries.classes.iter().find(|entry| {
+        entry.inner_class_info_index == class_file.this_class
+            && entry.inner_name_index.is_some()
+            && entry
+                .outer_class_info_index
+                .and_then(|index| class_file.constant_pool.class_name(index))
+                == Some(outer_internal_name)
+    })?;
+    let name = class_file
+        .constant_pool
+        .utf8(entry.inner_name_index?)
+        .unwrap_or_default();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Internal name of a parsed class file, which is what a member test compares.
+pub fn class_internal_name(class_file: &ClassFile) -> Option<&str> {
+    class_file.constant_pool.class_name(class_file.this_class)
+}
+
+/// ACC_STATIC as it appears on an `InnerClasses` entry (JVMS 4.7.8). Distinct
+/// from the field/method `ACC_STATIC` bit and never set on the class-file
+/// header, whose flag table (JVMS 4.1) has no static entry for a class.
+pub const INNER_CLASS_STATIC: u16 = 0x0008;
+/// ACC_PRIVATE as it appears on an `InnerClasses` entry (JVMS 4.7.8).
+pub const INNER_CLASS_PRIVATE: u16 = 0x0002;
+/// ACC_PROTECTED as it appears on an `InnerClasses` entry (JVMS 4.7.8).
+pub const INNER_CLASS_PROTECTED: u16 = 0x0004;
+
+/// The `inner_class_access_flags` this class file carries as a *named* member of
+/// `outer`, which is where javac records that a static nested class is `static`.
+///
+/// The class-file header's own `access_flags` cannot see this bit: JVMS 4.1
+/// reserves 0x0008 for `ACC_STATIC` only on fields and methods, and the class
+/// access-flag table has no `static` entry at all. For a member type the source
+/// `static` modifier lives in the *outer's* `InnerClasses` entry (JVMS 4.7.8),
+/// so a recovery that reads only the class header renders `class Snapshot` and
+/// silently changes a static nested class into an inner one - which then fails
+/// to compile against `new TruthTypeShapes.Snapshot(state, when)` because an
+/// inner class needs the outer instance as a hidden argument (JLS 8.1.3, 8.5.1).
+pub fn member_type_access_flags(class_file: &ClassFile, outer_internal_name: &str) -> Option<u16> {
+    let entries = known_attributes(&class_file.attributes).find_map(|known| match known {
+        KnownAttribute::InnerClasses(classes) => Some(classes),
+        _ => None,
+    })?;
+    entries
+        .classes
+        .iter()
+        .find(|entry| {
+            entry.inner_class_info_index == class_file.this_class
+                && entry.inner_name_index.is_some()
+                && entry
+                    .outer_class_info_index
+                    .and_then(|index| class_file.constant_pool.class_name(index))
+                    == Some(outer_internal_name)
+        })
+        .map(|entry| entry.inner_class_access_flags)
+}
+
 /// Internal names declared by an `Exceptions` attribute.
 pub fn thrown_internal_names(class_file: &ClassFile, method: &MethodInfo) -> Vec<String> {
     exceptions_attribute(&method.attributes).map_or_else(Vec::new, |list| {
