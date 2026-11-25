@@ -589,6 +589,37 @@ fn truth_boolean_values_are_spelled_as_booleans() {
     );
 }
 
+/// Phase 4c ratchet: a chain of branches that all merge into the same
+/// `iconst_0`/`iconst_1` pair is one `&&`/`||` expression, and the branches it
+/// explains are not statements any more.
+///
+/// javac compiles `a && b` to two conditional jumps into one shared constant
+/// block, so the merge `Phi` has one arm per *chain*, not one per branch: the
+/// existing diamond premise saw only the innermost test and either reported an
+/// unrecovered value or returned `b` alone - which compiles and is silently
+/// wrong. The empty `if (...) { } else { }` residue is the same fact seen from
+/// the statement side: once a test is a value, the branch that tested it
+/// carries nothing.
+#[test]
+fn truth_short_circuit_chains_fold_into_one_condition() {
+    let source = truth_sources("TruthConditionValues");
+    for expected in [
+        "return primary && secondary;",
+        "return text == null || text.isEmpty();",
+        "return versionId != null && !versionId.equals(stableVersionId);",
+        "return pending.isEmpty() || pending.size() >= limit;",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("{  }") && !source.contains("{ }"),
+        "a branch folded into a value is still emitted as a statement:\n{source}"
+    );
+}
+
 /// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
 /// package is the slash-delimited one - never the enclosing class.
 ///

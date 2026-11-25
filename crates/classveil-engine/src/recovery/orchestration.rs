@@ -694,6 +694,7 @@ pub fn recover_method(
     // the AST projector renders if/loop/try instead of a flat sequence
     // (JRX-M4-011 §5.1: Method AST Construction consumes the region tree).
     let mut structural: Vec<JavaStatementSemantic> = Vec::new();
+    let mut dropped: BTreeSet<String> = BTreeSet::new();
     let entry_block = match &structure {
         Some(structured) => {
             let forest: BTreeMap<RegionId, &StructuredRegion> = structured
@@ -704,6 +705,8 @@ pub fn recover_method(
             Some(materialize_region(
                 &forest,
                 &structured.root,
+                &graph.folded_branches,
+                &mut dropped,
                 &mut structural,
             ))
         }
@@ -736,7 +739,8 @@ pub fn recover_method(
         .iter()
         .map(|statement| statement.statement_id.as_str().to_string())
         .collect();
-    let (arena_controls, arena_transfers) = project_controls(structure.as_ref(), &published);
+    let (arena_controls, arena_transfers) =
+        project_controls(structure.as_ref(), &published, &dropped);
     let (arena_scopes, arena_variables) = project_variables(variables.result.as_ref());
 
     let body = JavaMethodBodySemantic {
@@ -916,6 +920,7 @@ fn region_node_status(status: RegionStatus) -> SemanticNodeStatus {
 fn project_controls(
     structure: Option<&StructuredControlFlow>,
     published: &BTreeSet<String>,
+    dropped: &BTreeSet<String>,
 ) -> (Vec<JavaControlSemantic>, Vec<JavaControlTransfer>) {
     let Some(structure) = structure else {
         return (Vec::new(), Vec::new());
@@ -924,6 +929,7 @@ fn project_controls(
         .regions
         .iter()
         .filter(|region| region_control_kind(region).is_some())
+        .filter(|region| !dropped.contains(region.region_id.as_str()))
         .map(|region| region.region_id.as_str().to_string())
         .collect();
     let parent_of: BTreeMap<String, Option<String>> = structure
@@ -941,6 +947,11 @@ fn project_controls(
         .iter()
         .filter_map(|region| {
             let control_kind = region_control_kind(region)?;
+            if dropped.contains(region.region_id.as_str()) {
+                // The statement tree cancelled this branch out, so the arena
+                // must not keep a control nothing points at (§9.4).
+                return None;
+            }
             Some(JavaControlSemantic {
                 control_id: region.region_id.clone(),
                 control_kind,
@@ -1157,6 +1168,8 @@ fn block_body(
 fn ordered_items(
     forest: &BTreeMap<RegionId, &StructuredRegion>,
     region: &StructuredRegion,
+    folded: &BTreeSet<u32>,
+    dropped: &mut BTreeSet<String>,
     out: &mut Vec<JavaStatementSemantic>,
 ) -> Vec<JavaStatementId> {
     let mut keyed: Vec<(u64, usize, JavaStatementId)> = Vec::new();
@@ -1169,23 +1182,107 @@ fn ordered_items(
     }
     let base = region.statements.len();
     for (index, child) in region.children.iter().enumerate() {
-        let id = materialize_region(forest, child, out);
+        if is_folded_empty_branch(forest, child, folded) {
+            // §9.4: the branch became a value and its arms hold nothing, so the
+            // statement tree stops here and the control arena drops the subtree
+            // along with it.
+            collect_subtree(forest, child, MAX_REGION_DEPTH, dropped);
+            continue;
+        }
+        let id = materialize_region(forest, child, folded, dropped, out);
         keyed.push((id_bytecode_offset(child.as_str()), base + index, id));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     keyed.into_iter().map(|(_, _, id)| id).collect()
 }
 
+/// Regions a dropped branch owns, so the control arena drops them too.
+fn collect_subtree(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region_id: &RegionId,
+    budget: u32,
+    dropped: &mut BTreeSet<String>,
+) {
+    if budget == 0 || !dropped.insert(region_id.as_str().to_string()) {
+        return;
+    }
+    let Some(region) = forest.get(region_id) else {
+        return;
+    };
+    for child in &region.children {
+        collect_subtree(forest, child, budget - 1, dropped);
+    }
+}
+
+/// How deep the emptiness walk of a dropped branch looks (§19.3: a bound, never
+/// an unbounded recursion over an input that could malform its region tree).
+const MAX_REGION_DEPTH: u32 = 24;
+
+/// Whether one child region is a branch the expression stage folded into a value
+/// and that carries no statement of its own (§9.4).
+///
+/// `return a && b;` routes the bytecode through two conditional jumps, and both
+/// jumps merge again into a block that holds nothing but the returned value.
+/// Rendering the branches anyway repeats the evaluation the fold already moved
+/// into the expression - a second `pending.isEmpty()` - and fills the body with
+/// braces the source never had.
+fn is_folded_empty_branch(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region_id: &RegionId,
+    folded: &BTreeSet<u32>,
+) -> bool {
+    forest
+        .get(region_id)
+        .is_some_and(|region| region_is_folded_empty(forest, region, folded))
+}
+
+/// The same decision for a region already in hand, which is what the recursion
+/// below has.
+fn region_is_folded_empty(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region: &StructuredRegion,
+    folded: &BTreeSet<u32>,
+) -> bool {
+    if !matches!(region.kind, RegionKind::Conditional | RegionKind::IfElse) {
+        return false;
+    }
+    if !folded.contains(&region.entry.0) {
+        return false;
+    }
+    carries_nothing(forest, region, folded, 0)
+}
+
+/// Whether a region holds no statement once every folded branch inside it
+/// cancels out.
+fn carries_nothing(
+    forest: &BTreeMap<RegionId, &StructuredRegion>,
+    region: &StructuredRegion,
+    folded: &BTreeSet<u32>,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_REGION_DEPTH || !region.statements.is_empty() {
+        return false;
+    }
+    region.children.iter().all(|child| {
+        forest.get(child).is_some_and(|child| {
+            region_is_folded_empty(forest, child, folded)
+                || carries_nothing(forest, child, folded, depth + 1)
+        })
+    })
+}
+
 /// Recursively turns one region (and its subtree) into a structural statement.
 fn materialize_region(
     forest: &BTreeMap<RegionId, &StructuredRegion>,
     region_id: &RegionId,
+    folded: &BTreeSet<u32>,
+    dropped: &mut BTreeSet<String>,
     out: &mut Vec<JavaStatementSemantic>,
 ) -> JavaStatementId {
     let Some(region) = forest.get(region_id) else {
         return JavaStatementId::from(format!("stmt-region-missing:{region_id}"));
     };
-    let items = ordered_items(forest, region, out);
+    let items = ordered_items(forest, region, folded, dropped, out);
     let status = region_node_status(region.status);
     let id = JavaStatementId::from(format!("stmt-region:{region_id}"));
     // A structured `if` / loop / `switch` carries its condition (or selector) as

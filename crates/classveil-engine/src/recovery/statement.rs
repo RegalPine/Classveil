@@ -5905,6 +5905,7 @@ mod tests {
             value_bindings: BTreeMap::new(),
             phi_inputs: BTreeMap::new(),
             branch_conditions: BTreeMap::new(),
+            folded_branches: BTreeSet::new(),
             deferred_conditionals: Vec::new(),
             local_slots: BTreeMap::new(),
             parenthesized: BTreeSet::new(),

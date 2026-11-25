@@ -902,6 +902,11 @@ pub struct ExpressionGraph {
     /// fall-through (`then`) arm (§8.3). Statement recovery claims it as the
     /// `if`/`while` header so the source is real Java, not a bare operand.
     pub branch_conditions: BTreeMap<u32, JavaExpressionId>,
+    /// CFG blocks whose test was folded into a value - a ternary condition or a
+    /// short-circuit operand (§9.4). The branch still routes the bytecode, but
+    /// the expression already carries the test, so a structure over it whose
+    /// arms hold nothing renders as nothing.
+    pub folded_branches: BTreeSet<u32>,
     /// Conditional (ternary) candidates found but not recoverable here,
     /// handed to control-flow recovery (§12.3, JRX-M4-005).
     pub deferred_conditionals: Vec<DeferredConditional>,
@@ -1276,6 +1281,15 @@ enum Spec {
         /// Value on the false edge.
         else_value: Child,
     },
+    /// `a && b && c`, the operands of a proven short-circuit chain (§9).
+    /// Committed as a left-nested chain, the shape Java parses it as.
+    Chain {
+        /// `LogicalAnd` or `LogicalOr`, decided by the constant the chain
+        /// leaves to (§9.3).
+        operator: JavaOperator,
+        /// One child per operand, in evaluation order.
+        parts: Vec<Child>,
+    },
     /// Recognized string concatenation, parts in evaluation order
     /// (§13.1). Committed as a left-nested `+` chain.
     Concat {
@@ -1555,6 +1569,13 @@ impl Spec {
                 push(condition);
                 push(then_value);
                 push(else_value);
+            }
+            // §9.1: every operand of the chain is a value the branch consumed,
+            // so all of them have to be resolved before the chain can build.
+            Self::Chain { parts, .. } => {
+                for part in parts {
+                    push(part);
+                }
             }
             Self::ArrayAccess { array, index } => {
                 push(array);
@@ -1876,6 +1897,28 @@ struct TernaryFact {
     else_value: u32,
 }
 
+/// One proven short-circuit chain (§9): the merge value of a run of branches
+/// that all leave to the *same* `iconst_0`/`iconst_1` block, so the merge has
+/// one arm per chain rather than one arm per branch.
+///
+/// `a && b` compiles to two conditional jumps into one false-block and one
+/// shared true-block, so no single branch is a diamond: reading the merge as a
+/// ternary sees only the innermost test and loses the outer ones, which is a
+/// value that compiles and reads wrong (`return b;`). The chain is what the
+/// source wrote, and the branches it explains stop being statements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChainFact {
+    /// Phi value the chain explains.
+    phi: u32,
+    /// `LogicalAnd` when the chain leaves to the `0` block, `LogicalOr` when it
+    /// leaves to the `1` block (§9.3: never a guess).
+    operator: JavaOperator,
+    /// One guard per chain operand, in evaluation order (§9.1).
+    guards: Vec<GuardCondition>,
+    /// Blocks whose branch the chain subsumes.
+    blocks: Vec<u32>,
+}
+
 /// The condition one conditional branch tests, spelled the way Java
 /// spells it (§8.3).
 ///
@@ -1971,6 +2014,13 @@ enum BooleanEvidence {
 struct Ternaries {
     /// Phi value → proven ternary.
     recovered: BTreeMap<u32, TernaryFact>,
+    /// Phi value → proven short-circuit chain (§9). Checked before
+    /// [`Ternaries::recovered`]: a chain's innermost branch also reads as a
+    /// ternary, and the chain is the wider truth.
+    chains: BTreeMap<u32, ChainFact>,
+    /// Blocks whose branch test became a value, so the structure that tested
+    /// it carries no statement any more (§9.4).
+    subsumed: BTreeSet<u32>,
     /// Branches that looked like a ternary but failed a premise, so the
     /// control-flow stage gets them (§12.3).
     deferred: Vec<DeferredConditional>,
@@ -1991,6 +2041,7 @@ impl Ternaries {
         let Some(dominance) = input.dominance.as_ref() else {
             return found;
         };
+        found.discover_chains(input, ssa);
         for block in &ssa.blocks {
             let IrTerminator::Branch {
                 condition,
@@ -2012,7 +2063,7 @@ impl Ternaries {
             };
             let offset = block_offset(input, block).unwrap_or(u32::MAX);
             for phi_id in &merge_block.phis {
-                if found.recovered.contains_key(&phi_id.0) {
+                if found.recovered.contains_key(&phi_id.0) || found.chains.contains_key(&phi_id.0) {
                     continue;
                 }
                 let Some(phi) = ssa.value(*phi_id) else {
@@ -2039,14 +2090,19 @@ impl Ternaries {
                     continue;
                 };
                 // Premise 2: the guard dominates both paths already, so
-                // it only has to be free of effects; premise 3: both
-                // arms must be free of effects, because the ternary
-                // subsumes them as expressions and any statement they
-                // anchored would disappear; premise 4: neither arm may
-                // itself be a merge (that is control flow, §12.1).
-                let pure = values.iter().all(|value| chain_is_pure(ssa, *value))
-                    && chain_is_pure(ssa, then_value)
-                    && chain_is_pure(ssa, else_value);
+                // it only has to be free of effects; premise 3: an arm may
+                // carry an effect only when the fold moves it instead of
+                // copying or dropping anything (§9.2); premise 4: neither arm
+                // may itself be a merge (that is control flow, §12.1).
+                let pure = arms_and_guard_fold(
+                    input,
+                    ssa,
+                    &values,
+                    then_value,
+                    else_value,
+                    target,
+                    fall_through,
+                );
                 if !pure {
                     found.deferred.push(DeferredConditional {
                         block: offset,
@@ -2082,9 +2138,75 @@ impl Ternaries {
                         else_value,
                     },
                 );
+                // §9.4: the branch tested the very condition the value now
+                // carries, and both of its arms were pure, so the structure
+                // that owns this block has no statement left to publish.
+                found.subsumed.insert(block.id.0);
             }
         }
         found
+    }
+
+    /// Finds the `&&`/`||` chains of the method (§9). Runs before the ternary
+    /// scan because a chain's innermost branch also reads as a ternary, and
+    /// claiming the merge `Phi` first is what keeps the outer tests from
+    /// being lost.
+    fn discover_chains(&mut self, input: &MethodSemanticInput, ssa: &SsaFunction) {
+        let Some(def_use) = input.def_use.as_ref() else {
+            return;
+        };
+        let branches = branch_edges(input, ssa);
+        for block in &ssa.blocks {
+            for phi_id in &block.phis {
+                let Some(phi) = ssa.value(*phi_id) else {
+                    continue;
+                };
+                let IrOperation::Phi { incoming } = &phi.operation else {
+                    continue;
+                };
+                if incoming.len() != 2 {
+                    continue;
+                }
+                // The merge of a chain reads the same two constants a
+                // ternary does; what makes it a chain is that one of the two
+                // constant blocks is reached by more than one branch.
+                let zero = incoming
+                    .iter()
+                    .find(|(pred, value)| constant_block(ssa, *pred, value.0, 0));
+                let one = incoming
+                    .iter()
+                    .find(|(pred, value)| constant_block(ssa, *pred, value.0, 1));
+                let (Some((zero_pred, _)), Some((one_pred, _))) = (zero, one) else {
+                    continue;
+                };
+                // §9.3: the constant the chain leaves to decides the operator -
+                // leaving to `false` is `&&`, leaving to `true` is `||`.
+                for (sink, last, operator) in [
+                    (*zero_pred, *one_pred, JavaOperator::LogicalAnd),
+                    (*one_pred, *zero_pred, JavaOperator::LogicalOr),
+                ] {
+                    let Some(members) = chain_members_of(&branches, sink, last) else {
+                        continue;
+                    };
+                    let Some(guards) =
+                        chain_operands(input, ssa, def_use, &branches, &members, sink, operator)
+                    else {
+                        continue;
+                    };
+                    self.chains.insert(
+                        phi_id.0,
+                        ChainFact {
+                            phi: phi_id.0,
+                            operator,
+                            guards,
+                            blocks: members.iter().map(|block| block.0).collect(),
+                        },
+                    );
+                    self.subsumed.extend(members.iter().map(|block| block.0));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2126,6 +2248,312 @@ fn ternary_join(
     candidates
         .into_iter()
         .find(|join| *join != target && *join != fall_through)
+}
+
+/// One conditional branch, as the chain walk needs to see it (§9.1).
+#[derive(Debug, Clone)]
+struct BranchEdge {
+    /// Block the jump leads to: the edge the opcode's relation is true on.
+    target: BasicBlockId,
+    /// Block execution reaches when the relation is false.
+    fall_through: BasicBlockId,
+    /// Values the terminator consumed, in Java order.
+    condition: Vec<u32>,
+    /// Offset of the branch instruction, which carries the relation (§8.3).
+    offset: u32,
+}
+
+/// The conditional branches of the method, keyed by block (§9.1).
+fn branch_edges(
+    input: &MethodSemanticInput,
+    ssa: &SsaFunction,
+) -> BTreeMap<BasicBlockId, BranchEdge> {
+    let mut out = BTreeMap::new();
+    for block in &ssa.blocks {
+        let IrTerminator::Branch {
+            condition,
+            target,
+            fall_through,
+        } = &block.terminator
+        else {
+            continue;
+        };
+        let Some(offset) = block_offset(input, block) else {
+            continue;
+        };
+        out.insert(
+            block.id,
+            BranchEdge {
+                target: *target,
+                fall_through: *fall_through,
+                condition: condition.iter().map(|value| value.0).collect(),
+                offset,
+            },
+        );
+    }
+    out
+}
+
+/// Whether one merge predecessor is the block that computes the boolean
+/// constant `expected` and hands it to the merge (§9.1).
+///
+/// The block has to *be* the producer and carry nothing else: a constant that
+/// merely survived from a dominating block would mean the predecessor is a
+/// passthrough rather than a short-circuit arm, and the chain reading would be
+/// a guess.
+fn constant_block(ssa: &SsaFunction, pred: BasicBlockId, value: u32, expected: i32) -> bool {
+    let is_constant = ssa.value(ValueId(value)).is_some_and(|producer| {
+        matches!(&producer.operation, IrOperation::Constant(IrConstant::Int(code)) if *code == expected)
+    });
+    if !is_constant {
+        return false;
+    }
+    ssa.blocks
+        .iter()
+        .find(|block| block.id == pred)
+        .is_some_and(|block| block.operations.len() == 1 && block.operations[0].0 == value)
+}
+
+/// The blocks of one short-circuit chain, in evaluation order (§9.1).
+///
+/// Every member leaves the chain to `sink` and continues either to the next
+/// member or - for the last one - to the opposite constant block `last`. Being a
+/// single path is what makes the reading unambiguous: a shape where two members
+/// end, or where one member is continued to twice, is an `&&` nested inside an
+/// `||` and is left to the control-flow stage.
+fn chain_members_of(
+    branches: &BTreeMap<BasicBlockId, BranchEdge>,
+    sink: BasicBlockId,
+    last: BasicBlockId,
+) -> Option<Vec<BasicBlockId>> {
+    let mut members: Vec<BasicBlockId> = branches
+        .iter()
+        .filter(|(_, edge)| edge.target == sink || edge.fall_through == sink)
+        .map(|(id, _)| *id)
+        .collect();
+    if members.len() < 2 {
+        return None;
+    }
+    members.sort_by_key(|id| branches.get(id).map_or(0, |edge| edge.offset));
+    let mut continuations: BTreeMap<BasicBlockId, BasicBlockId> = BTreeMap::new();
+    let mut entered: BTreeSet<BasicBlockId> = BTreeSet::new();
+    for id in &members {
+        let edge = branches.get(id)?;
+        let continuation = if edge.target == sink {
+            edge.fall_through
+        } else {
+            edge.target
+        };
+        if continuation != last {
+            if !members.contains(&continuation) || !entered.insert(continuation) {
+                return None;
+            }
+            continuations.insert(*id, continuation);
+        }
+    }
+    // The head is the member no other member continues to.
+    let mut cursor = *members.iter().find(|id| !entered.contains(id))?;
+    let mut order: Vec<BasicBlockId> = Vec::with_capacity(members.len());
+    while !order.contains(&cursor) {
+        order.push(cursor);
+        match continuations.get(&cursor) {
+            Some(next) => cursor = *next,
+            None => break,
+        }
+    }
+    (order.len() == members.len() && !continuations.contains_key(order.last()?)).then_some(order)
+}
+
+/// The operand of every chain member, spelled the way Java wrote it (§9.1).
+fn chain_operands(
+    input: &MethodSemanticInput,
+    ssa: &SsaFunction,
+    def_use: &DefUseInfo,
+    branches: &BTreeMap<BasicBlockId, BranchEdge>,
+    members: &[BasicBlockId],
+    sink: BasicBlockId,
+    operator: JavaOperator,
+) -> Option<Vec<GuardCondition>> {
+    let mut guards = Vec::with_capacity(members.len());
+    for member in members {
+        let edge = branches.get(member)?;
+        // §9.2 premise 1: nothing else may read an operand, or folding the
+        // chain would duplicate an evaluation the bytecode did once.
+        if !edge
+            .condition
+            .iter()
+            .all(|value| chain_is_positionable(ssa, def_use, *value))
+        {
+            return None;
+        }
+        // §9.2 premise 2: the member block carries nothing but the test, or the
+        // statement it anchored would disappear with the branch.
+        if !block_carries_only(ssa, def_use, *member, &edge.condition) {
+            return None;
+        }
+        let guard = guard_condition(input, ssa, edge.offset, &edge.condition)?;
+        // §9.1: the operand is read along the edge that leaves the chain. `&&`
+        // keeps going while its operand holds, so its operand is the opposite of
+        // that reading; `||` leaves as soon as its operand holds.
+        let exits = if edge.target == sink {
+            guard
+        } else {
+            invert_guard_relation(guard)
+        };
+        guards.push(match operator {
+            JavaOperator::LogicalAnd => invert_guard_relation(exits),
+            _ => exits,
+        });
+    }
+    (!guards.is_empty()).then_some(guards)
+}
+
+/// Whether a chain operand may be moved into the folded condition (§9.2).
+///
+/// An effect-free chain is always positionable. A chain that calls a method is
+/// positionable too as long as nothing else reads the value, because the fold
+/// *moves* the expression instead of copying it: `pending.isEmpty()` evaluates
+/// once, at the point the branch tested it, either way.
+fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) -> bool {
+    let mut stack = vec![start];
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > PURE_SCAN_LIMIT {
+            return false;
+        }
+        let Some(producer) = ssa.value(ValueId(id)) else {
+            return false;
+        };
+        if operation_is_pure(&producer.operation) {
+            stack.extend(
+                operation_inputs(&producer.operation)
+                    .iter()
+                    .map(|value| value.0),
+            );
+            continue;
+        }
+        // Exactly one reader - the branch itself - or none, when the branch
+        // reads a block parameter that stands for the call. Any other reader
+        // keeps its own copy of the value, and two copies of a call are two
+        // calls (§7.5 rows 4-6).
+        match &producer.operation {
+            IrOperation::Call { inputs, .. } if def_use.use_count(ValueId(id)) <= 1 => {
+                stack.extend(inputs.iter().map(|value| value.0));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a diamond's guard and both arms may be gathered into one ternary
+/// (§12.1 premises 2 to 4, read with §9.2).
+///
+/// A guard that calls a method folds only when the fold is known to cancel the
+/// branch - both arms then carry nothing but their own value - because otherwise
+/// the `if` header that survives would evaluate the call a second time.
+fn arms_and_guard_fold(
+    input: &MethodSemanticInput,
+    ssa: &SsaFunction,
+    condition: &[u32],
+    then_value: u32,
+    else_value: u32,
+    target: BasicBlockId,
+    fall_through: BasicBlockId,
+) -> bool {
+    let Some(def_use) = input.def_use.as_ref() else {
+        // Without def-use nothing proves a value is read only here, so the
+        // strict §12.1 premises hold: everything must be effect-free.
+        return condition.iter().all(|value| chain_is_pure(ssa, *value))
+            && chain_is_pure(ssa, then_value)
+            && chain_is_pure(ssa, else_value);
+    };
+    let arms_carry_only_themselves = block_carries_only(ssa, def_use, target, &[then_value])
+        && block_carries_only(ssa, def_use, fall_through, &[else_value]);
+    condition.iter().all(|value| {
+        chain_is_pure(ssa, *value)
+            || (arms_carry_only_themselves && chain_is_positionable(ssa, def_use, *value))
+    }) && arm_is_positionable(ssa, def_use, then_value, target)
+        && arm_is_positionable(ssa, def_use, else_value, fall_through)
+}
+
+/// Whether one ternary arm may be moved into the folded expression (§12.1
+/// premise 3, read together with §9.2).
+///
+/// An arm that only reads state is always positionable. An arm that calls a
+/// method is positionable when nothing else reads its value and the arm block
+/// holds nothing but that value: the fold then moves the call onto the edge that
+/// already evaluated it, rather than copying it or losing the statement it
+/// anchored. A store, an allocation or a merge stays out, because the ternary
+/// cannot express one.
+fn arm_is_positionable(
+    ssa: &SsaFunction,
+    def_use: &DefUseInfo,
+    arm: u32,
+    from: BasicBlockId,
+) -> bool {
+    if chain_is_pure(ssa, arm) {
+        return true;
+    }
+    let only_for_this_merge = ssa
+        .value(ValueId(arm))
+        .is_some_and(|producer| matches!(&producer.operation, IrOperation::Call { .. }));
+    only_for_this_merge
+        && def_use.use_count(ValueId(arm)) <= 1
+        && block_carries_only(ssa, def_use, from, &[arm])
+}
+
+/// Whether every value a block defines either feeds one of `values` or is read
+/// by nothing at all (§9.2): a block that also stored a local would lose that
+/// statement, and the SSA pass leaves the load a block parameter replaced
+/// behind, which anchors no statement either.
+fn block_carries_only(
+    ssa: &SsaFunction,
+    def_use: &DefUseInfo,
+    block: BasicBlockId,
+    values: &[u32],
+) -> bool {
+    let Some(block) = ssa.blocks.iter().find(|candidate| candidate.id == block) else {
+        return false;
+    };
+    let mut feeds: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<u32> = values.to_vec();
+    while let Some(id) = stack.pop() {
+        if !feeds.insert(id) {
+            continue;
+        }
+        if feeds.len() > PURE_SCAN_LIMIT {
+            return false;
+        }
+        let Some(producer) = ssa.value(ValueId(id)) else {
+            continue;
+        };
+        stack.extend(
+            operation_inputs(&producer.operation)
+                .iter()
+                .map(|value| value.0),
+        );
+    }
+    block
+        .operations
+        .iter()
+        .all(|value| feeds.contains(&value.0) || def_use.use_count(*value) == 0)
+}
+
+/// The values one operation consumes, for the shapes a condition is built from
+/// (§9.2). An unlisted operation contributes none, so it can never make a block
+/// that holds it look like a bare test.
+fn operation_inputs(operation: &IrOperation) -> &[ValueId] {
+    match operation {
+        IrOperation::Algebraic { inputs, .. }
+        | IrOperation::Field { inputs, .. }
+        | IrOperation::Array { inputs, .. }
+        | IrOperation::Call { inputs, .. } => inputs,
+        _ => &[],
+    }
 }
 
 /// Rebuilds the condition one branch tests from its opcode (§8.3).
@@ -2230,7 +2658,16 @@ fn invert_guard_relation(guard: GuardCondition) -> GuardCondition {
             left,
             right,
         },
-        truth @ GuardCondition::Truth { .. } => truth,
+        truth @ GuardCondition::Truth { .. } => match truth {
+            // The negation of `!flag` is `flag`: the reading of the other edge,
+            // which the chain walk needs (§9.1). A caller that renders the
+            // condition itself skips `Truth` and never sees the difference.
+            GuardCondition::Truth { value, negated } => GuardCondition::Truth {
+                value,
+                negated: !negated,
+            },
+            other => other,
+        },
     }
 }
 
@@ -2407,48 +2844,50 @@ fn chain_is_pure(ssa: &SsaFunction, start: u32) -> bool {
         let Some(producer) = ssa.value(ValueId(id)) else {
             return false;
         };
-        match &producer.operation {
-            IrOperation::Constant(_) | IrOperation::LocalLoad { .. } => {}
-            IrOperation::BlockParam {
-                which: BlockParamSource::Local(_),
-                ..
-            } => {
-                // M3 copy-propagates a local read into the block
-                // parameter that stands for it, and a parameter is as
-                // effect-free as the load it replaced.
-            }
-            IrOperation::Algebraic { opcode, inputs, .. } => {
-                if !is_pure_opcode(*opcode) {
-                    return false;
-                }
-                stack.extend(inputs.iter().map(|value| value.0));
-            }
-            IrOperation::Field { kind, inputs, .. } => {
-                // Reading a field executes no user code (JVMS 6.5 getfield /
-                // getstatic), so a guard such as `this.content == null` is as
-                // effect-free as the local read it replaced. §7.5 still records
-                // the read as shared-and-possibly-throwing, and the guard now
-                // inherits that summary, so folding cannot duplicate it.
-                if !matches!(kind, FieldAccessKind::Get | FieldAccessKind::GetStatic) {
-                    return false;
-                }
-                stack.extend(inputs.iter().map(|value| value.0));
-            }
-            IrOperation::Array { kind, inputs } => {
-                // An element load and `arraylength` observe state without
-                // changing it (JVMS 6.5); a store or an allocation does not.
-                if !matches!(
-                    kind,
-                    ArrayOpKind::Access { store: false, .. } | ArrayOpKind::Length
-                ) {
-                    return false;
-                }
-                stack.extend(inputs.iter().map(|value| value.0));
-            }
-            _ => return false,
+        if !operation_is_pure(&producer.operation) {
+            return false;
         }
+        stack.extend(
+            operation_inputs(&producer.operation)
+                .iter()
+                .map(|value| value.0),
+        );
     }
     true
+}
+
+/// Whether computing one operation cannot be observed (§12.1 premise 4).
+fn operation_is_pure(operation: &IrOperation) -> bool {
+    match operation {
+        IrOperation::Constant(_) | IrOperation::LocalLoad { .. } => true,
+        IrOperation::BlockParam {
+            which: BlockParamSource::Local(_),
+            ..
+        } => {
+            // M3 copy-propagates a local read into the block parameter that
+            // stands for it, and a parameter is as effect-free as the load it
+            // replaced.
+            true
+        }
+        IrOperation::Algebraic { opcode, .. } => is_pure_opcode(*opcode),
+        IrOperation::Field { kind, .. } => {
+            // Reading a field executes no user code (JVMS 6.5 getfield /
+            // getstatic), so a guard such as `this.content == null` is as
+            // effect-free as the local read it replaced. §7.5 still records the
+            // read as shared-and-possibly-throwing, and a guard inherits that
+            // summary, so folding cannot duplicate it.
+            matches!(kind, FieldAccessKind::Get | FieldAccessKind::GetStatic)
+        }
+        IrOperation::Array { kind, .. } => {
+            // An element load and `arraylength` observe state without changing
+            // it (JVMS 6.5); a store or an allocation does not.
+            matches!(
+                kind,
+                ArrayOpKind::Access { store: false, .. } | ArrayOpKind::Length
+            )
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3040,6 +3479,9 @@ impl<'a> Resolver<'a> {
             }
             Build::Node(spec) => match *spec {
                 Spec::Concat { parts } => self.commit_concat(value, parts, status, uncertainty),
+                Spec::Chain {
+                    operator, parts, ..
+                } => self.commit_chain(value, operator, parts, status, uncertainty),
                 spec => self.commit_plan_node(value, spec, status, uncertainty, phi_incoming),
             },
         }
@@ -3125,6 +3567,105 @@ impl<'a> Resolver<'a> {
         if !phi_incoming.is_empty() {
             self.phi_inputs.insert(id, phi_incoming);
         }
+    }
+
+    /// Expands a proven short-circuit chain into the left-nested `&&`/`||` tree
+    /// Java parses it as (§9.1: operands stay in evaluation order, and the
+    /// left nesting is `JLS 15.23`'s own associativity).
+    fn commit_chain(
+        &mut self,
+        value: u32,
+        operator: JavaOperator,
+        parts: Vec<Child>,
+        status: SemanticNodeStatus,
+        uncertainty: Option<SemanticUncertainty>,
+    ) {
+        if parts.len() < 2 {
+            self.commit_plan_node(
+                value,
+                Spec::Residual {
+                    reason: "a short-circuit chain needs at least two operands".to_string(),
+                    operands: parts,
+                },
+                SemanticNodeStatus::Partial,
+                uncertainty,
+                Vec::new(),
+            );
+            return;
+        }
+        if !self.depth_fits(self.node_depth(&parts)) {
+            // §19.1: the budget cuts the chain into a residual that keeps its
+            // operands rather than publishing unbounded nesting.
+            self.commit_plan_node(
+                value,
+                Spec::Residual {
+                    reason: String::new(),
+                    operands: parts,
+                },
+                status,
+                uncertainty,
+                Vec::new(),
+            );
+            return;
+        }
+        let count = parts.len();
+        let mut previous: Option<JavaExpressionId> = None;
+        let mut aggregate = SideEffectSummary::pure();
+        for part in parts.iter() {
+            let operand = match part {
+                Child::Ssa(id) => self.binding_of(*id),
+                Child::Added(spec) => self.added_node(value, spec),
+            };
+            // §11.3: the chain observes exactly what its operands observe. It
+            // evaluates them left to right and stops at the first one that
+            // decides the result, so it contributes no effect of its own.
+            aggregate = aggregate.merge(&self.child_effect(part));
+            let Some(left) = previous else {
+                previous = Some(operand);
+                continue;
+            };
+            let kind = JavaExpressionKind::Binary { operator };
+            let operands = vec![left, operand];
+            self.note_parentheses(&kind, &[], &operands);
+            let properties = properties_of(&kind, &aggregate);
+            let ordinal = self.next_ordinal(value);
+            let id = SemanticIdBuilder::synthetic_expression_id(self.context, value, ordinal);
+            let provenance = self.provenance_for(value, InferenceKind::StructuralInference);
+            let mut node = ExpressionNode {
+                id: id.clone(),
+                expression_kind: kind,
+                expression_type: self.primitive_ref(PrimitiveType::Boolean),
+                operands,
+                properties,
+                provenance,
+                status,
+                // Every node of the chain belongs to one expression, so §12
+                // carries the degradation reason on all of them.
+                uncertainty: uncertainty.clone().into_iter().collect(),
+                side_effects: aggregate.clone(),
+                bytecode_offset: self.value_offset(value),
+                ssa_value: None,
+                // The chain node is an operand of exactly one parent inside the
+                // chain; the value's own use count applies to the top node.
+                use_count: 1,
+                inlining: InliningDecision::Inline,
+            };
+            node.inlining = inlining_decision(&node, self.options);
+            self.publish(node);
+            previous = Some(id);
+        }
+        let Some(id) = previous else {
+            return;
+        };
+        if count > 1 {
+            let use_count = self.def_use.use_count(ValueId(value));
+            if let Some(node) = self.nodes.iter_mut().rev().find(|node| node.id == id) {
+                node.use_count = use_count;
+                node.inlining = inlining_decision(node, self.options);
+            }
+        }
+        self.effects.insert(value, aggregate);
+        self.bindings.insert(value, id);
     }
 
     /// Expands a recognized concatenation into the left-nested `+` chain
@@ -3829,6 +4370,26 @@ impl<'a> Resolver<'a> {
             // §6.3: one expression explains several SSA values, so the
             // folded value gets no node of its own.
             return Plan::alias(anchor);
+        }
+        if let Some(fact) = self.ternaries.chains.get(&value).cloned() {
+            // §9.1: every operand is a test the IR never carries as a value, so
+            // each one enters as an added guard node and gets its relation back
+            // from the opcode of the branch that tested it.
+            let parts = fact
+                .guards
+                .iter()
+                .map(|guard| {
+                    let ordinal = self.next_ordinal(value);
+                    Child::Added(AddedSpec::Guard {
+                        ordinal,
+                        guard: *guard,
+                    })
+                })
+                .collect();
+            return Plan::node(Spec::Chain {
+                operator: fact.operator,
+                parts,
+            });
         }
         if let Some(fact) = self.ternaries.recovered.get(&value).cloned() {
             // §8.3: the guard is the one operand the IR cannot hand over
@@ -4858,6 +5419,7 @@ fn spec_children(spec: &Spec) -> Vec<Child> {
             then_value,
             else_value,
         } => vec![condition.clone(), then_value.clone(), else_value.clone()],
+        Spec::Chain { parts, .. } => parts.clone(),
         Spec::Concat { parts } => parts.clone(),
         Spec::Residual { operands, .. } => operands.clone(),
     }
@@ -4930,6 +5492,9 @@ fn kind_of(spec: &Spec, operands: &[JavaExpressionId]) -> JavaExpressionKind {
             operator: *operator,
         },
         Spec::Conditional { .. } => JavaExpressionKind::Conditional,
+        // Only reached when a chain has fewer than two operands, which the
+        // discovery premise rules out; the fallback keeps the node well-formed.
+        Spec::Chain { .. } => JavaExpressionKind::Unknown,
         // Only reached when a concatenation has a single part: `a` alone.
         Spec::Concat { .. } => JavaExpressionKind::Unknown,
         Spec::Residual { .. } => JavaExpressionKind::Unknown,
@@ -6320,6 +6885,7 @@ pub fn recover_expressions(
         value_bindings: bindings,
         phi_inputs,
         branch_conditions,
+        folded_branches: ternaries.subsumed,
         deferred_conditionals: ternaries.deferred,
         local_slots,
         parenthesized,
