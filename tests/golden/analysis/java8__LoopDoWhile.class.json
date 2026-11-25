@@ -492,12 +492,33 @@
           }
         },
         "use_count": {
+          "0": 1,
+          "1": 2,
           "3": 2,
           "4": 2,
-          "7": 2,
-          "8": 3
+          "7": 1,
+          "8": 1
         },
         "uses": {
+          "0": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 7
+            }
+          ],
+          "1": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 2
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 8
+            }
+          ],
           "3": [
             {
               "block": 1,
@@ -527,28 +548,13 @@
               "block": 1,
               "operand": 0,
               "user": 3
-            },
-            {
-              "block": 1,
-              "operand": 0,
-              "user": 7
             }
           ],
           "8": [
             {
-              "block": 0,
-              "operand": 0,
-              "user": 2
-            },
-            {
               "block": 1,
               "operand": 0,
               "user": 4
-            },
-            {
-              "block": 1,
-              "operand": 0,
-              "user": 8
             }
           ]
         }
@@ -712,7 +718,7 @@
             "operation": {
               "LocalStore": {
                 "index": 1,
-                "value": 8
+                "value": 1
               }
             },
             "result_type": null,
@@ -784,7 +790,7 @@
                 "incoming": [
                   [
                     0,
-                    7
+                    0
                   ],
                   [
                     1,
@@ -795,7 +801,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 2,
               "instruction_index": 4294967295
             }
           },
@@ -806,7 +812,7 @@
                 "incoming": [
                   [
                     0,
-                    8
+                    1
                   ],
                   [
                     1,
@@ -817,7 +823,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 2,
               "instruction_index": 4294967295
             }
           }
@@ -865,10 +871,10 @@
       "types": {
         "confidence_profile": {
           "exact": 3,
-          "inferred": 2,
+          "strong": 2,
           "unknown": 3
         },
-        "iterations": 13,
+        "iterations": 10,
         "per_value": [
           [
             1,
@@ -903,7 +909,7 @@
           [
             7,
             {
-              "confidence": "Inferred",
+              "confidence": "Strong",
               "provenance": [
                 "LatticeJoin"
               ],
@@ -913,7 +919,7 @@
           [
             8,
             {
-              "confidence": "Inferred",
+              "confidence": "Strong",
               "provenance": [
                 "LatticeJoin"
               ],

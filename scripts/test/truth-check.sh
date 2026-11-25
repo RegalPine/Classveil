@@ -12,7 +12,10 @@
 #                       documented non-goal of the decompiler, so the imports
 #                       found in the ground-truth source are spliced into the
 #                       exported file first; that isolates *body* correctness,
-#                       which is what this roadmap changes.
+#                       which is what this roadmap changes. Each file is compiled
+#                       on its own, and `TRUTH_CHECK_CP` lists the sibling
+#                       artifacts the target refers to, so an unavailable
+#                       dependency is not counted as engine damage.
 #   3. signature diff - method signatures present in the source but absent from
 #                       the output (a lost body renders as nothing).
 #
@@ -107,27 +110,59 @@ PY
 
 CP="$TARGET"
 [ -d "$TARGET" ] && CP="tests/corpus/truth"
+# A real artifact almost never stands alone: `hmmp-client-core` refers to
+# `hmmp-protocol`, and an unresolved import makes javac report `cannot find
+# symbol` for every use of that type. Those are yardstick errors, not decompiler
+# errors, and they would drown the body-level ones. `TRUTH_CHECK_CP` adds the
+# sibling artifacts so the number counts what the engine lost.
+[ -n "${TRUTH_CHECK_CP:-}" ] && CP="$CP:$TRUTH_CHECK_CP"
 mkdir -p "$JC/classes"
-# `javac -d` refuses a missing directory, so an unguarded run would report zero
-# errors while having compiled nothing. Capture the status, then count `error:`
-# lines, and surface a non-zero exit that produced no error line as its own
-# failure - a yardstick must never pass by accident. `-J-Duser.language=en`
-# pins the diagnostics in English, because a localized javac (错误:) otherwise
-# makes the error count read zero on a machine set to another language.
-if JAVAC_OUTPUT=$(javac -J-Duser.language=en -J-Duser.country=US \
-    -nowarn -proc:none -d "$JC/classes" -cp "$CP" "$JC"/*.java 2>&1); then
-    JAVAC_STATUS=0
-else
-    JAVAC_STATUS=1
+# One javac run per exported file, not one run over all of them. javac parses
+# every input before it attributes any, so the first *parse* error aborts the
+# batch and the remaining files report nothing: a method whose body was dropped
+# (`head;`) in one file used to hide every semantic error in the whole export,
+# which made this number read lower than the output really is. Per-file
+# compilation keeps a file's damage inside that file. `-Xmaxerrs` lifts javac's
+# default 100-error cap, and `-J-Duser.language=en` pins the diagnostics in
+# English, because a localized javac (错误:) otherwise makes the count read zero
+# on a machine set to another language. `-d` refuses a missing directory, so an
+# unguarded run could report zero errors while having compiled nothing; a run
+# that exits non-zero without an `error:` line is surfaced as its own failure.
+LOGS="$JC/logs"
+rm -rf "$LOGS"; mkdir -p "$LOGS"
+cat > "$WORK/javac-one.sh" <<'SH'
+#!/bin/bash
+# xargs appends the file it feeds, so the fixed arguments shift left by one and
+# the source arrives last. Reading them by name keeps that visible: a swapped
+# pair makes `-d` point at a .java file and every compile then dies in the shell
+# while the metric still reports zero errors.
+classes="$1"; cp="$2"; logs="$3"; java="$4"
+name=$(basename "${java%.java}")
+if ! javac -J-Duser.language=en -J-Duser.country=US -nowarn -proc:none \
+        -Xmaxerrs 100000 -d "$classes" -cp "$cp" "$java" > "$logs/$name.log" 2>&1; then
+    if ! grep -qE 'error:|错误:' "$logs/$name.log"; then
+        printf '%s: javac exited non-zero without an error line\n' "$java" >> "$logs/$name.log"
+    fi
 fi
+exit 0
+SH
+chmod +x "$WORK/javac-one.sh"
+find "$JC" -maxdepth 1 -name '*.java' -print0 \
+    | xargs -0 -P 8 -n 1 "$WORK/javac-one.sh" "$JC/classes" "$CP" "$LOGS"
+# Every exported file must have produced a log; a compile that never started
+# would otherwise leave the error count silently low.
+EXPECTED_LOGS=$(find "$JC" -maxdepth 1 -name '*.java' | wc -l | tr -d ' ')
+COUNTED_LOGS=$(find "$LOGS" -name '*.log' | wc -l | tr -d ' ')
+if [ "$EXPECTED_LOGS" != "$COUNTED_LOGS" ]; then
+    printf 'javac ran on %s of %s exported files\n' "$COUNTED_LOGS" "$EXPECTED_LOGS" >&2
+    exit 1
+fi
+JAVAC_OUTPUT=$(cat "$LOGS"/*.log 2>/dev/null || true)
 JAVAC_ERRORS=$(printf '%s\n' "$JAVAC_OUTPUT" | grep -cE 'error:|错误:' || true)
 [ -n "$JAVAC_ERRORS" ] || JAVAC_ERRORS=0
 printf '%-24s %s\n' "javac errors" "$JAVAC_ERRORS"
 if [ "$JAVAC_ERRORS" -gt 0 ]; then
-    printf '%s\n' "$JAVAC_OUTPUT" | grep -E 'error:|错误:' | sed 's#.*/javac/##' | sort | uniq -c | sort -rn | head -12 || true
-elif [ "$JAVAC_STATUS" -ne 0 ]; then
-    echo "javac exited non-zero without an error line:"
-    printf '%s\n' "$JAVAC_OUTPUT" | head -5
+    printf '%s\n' "$JAVAC_OUTPUT" | grep -E 'error:|错误:' | sed "s#$JC/##" | sort | uniq -c | sort -rn | head -12 || true
 fi
 
 # --- metric 3: method signatures lost ----------------------------------

@@ -609,9 +609,9 @@
           "12": 1,
           "14": 2,
           "16": 1,
-          "18": 3,
-          "19": 6,
-          "2": 1
+          "19": 1,
+          "2": 4,
+          "4": 5
         },
         "uses": {
           "0": [
@@ -661,7 +661,14 @@
               "user": 19
             }
           ],
-          "18": [
+          "19": [
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 7
+            }
+          ],
+          "2": [
             {
               "block": 0,
               "operand": 0,
@@ -676,18 +683,18 @@
               "block": 2,
               "operand": 0,
               "user": 12
+            },
+            {
+              "block": 3,
+              "operand": 0,
+              "user": 17
             }
           ],
-          "19": [
+          "4": [
             {
               "block": 0,
               "operand": 0,
               "user": 5
-            },
-            {
-              "block": 1,
-              "operand": 0,
-              "user": 7
             },
             {
               "block": 1,
@@ -708,13 +715,6 @@
               "block": 2,
               "operand": 0,
               "user": 16
-            }
-          ],
-          "2": [
-            {
-              "block": 3,
-              "operand": 0,
-              "user": 17
             }
           ]
         }
@@ -926,7 +926,7 @@
             "operation": {
               "LocalStore": {
                 "index": 2,
-                "value": 18
+                "value": 2
               }
             },
             "result_type": null,
@@ -953,7 +953,7 @@
             "operation": {
               "LocalStore": {
                 "index": 3,
-                "value": 19
+                "value": 4
               }
             },
             "result_type": null,
@@ -1032,8 +1032,8 @@
             "operation": {
               "Algebraic": {
                 "inputs": [
-                  19,
-                  19
+                  4,
+                  4
                 ],
                 "mnemonic": "imul",
                 "opcode": 104,
@@ -1051,7 +1051,7 @@
             "operation": {
               "Algebraic": {
                 "inputs": [
-                  18,
+                  2,
                   11
                 ],
                 "mnemonic": "iadd",
@@ -1115,7 +1115,7 @@
             "id": 16,
             "operation": {
               "Increment": {
-                "current": 19,
+                "current": 4,
                 "delta": 1,
                 "index": 3
               }
@@ -1146,7 +1146,7 @@
                 "incoming": [
                   [
                     0,
-                    18
+                    2
                   ],
                   [
                     2,
@@ -1157,7 +1157,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 4,
               "instruction_index": 4294967295
             }
           },
@@ -1168,7 +1168,7 @@
                 "incoming": [
                   [
                     0,
-                    19
+                    4
                   ],
                   [
                     2,
@@ -1179,7 +1179,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 4,
               "instruction_index": 4294967295
             }
           }
@@ -1227,10 +1227,10 @@
       "types": {
         "confidence_profile": {
           "exact": 6,
-          "inferred": 2,
+          "strong": 2,
           "unknown": 10
         },
-        "iterations": 16,
+        "iterations": 10,
         "per_value": [
           [
             2,
@@ -1295,7 +1295,7 @@
           [
             18,
             {
-              "confidence": "Inferred",
+              "confidence": "Strong",
               "provenance": [
                 "LatticeJoin"
               ],
@@ -1305,7 +1305,7 @@
           [
             19,
             {
-              "confidence": "Inferred",
+              "confidence": "Strong",
               "provenance": [
                 "LatticeJoin"
               ],

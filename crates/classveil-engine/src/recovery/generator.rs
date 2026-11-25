@@ -801,7 +801,10 @@ impl<'a> Generator<'a> {
             AstNodeKind::Try(payload) => self.try_text(payload),
             AstNodeKind::UnknownStatement(reason) => {
                 warn = GeneratedUnitStatus::Partial;
-                format!("/* classveil: unknown statement: {reason} */")
+                format!(
+                    "/* classveil: unknown statement: {} */",
+                    comment_reason(reason)
+                )
             }
             AstNodeKind::Yield(expr) => format!("yield {};", self.render_expression(*expr)),
             _ => {
@@ -1216,7 +1219,10 @@ impl<'a> Generator<'a> {
             }
             AstNodeKind::UnknownExpression(reason) => {
                 self.degrade(GeneratedUnitStatus::Partial);
-                format!("/* classveil: unknown expression: {reason} */")
+                format!(
+                    "/* classveil: unknown expression: {} */",
+                    comment_reason(reason)
+                )
             }
             other => {
                 self.degrade(GeneratedUnitStatus::Partial);
@@ -1273,6 +1279,29 @@ impl<'a> Generator<'a> {
     fn render_type_inline(&mut self, id: AstNodeId) -> String {
         self.render_expression(id)
     }
+}
+
+/// Reason text as it may legally sit inside a `/* … */` comment.
+///
+/// A placeholder now spells the engine's own explanation, and explanations are
+/// written for diagnostics, not for Java: one carrying `*/` (a descriptor, a
+/// path) would close the comment and take the rest of the method with it, and a
+/// newline would leave the tail outside it. Both are neutralised so the damage
+/// stays a comment.
+fn comment_reason(reason: &str) -> String {
+    let mut spelled = String::with_capacity(reason.len());
+    let mut chars = reason.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' | '\r' => spelled.push(' '),
+            '*' if chars.peek().is_some_and(|next| *next == '/') => {
+                spelled.push_str("* /");
+                chars.next();
+            }
+            other => spelled.push(other),
+        }
+    }
+    spelled
 }
 
 /// 修饰符文本（visibility + 关键字）。

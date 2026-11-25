@@ -1356,7 +1356,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 23,
               "instruction_index": 4294967295
             }
           }

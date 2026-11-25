@@ -192,8 +192,17 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
                     match phis.get(&(id, key)).copied() {
                         Some(existing) => Some(existing),
                         None => {
+                            // A merge is defined at its block's head, so the
+                            // phi carries that block's leader offset. Spelling
+                            // it as offset 0 claimed every merge happened at
+                            // the method's first instruction, which is not a
+                            // point any debug-info range covers: naming the
+                            // local a loop carries (`for (i = 1; ...)`) then
+                            // found no name and the merge degraded to an
+                            // unrecovered expression inside the loop body.
+                            let leader = cfg.block(id).map_or(0, |block| block.start_offset);
                             let phi =
-                                create_phi(&mut extra_values, ir.values.len(), id, &candidates);
+                                create_phi(&mut extra_values, ir.values.len(), leader, &candidates);
                             phis.insert((id, key), phi);
                             Some(phi)
                         }
@@ -279,9 +288,40 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
         });
     }
 
-    // Build the final arena: IR values with operands rewritten, plus
-    // appended phi nodes.
-    let global = map_global(&substitution);
+    // A phi's incoming is what the key holds *at each predecessor's exit*
+    // once the fixpoint has converged. The candidates recorded while the phi
+    // was installed are a snapshot of an intermediate state, and repairing
+    // them afterwards with a map merged over every block renamed a
+    // preheader's stored constant into the very merge it feeds: javac's
+    // `int acc = 0` reached recovery as `acc = acc`, because the entry block
+    // inherited the loop header's boundary view of slot 2. Reading the final
+    // boundary tables instead keeps every arm in its own block's view.
+    for ((block, key), phi) in &phis {
+        let incoming: Vec<(BasicBlockId, ValueId)> = predecessor_ids(cfg, *block)
+            .into_iter()
+            .filter_map(|pred| {
+                current_out
+                    .get(&(pred, *key))
+                    .copied()
+                    .flatten()
+                    .map(|value| (pred, value))
+            })
+            .collect();
+        if let Some(IrValue {
+            operation: IrOperation::Phi { incoming: slots },
+            ..
+        }) = extra_values.iter_mut().find(|value| value.id == *phi)
+        {
+            *slots = incoming;
+        }
+    }
+
+    // Build the final arena: IR values with their operands rewritten inside
+    // the block that defines them, plus the phi nodes above. An operand of a
+    // value in block B is either defined in B (so it is never renamed) or is
+    // one of B's boundary seeds (so B's own map renames it); a map merged
+    // over all blocks would apply another block's boundary view to it, which
+    // is how a store's value escaped into a successor's phi.
     let mut values = ir
         .values
         .iter()
@@ -291,18 +331,10 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
                 .cloned()
                 .unwrap_or_default();
             let mut value = value.clone();
-            rewrite_operation(&mut value.operation, &scope, &global);
+            rewrite_operation(&mut value.operation, &scope);
             value
         })
         .collect::<Vec<IrValue>>();
-    // Phi operands also need the final substitution pass.
-    let mut extra_values: Vec<IrValue> = extra_values
-        .into_iter()
-        .map(|mut value| {
-            rewrite_operation(&mut value.operation, &BTreeMap::new(), &global);
-            value
-        })
-        .collect();
     values.append(&mut extra_values);
 
     let outcome_status = if ir
@@ -364,13 +396,12 @@ fn predecessor_ids(cfg: &ControlFlowGraph, id: BasicBlockId) -> Vec<BasicBlockId
 fn create_phi(
     extra: &mut Vec<IrValue>,
     base: usize,
-    block: BasicBlockId,
+    leader: u32,
     candidates: &[(BasicBlockId, ValueId)],
 ) -> ValueId {
     // Dense arena id: appended values start exactly at `base` and keep
     // this order through assembly, so the id is final at creation.
     let id = ValueId((base + extra.len()) as u32);
-    let _ = block;
     extra.push(IrValue {
         id,
         operation: IrOperation::Phi {
@@ -378,26 +409,13 @@ fn create_phi(
         },
         result_type: None,
         source: SourceMapping {
-            bytecode_offset: 0,
+            // The block's leader offset: the merge holds where its block
+            // begins, and no instruction of its own produced it.
+            bytecode_offset: leader,
             instruction_index: u32::MAX,
         },
     });
     id
-}
-
-fn map_global(
-    substitution: &BTreeMap<BasicBlockId, BTreeMap<ValueId, ValueId>>,
-) -> BTreeMap<ValueId, ValueId> {
-    // Values defined once are rewritten identically wherever they are
-    // used; merging all scoped maps is safe because a boundary seed id
-    // belongs to exactly one block entry position set.
-    let mut global = BTreeMap::new();
-    for map in substitution.values() {
-        for (from, to) in map {
-            global.entry(*from).or_insert(*to);
-        }
-    }
-    global
 }
 
 fn block_of_value(ir: &MethodIR, id: ValueId) -> BasicBlockId {
@@ -420,34 +438,21 @@ fn block_of_value(ir: &MethodIR, id: ValueId) -> BasicBlockId {
     ir.blocks.first().map(|b| b.id).unwrap_or(BasicBlockId(0))
 }
 
-fn rewrite_operation(
-    operation: &mut IrOperation,
-    scope: &BTreeMap<ValueId, ValueId>,
-    global: &BTreeMap<ValueId, ValueId>,
-) {
-    let resolve = |id: &mut ValueId,
-                   scope: &BTreeMap<ValueId, ValueId>,
-                   global: &BTreeMap<ValueId, ValueId>| {
+fn rewrite_operation(operation: &mut IrOperation, scope: &BTreeMap<ValueId, ValueId>) {
+    let resolve = |id: &mut ValueId| {
         if let Some(to) = scope.get(id) {
-            *id = *to;
-        } else if let Some(to) = global.get(id) {
             *id = *to;
         }
     };
     match operation {
-        IrOperation::LocalStore { value, .. } => resolve(value, scope, global),
-        IrOperation::Increment { current, .. } => resolve(current, scope, global),
+        IrOperation::LocalStore { value, .. } => resolve(value),
+        IrOperation::Increment { current, .. } => resolve(current),
         IrOperation::Algebraic { inputs, .. }
         | IrOperation::Field { inputs, .. }
         | IrOperation::Call { inputs, .. }
         | IrOperation::Array { inputs, .. } => {
             for input in inputs {
-                resolve(input, scope, global);
-            }
-        }
-        IrOperation::Phi { incoming } => {
-            for (_, value) in incoming {
-                resolve(value, scope, global);
+                resolve(input);
             }
         }
         _ => {}
@@ -566,6 +571,23 @@ mod tests {
             panic!("phi node expected");
         };
         assert_eq!(incoming.len(), 2, "two predecessors join at the head");
+        // The merge is defined where its block begins. Spelling its offset as
+        // 0 claimed the method's first instruction, which no LocalVariableTable
+        // range of a loop-carried local covers, and the source-recovery stage
+        // then had no name to read the loop variable by.
+        assert_eq!(
+            phi.source.bytecode_offset, 2,
+            "the phi sits at its block's leader offset"
+        );
+        // A predecessor contributes what the key holds at *its own* exit, so a
+        // phi can never be its own incoming value. The merged substitution pass
+        // that used to finalize the incomers let a successor's boundary view
+        // reach back into the preheader, which turned `int acc = 0` into the
+        // self-assignment `acc = acc` and kept compiling.
+        assert!(
+            incoming.iter().all(|(_, value)| *value != *phi_id),
+            "a phi must not receive itself: {incoming:?}"
+        );
         // Single definition holds across phis and operations.
         assert!(ssa.single_definition_holds());
     }

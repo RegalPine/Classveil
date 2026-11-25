@@ -227,6 +227,38 @@ fn malformed_and_regression_inputs_never_panic() {
     assert!(scanned > 0, "malformed/regression corpus must exist");
 }
 
+/// A counted loop has to keep the two locals it carries: the initialization
+/// declares them, the loop head reads them and the latch writes them. When the
+/// merge node reported offset 0 (no debug range covers it) and pointed at itself
+/// as an incoming value, every one of those uses degraded: the initialization
+/// became a self-assignment `acc = acc`, the condition and the body reads became
+/// `unrecovered expression`, and the loop still compiled - silently computing
+/// nothing. This asserts the shape instead of a placeholder count, because a
+/// placeholder is at least honest and a self-assignment is not.
+#[test]
+fn loop_carried_locals_keep_their_variable() {
+    let bytes = std::fs::read(corpus_root().join("m3/java8/LoopFor.class")).unwrap();
+    let source = first_source(&recover_bytes(bytes).result.expect("LoopFor result"))
+        .expect("LoopFor source");
+    for expected in [
+        "int acc = 0;",
+        "int i = 1;",
+        "while (i <= n)",
+        "acc = (acc + i * i) % mod;",
+        "++i;",
+        "return acc;",
+    ] {
+        assert!(
+            source.contains(expected),
+            "lost `{expected}` in:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("classveil:"),
+        "a counted loop still reports placeholders:\n{source}"
+    );
+}
+
 /// §5.6 Golden snapshot: pins the recovered source for a representative
 /// corpus class. Regenerate deliberately with `CV_BLESS_GOLDEN=1`.
 #[test]

@@ -2780,11 +2780,13 @@ pub(crate) fn synthetic_local_name(input: &MethodSemanticInput, slot: u16) -> Op
 
 /// The one local slot every arm of a merge wrote, when there is one (§7.4).
 ///
-/// An incoming value is the value an arm *stored* (SSA keeps the store as an
-/// operation and the merge reads its result), so the store is looked up in the
-/// arm's own block and must be a store to the same slot on every arm. A value
-/// no store explains - a constant kept on the stack, a call result - is a
-/// merge a local's name does not stand for.
+/// An incoming value is the value an arm *wrote*: SSA keeps a store as an
+/// operation and the merge reads its result, so the write is looked up in the
+/// arm's own block and must be a write to the same slot on every arm. `iinc`
+/// counts as one - it has no stored operand, its own result being the slot's
+/// new value, which is what `for (; i <= n; i++)` feeds the loop head with.
+/// A value no write explains - a constant kept on the stack, a call result -
+/// is a merge a local's name does not stand for.
 fn merged_local_slot(ssa: &SsaFunction, incoming: &[(BasicBlockId, ValueId)]) -> Option<u16> {
     if incoming.is_empty() {
         return None;
@@ -2799,6 +2801,7 @@ fn merged_local_slot(ssa: &SsaFunction, incoming: &[(BasicBlockId, ValueId)]) ->
                     index,
                     value: stored,
                 } if stored == value => Some(*index),
+                IrOperation::Increment { index, .. } if operation == value => Some(*index),
                 _ => None,
             }
         })?;

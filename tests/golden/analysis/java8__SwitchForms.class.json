@@ -1144,7 +1144,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 34,
               "instruction_index": 4294967295
             }
           },
@@ -1170,7 +1170,7 @@
             },
             "result_type": null,
             "source": {
-              "bytecode_offset": 0,
+              "bytecode_offset": 48,
               "instruction_index": 4294967295
             }
           }

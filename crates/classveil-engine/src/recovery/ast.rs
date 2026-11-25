@@ -2322,9 +2322,17 @@ fn build_statement(
             AstNodeKind::Assert { condition, detail }
         }
         JavaStatementKind::Empty => AstNodeKind::EmptyStatement,
-        JavaStatementKind::Unknown => {
-            AstNodeKind::UnknownStatement("unknown statement".to_string())
-        }
+        JavaStatementKind::Unknown => AstNodeKind::UnknownStatement(
+            // The statement stage records why nothing could be spelled (an
+            // unlifted block, an operation with no expression node). Dropping
+            // that reason made every placeholder read "unknown statement" and
+            // sent the reader to the bytecode to find out what went wrong.
+            statement
+                .uncertainty
+                .first()
+                .map(|uncertainty| uncertainty.description.clone())
+                .unwrap_or_else(|| "unknown statement".to_string()),
+        ),
     };
     builder.push(kind, status, provenance)
 }
@@ -2612,9 +2620,17 @@ fn build_expression(
         JavaExpressionKind::MethodReference { .. } => {
             AstNodeKind::UnknownExpression("method reference".to_string())
         }
-        JavaExpressionKind::Unknown => {
-            AstNodeKind::UnknownExpression("unrecovered expression".to_string())
-        }
+        JavaExpressionKind::Unknown => AstNodeKind::UnknownExpression(
+            // A residual node knows why nothing could be spelled: an SSA merge
+            // deferred to control flow, a depth budget, a folding target with no
+            // node. Rendering the constant "unrecovered expression" threw that
+            // away and every placeholder looked like the same anonymous defect.
+            expression
+                .uncertainty
+                .first()
+                .map(|uncertainty| uncertainty.description.clone())
+                .unwrap_or_else(|| "unrecovered expression".to_string()),
+        ),
     };
     builder.push(kind, status, AstProvenance::synthetic())
 }
