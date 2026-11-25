@@ -1735,7 +1735,18 @@ fn reference_type_ref(
 ) -> JavaTypeRef {
     match class_type {
         ReferenceClassType::Class(name) => {
-            register_kind(type_table, context, reference_class(name), origin)
+            // A `CONSTANT_Class` name that begins with `[` is a field
+            // descriptor, not a class whose simple name contains brackets
+            // (JVMS 4.4.8): `anewarray #19 // class "[B"` creates an array of
+            // `byte[]`, so reading the name as a class leaks `[B` into the
+            // source. The descriptor is the oracle for the dimension count.
+            let kind = match parse_field_descriptor(name) {
+                Ok(field) if name.starts_with('[') => {
+                    descriptor_kind(&field, type_table, context, origin)
+                }
+                _ => reference_class(name),
+            };
+            register_kind(type_table, context, kind, origin)
         }
         ReferenceClassType::Array(array) => {
             let component = verification_type_ref(type_table, context, &array.component, origin);

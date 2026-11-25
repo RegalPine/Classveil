@@ -1126,21 +1126,23 @@ impl<'a> Generator<'a> {
             AstNodeKind::NewArray {
                 element,
                 dimensions,
+                empty_dimensions,
                 initializer,
             } => {
                 let base = self.render_type_inline(*element);
+                let trailing = "[]".repeat(*empty_dimensions as usize);
                 if initializer.is_empty() {
                     let dims: Vec<String> = dimensions
                         .iter()
                         .map(|d| format!("[{}]", self.render_expression(*d)))
                         .collect();
-                    format!("new {base}{}", dims.join(""))
+                    format!("new {base}{}{trailing}", dims.join(""))
                 } else {
                     let items: Vec<String> = initializer
                         .iter()
                         .map(|i| self.render_expression(*i))
                         .collect();
-                    format!("new {base}[] {{ {} }}", items.join(", "))
+                    format!("new {base}{trailing} {{ {} }}", items.join(", "))
                 }
             }
             AstNodeKind::Binary {
@@ -1747,11 +1749,13 @@ mod tests {
         let filled_array = arena.add(AstNodeKind::NewArray {
             element: int,
             dimensions: Vec::new(),
+            empty_dimensions: 1,
             initializer: vec![one, two],
         });
         let sized_array = arena.add(AstNodeKind::NewArray {
             element: int,
             dimensions: vec![one],
+            empty_dimensions: 0,
             initializer: Vec::new(),
         });
         let add_all = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {

@@ -391,10 +391,12 @@ pub enum AstNodeKind {
     },
     /// 数组创建。
     NewArray {
-        /// 元素类型。
+        /// 基础类型（不含任何 `[]` 后缀，括号一律后置）。
         element: AstNodeId,
         /// 维度表达式。
         dimensions: Vec<AstNodeId>,
+        /// 未给定长度、只写 `[]` 的后置维度数（`new byte[n][]`）。
+        empty_dimensions: u16,
         /// 初始化元素。
         initializer: Vec<AstNodeId>,
     },
@@ -1226,6 +1228,7 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
             element,
             dimensions,
             initializer,
+            ..
         } => {
             out.push(*element);
             out.extend(dimensions.iter().copied());
@@ -2503,28 +2506,31 @@ fn build_expression(
             dimensions,
             initializer,
         } => {
-            // The element type is the array type with one dimension stripped;
-            // `named_type_kind` rebuilds `int` from `int[]`.
+            // Java spells a creation with the base type first and every
+            // bracket after it: `new byte[n][]` produces a `byte[][]` whose
+            // elements are themselves arrays (JLS 15.10). So the brackets the
+            // dimension expressions do not size stay as trailing empty ones
+            // instead of being folded into the element type name.
             let array_name = created
                 .display_name
                 .clone()
                 .unwrap_or_else(|| "?".to_string());
-            let element_name = array_name
-                .strip_suffix("[]")
-                .unwrap_or(array_name.as_str())
-                .to_string();
-            let element_kind = named_type_kind(builder, &element_name);
+            let (base_name, total_dimensions) = split_array_type_name(&array_name);
+            let element_kind = named_type_kind(builder, base_name);
             let element = builder.push(
                 element_kind,
                 status_from_confidence(created.confidence),
                 AstProvenance::synthetic(),
             );
+            let dimensions: Vec<AstNodeId> = dimensions
+                .iter()
+                .map(|dimension| build_expression(builder, dimension, method_id, index))
+                .collect();
             AstNodeKind::NewArray {
                 element,
-                dimensions: dimensions
-                    .iter()
-                    .map(|dimension| build_expression(builder, dimension, method_id, index))
-                    .collect(),
+                empty_dimensions: u16::try_from(total_dimensions.saturating_sub(dimensions.len()))
+                    .unwrap_or(u16::MAX),
+                dimensions,
                 initializer: initializer
                     .iter()
                     .map(|item| build_expression(builder, item, method_id, index))
@@ -2910,27 +2916,43 @@ fn build_type_ref(builder: &mut Builder, ty: &JavaTypeRef) -> AstNodeId {
 }
 
 /// 由类型文本选择具名/原始类型节点。
+///
+/// The bracket count is read off the name, not assumed to be one: a
+/// `byte[][]` field that lost its second dimension renders as a legal but
+/// different type.
 fn named_type_kind(_builder: &mut Builder, name: &str) -> AstNodeKind {
     const PRIMITIVES: [&str; 8] = [
         "boolean", "byte", "char", "short", "int", "long", "float", "double",
     ];
-    if PRIMITIVES.contains(&name) {
-        AstNodeKind::PrimitiveType(name.to_string())
-    } else if name.ends_with("[]") {
-        let element = name.trim_end_matches("[]");
-        let element_kind = named_type_kind(_builder, element);
+    let (base, dimensions) = split_array_type_name(name);
+    if PRIMITIVES.contains(&base) && dimensions == 0 {
+        return AstNodeKind::PrimitiveType(base.to_string());
+    }
+    if dimensions > 0 {
+        let element_kind = named_type_kind(_builder, base);
         let element_id = _builder.push(
             element_kind,
             AstNodeStatus::Complete,
             AstProvenance::synthetic(),
         );
-        AstNodeKind::ArrayType {
+        let dimensions = u32::try_from(dimensions).unwrap_or(u32::MAX);
+        return AstNodeKind::ArrayType {
             element: element_id,
-            dimensions: 1,
-        }
-    } else {
-        AstNodeKind::NamedType(name.to_string())
+            dimensions,
+        };
     }
+    AstNodeKind::NamedType(name.to_string())
+}
+
+/// Splits a source type spelling into its base name and bracket count.
+fn split_array_type_name(name: &str) -> (&str, usize) {
+    let mut dimensions = 0usize;
+    let mut rest = name;
+    while let Some(stripped) = rest.strip_suffix("[]") {
+        rest = stripped;
+        dimensions += 1;
+    }
+    (rest, dimensions)
 }
 
 /// 由语句状态映射节点状态。
@@ -3163,5 +3185,12 @@ mod tests {
             named_type_kind(&mut builder, "int[]"),
             AstNodeKind::ArrayType { .. }
         ));
+        // The count is not always one: a `byte[][]` that renders as `byte[]`
+        // compiles and quietly changes the declared type.
+        let AstNodeKind::ArrayType { dimensions, .. } = named_type_kind(&mut builder, "byte[][]")
+        else {
+            panic!("a bracketed name is an array type");
+        };
+        assert_eq!(dimensions, 2, "`byte[][]` must keep both dimensions");
     }
 }

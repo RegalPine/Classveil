@@ -508,6 +508,31 @@ fn truth_array_element_loads_keep_their_bodies() {
     );
 }
 
+/// Array *creation* keeps every dimension in the source position Java requires.
+///
+/// `new byte[rows][]` is emitted as `anewarray "[B"`: the created type has two
+/// dimensions and only the first one is sized. Reading the constant-pool name as
+/// a class spelled it `new [B[rows]` - not legal Java - and dropping the second
+/// dimension of a `byte[][]` declaration spelled the field `byte[]`, which
+/// compiles and silently changes the type (JLS 15.10, JVMS 4.4.8, 6.5).
+#[test]
+fn truth_array_creations_keep_their_dimensions() {
+    let source = truth_sources("TruthArrays");
+    for expected in [
+        "byte[][] table = new byte[rows][];",
+        "return new int[rows][columns];",
+    ] {
+        assert!(
+            source.contains(expected),
+            "missing {expected:?}; recovered source was:\n{source}"
+        );
+    }
+    assert!(
+        !source.contains("[B"),
+        "an array descriptor leaked into the source spelling:\n{source}"
+    );
+}
+
 /// Phase 2 ratchet: a static call on another class keeps its owner, a static
 /// call on the own class does not, and a `char` argument stays a character.
 ///

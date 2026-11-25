@@ -54,4 +54,25 @@ public class TruthArrays {
     public String first() {
         return this.names[0];
     }
+
+    /**
+     * `new byte[rows][]` allocates a `byte[][]` whose elements are still
+     * unallocated arrays. javac spells it `anewarray "[B"`, so the created type
+     * carries two dimensions while only the first one is sized, and the source
+     * has to put the empty bracket after the size expression (JLS 15.10).
+     */
+    public static byte[][] ragged(int rows) {
+        byte[][] table = new byte[rows][];
+        return table;
+    }
+
+    /** Both dimensions sized: `multianewarray "[[I"` with 2. */
+    public static int[][] matrix(int rows, int columns) {
+        return new int[rows][columns];
+    }
+
+    /** The initializer form keeps every bracket in front of the braces. */
+    public static int[] filled() {
+        return new int[] { 1, 2 };
+    }
 }
