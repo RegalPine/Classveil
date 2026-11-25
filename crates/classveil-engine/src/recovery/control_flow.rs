@@ -1018,6 +1018,9 @@ struct ControlFlowRun<'a> {
     conditions: BTreeMap<BasicBlockId, Vec<JavaExpressionId>>,
     /// Switch selector claimed for one switch block (§10.2).
     selectors: BTreeMap<BasicBlockId, JavaExpressionId>,
+    /// Branch head → the blocks its `&&`/`||` header carries (§9.1, condition
+    /// position), which this stage must not structure as nested conditionals.
+    chains: BTreeMap<BasicBlockId, Vec<BasicBlockId>>,
 }
 
 impl<'a> ControlFlowRun<'a> {
@@ -1027,6 +1030,7 @@ impl<'a> ControlFlowRun<'a> {
         input: &'a MethodSemanticInput,
         statements: &'a StatementRecoveryResult,
         ir: &'a MethodIR,
+        graph: &'a ExpressionGraph,
         options: &'a ControlFlowRecoveryOptions,
         limits: &'a RecoveryLimits,
         cancellation: CancellationToken,
@@ -1104,6 +1108,16 @@ impl<'a> ControlFlowRun<'a> {
             block_statements,
             conditions,
             selectors,
+            chains: graph
+                .condition_chains
+                .iter()
+                .map(|(head, members)| {
+                    (
+                        BasicBlockId(*head),
+                        members.iter().copied().map(BasicBlockId).collect(),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -1484,8 +1498,37 @@ impl<'a> ControlFlowRun<'a> {
         if join == cur {
             return None;
         }
-        let then_present = target != join;
-        let else_present = fall_through != join;
+        // §9.1: when the head carries a joined `&&`/`||` condition, the
+        // intermediate test blocks are not structures of their own - their
+        // guards live inside the head's condition node - so the arms are the
+        // places those tests lead: the body and the skip target, in the order
+        // the head's own edges list them.
+        let members = self.chains.get(&cur).cloned().unwrap_or_default();
+        let mut arm_entries = vec![target, fall_through];
+        if !members.is_empty() {
+            arm_entries = Vec::new();
+            for member in std::iter::once(&cur).chain(members.iter()) {
+                let (member_target, member_fall) = match self.term(*member) {
+                    Some(IrTerminator::Branch {
+                        target,
+                        fall_through,
+                        ..
+                    }) => (target, fall_through),
+                    _ => continue,
+                };
+                for edge in [member_target, member_fall] {
+                    if members.contains(&edge) || arm_entries.contains(&edge) {
+                        continue;
+                    }
+                    arm_entries.push(edge);
+                }
+            }
+            for member in &members {
+                built.region_of_block.insert(*member, parent.clone());
+            }
+        }
+        let then_present = arm_entries.first().is_some_and(|arm| *arm != join);
+        let else_present = arm_entries.get(1).is_some_and(|arm| *arm != join);
         let kind = if then_present && else_present {
             RegionKind::IfElse
         } else {
@@ -1500,7 +1543,7 @@ impl<'a> ControlFlowRun<'a> {
         // Each arm is structured against the join; an arm that already is
         // the join contributes nothing (§8.4).
         let mut children: Vec<RegionId> = Vec::new();
-        for arm_entry in [target, fall_through] {
+        for &arm_entry in &arm_entries {
             if let Some(arm) = self.structure_region(
                 built,
                 budget,
@@ -2644,6 +2687,7 @@ pub fn recover_control_flow(
         input,
         statements,
         ir,
+        graph,
         &request.options,
         &request.limits,
         request.cancellation.clone(),
@@ -3007,24 +3051,51 @@ mod tests {
 
     #[test]
     fn nested_if_produces_a_child_conditional() {
-        // `if (p > 0) { if (p > 1) { return 1; } } return 2;` — the inner
-        // conditional is a child of the outer arm (§8.7).
+        // `if (p > 0) { if (p > 1) { return 1; } return 4; } return 2;` — the
+        // inner test leaves somewhere else than the outer one, so it stays a
+        // child of the outer arm (§8.7).
+        let body = [
+            0x1A, 0x9E, 0x00, 0x0B, 0x1A, 0x10, 0x01, 0xA2, 0x00, 0x07, 0x04, 0xAC, 0x05, 0xAC,
+            0x10, 0x04, 0xAC,
+        ];
+        let frames = [DeclaredFrame::Same(12), DeclaredFrame::Same(14)];
+        let result = structure_of(&body, "(I)I", Some(&frames));
+        let structure = result.structure.as_ref().expect("structure");
+        let conditionals = conditional_regions(structure);
+        assert!(
+            conditionals >= 2,
+            "two nested conditionals expected, got {conditionals} diag={:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn two_tests_leaving_to_one_block_become_one_conditional() {
+        // `if (p > 0 && p > 1) { return 1; } return 2;` — both jumps land on the
+        // same block, which is what makes one `&&` header rather than a nested
+        // `if` (§9.1). The expression stage absorbs the inner test, so this stage
+        // must not also structure it.
         let body = [
             0x1A, 0x9E, 0x00, 0x0B, 0x1A, 0x10, 0x01, 0xA2, 0x00, 0x05, 0x04, 0xAC, 0x05, 0xAC,
         ];
         let frames = [DeclaredFrame::Same(12)];
         let result = structure_of(&body, "(I)I", Some(&frames));
         let structure = result.structure.as_ref().expect("structure");
-        let conditionals = structure
+        assert_eq!(
+            conditional_regions(structure),
+            1,
+            "a joined chain is one structure, diag={:?}",
+            result.diagnostics
+        );
+    }
+
+    /// How many `if` structures the run recovered.
+    fn conditional_regions(structure: &StructuredControlFlow) -> usize {
+        structure
             .regions
             .iter()
             .filter(|region| matches!(region.kind, RegionKind::Conditional | RegionKind::IfElse))
-            .count();
-        assert!(
-            conditionals >= 2,
-            "two nested conditionals expected, got {conditionals} diag={:?}",
-            result.diagnostics
-        );
+            .count()
     }
 
     #[test]

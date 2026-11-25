@@ -608,6 +608,15 @@ fn truth_short_circuit_chains_fold_into_one_condition() {
         "return text == null || text.isEmpty();",
         "return versionId != null && !versionId.equals(stableVersionId);",
         "return pending.isEmpty() || pending.size() >= limit;",
+        // Condition position: the merge is a real block, not a constant pair.
+        "if (tenant != null && !tenant.isEmpty()) {",
+        "if (text == null || length <= 0) {",
+        // A chain that follows other statements keeps them: only the absorbed
+        // test blocks may not carry anything.
+        "if (tag != null && !tag.isEmpty()) {",
+        // An `ifne` header keeps the `!` the source wrote; dropping it inverts
+        // the branch, which compiles and reads wrong.
+        "if (!closed) {",
     ] {
         assert!(
             source.contains(expected),

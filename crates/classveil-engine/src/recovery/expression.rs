@@ -907,6 +907,10 @@ pub struct ExpressionGraph {
     /// the expression already carries the test, so a structure over it whose
     /// arms hold nothing renders as nothing.
     pub folded_branches: BTreeSet<u32>,
+    /// CFG head block → the branch blocks its `&&`/`||` header carries (§9.1,
+    /// condition position). Control-flow recovery absorbs them into the head's
+    /// structure instead of nesting one `if` per test.
+    pub condition_chains: BTreeMap<u32, Vec<u32>>,
     /// Conditional (ternary) candidates found but not recoverable here,
     /// handed to control-flow recovery (§12.3, JRX-M4-005).
     pub deferred_conditionals: Vec<DeferredConditional>,
@@ -2364,6 +2368,70 @@ fn chain_members_of(
     (order.len() == members.len() && !continuations.contains_key(order.last()?)).then_some(order)
 }
 
+/// How many tests one condition chain may join. Longer than this is not source
+/// a human wrote, and the walk stays bounded (§19.3).
+const MAX_CHAIN_MEMBERS: usize = 6;
+
+/// One condition chain waiting to be minted: the head block, the value its
+/// added nodes hang from, the member blocks in order, the operator, and one
+/// operand per member (§9.1). Named because the tuple is wide.
+type MintedChain = (
+    u32,
+    u32,
+    Vec<BasicBlockId>,
+    JavaOperator,
+    Vec<GuardCondition>,
+);
+
+/// The members of a condition-position `&&`/`||` chain, the block they all leave
+/// to, and the operator that reading implies (§9.1).
+///
+/// `head` starts the chain; each next member is the previous one's
+/// fall-through, because javac tests the left operand, jumps on the
+/// short-circuit decision, and falls through into the right operand. So every
+/// member's taken edge must reach the same block: the body for `||`, the skip
+/// target for `&&`. The longest prefix that fits wins, since a chain commonly
+/// precedes an unrelated `if` in its fall-through block.
+fn control_chain(
+    edges: &BTreeMap<BasicBlockId, BranchEdge>,
+    head: BasicBlockId,
+) -> Option<(Vec<BasicBlockId>, BasicBlockId, JavaOperator)> {
+    let mut path: Vec<BasicBlockId> = vec![head];
+    while path.len() <= MAX_CHAIN_MEMBERS {
+        let next = edges.get(path.last()?)?.fall_through;
+        if !edges.contains_key(&next) || path.contains(&next) {
+            break;
+        }
+        path.push(next);
+    }
+    let sink = edges.get(&head)?.target;
+    for len in (2..=path.len()).rev() {
+        let members = &path[..len];
+        let all_leave_to_sink = members[..len - 1]
+            .iter()
+            .all(|member| edges.get(member).is_some_and(|edge| edge.target == sink));
+        if !all_leave_to_sink {
+            continue;
+        }
+        let last = edges.get(&members[len - 1])?;
+        if last.target == last.fall_through {
+            continue;
+        }
+        // Every test jumps away from the body: the chain holds while all of
+        // them do, which is `&&`. Every test jumps into the body: the first one
+        // that holds decides it, which is `||` (§9.3).
+        let operator = if last.target == sink {
+            JavaOperator::LogicalAnd
+        } else if last.fall_through == sink {
+            JavaOperator::LogicalOr
+        } else {
+            continue;
+        };
+        return Some((members.to_vec(), sink, operator));
+    }
+    None
+}
+
 /// The operand of every chain member, spelled the way Java wrote it (§9.1).
 fn chain_operands(
     input: &MethodSemanticInput,
@@ -2375,7 +2443,7 @@ fn chain_operands(
     operator: JavaOperator,
 ) -> Option<Vec<GuardCondition>> {
     let mut guards = Vec::with_capacity(members.len());
-    for member in members {
+    for (index, member) in members.iter().enumerate() {
         let edge = branches.get(member)?;
         // §9.2 premise 1: nothing else may read an operand, or folding the
         // chain would duplicate an evaluation the bytecode did once.
@@ -2386,9 +2454,11 @@ fn chain_operands(
         {
             return None;
         }
-        // §9.2 premise 2: the member block carries nothing but the test, or the
-        // statement it anchored would disappear with the branch.
-        if !block_carries_only(ssa, def_use, *member, &edge.condition) {
+        // §9.2 premise 2: a member the fold absorbs may carry nothing but its
+        // test, or the statement it anchored would disappear with the branch.
+        // The head keeps its own block - the sequence around it still runs
+        // those statements - so it is exempt.
+        if index > 0 && !block_carries_only(ssa, def_use, *member, &edge.condition) {
             return None;
         }
         let guard = guard_condition(input, ssa, edge.offset, &edge.condition)?;
@@ -3074,6 +3144,10 @@ struct Resolver<'a> {
     /// its *fall-through* (`then`) arm (§8.3). Statement recovery claims it
     /// as the `if`/`while` condition so the header is real Java.
     branch_conditions: BTreeMap<u32, JavaExpressionId>,
+    /// CFG head block → the branch blocks whose test its `&&`/`||` condition
+    /// carries (§9.1, condition position). Control-flow recovery absorbs those
+    /// blocks into the head's structure instead of nesting one `if` per test.
+    condition_chains: BTreeMap<u32, Vec<u32>>,
     /// Per-value counter feeding the synthetic node identities of §6.3.
     ordinals: BTreeMap<u32, u32>,
     /// SSA value → Java nesting depth of the expression explaining it
@@ -3130,6 +3204,7 @@ impl<'a> Resolver<'a> {
             parenthesized: BTreeSet::new(),
             phi_inputs: BTreeMap::new(),
             branch_conditions: BTreeMap::new(),
+            condition_chains: BTreeMap::new(),
             ordinals: BTreeMap::new(),
             depths: BTreeMap::new(),
             effects: BTreeMap::new(),
@@ -3205,14 +3280,19 @@ impl<'a> Resolver<'a> {
     /// `if (n < 2)`, `if (ref)` for `if (ref != null)`) — text that otherwise
     /// does not compile. The opcode relation is true when the jump is taken;
     /// the structurizer orders the *fall-through* arm first (the `then`), so
-    /// the condition is the inversion of the opcode relation. Only non-boolean
-    /// tests are minted: a proven-boolean `Truth` already reads as its own
-    /// condition, and an operand that never recovered is left alone rather
-    /// than wrapped into `if (<unrecovered> != null)` (§4.3 rule 4).
+    /// the condition is the inversion of the opcode relation. A proven-boolean
+    /// test needs a node only when the jump *takes* the `true` reading (`ifne`):
+    /// its fall-through is `!flag`, and dropping the `!` would state the
+    /// opposite of the branch. An operand that never recovered is left alone
+    /// rather than wrapped into `if (<unrecovered> != null)` (§4.3 rule 4).
     fn mint_branch_conditions(&mut self) {
         if self.stop.is_some() {
             return;
         }
+        // §9.1, condition position: a chain of tests that all leave to one
+        // block is a single `&&`/`||` header, so its blocks are minted together
+        // and never as one guard each.
+        let chained = self.mint_condition_chains();
         let branches: Vec<(u32, Vec<u32>, u32)> = self
             .ssa
             .blocks
@@ -3227,13 +3307,19 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         for (block, values, offset) in branches {
+            if chained.contains(&block) {
+                continue;
+            }
             let Some(first) = values.first().copied() else {
                 continue;
             };
             let Some(guard) = guard_condition(self.input, self.ssa, offset, &values) else {
                 continue;
             };
-            if matches!(guard, GuardCondition::Truth { .. }) {
+            // `ifeq` on a proven boolean leaves on `!flag`, so its fall-through
+            // *is* the operand and no node is needed. `ifne` is the other way
+            // round and does need the `!`.
+            if matches!(guard, GuardCondition::Truth { negated: true, .. }) {
                 continue;
             }
             if values.iter().any(|value| self.is_unrecovered(*value)) {
@@ -3265,6 +3351,134 @@ impl<'a> Resolver<'a> {
             }
             self.branch_conditions.insert(block, node);
         }
+    }
+
+    /// Mints one `&&`/`||` node for every branch chain that stands in condition
+    /// position, and returns the blocks it absorbed (§9.1, §9.4).
+    ///
+    /// javac puts the next test on the *fall-through* edge and the
+    /// short-circuit decision on the *taken* edge, so the members form a path
+    /// whose taken edges meet in one block. That block is the body for `||` and
+    /// the skip target for `&&`, which decides the operator - the value-side
+    /// chain read from the other end, with the same operand rule.
+    fn mint_condition_chains(&mut self) -> BTreeSet<u32> {
+        let mut absorbed = BTreeSet::new();
+        if self.stop.is_some() {
+            return absorbed;
+        }
+        let Some(def_use) = self.input.def_use.as_ref() else {
+            return absorbed;
+        };
+        let edges = branch_edges(self.input, self.ssa);
+        let mut heads: Vec<MintedChain> = Vec::new();
+        for (head, edge) in &edges {
+            if absorbed.contains(&head.0) {
+                continue;
+            }
+            let Some((members, sink, operator)) = control_chain(&edges, *head) else {
+                continue;
+            };
+            let Some(guards) = chain_operands(
+                self.input, self.ssa, def_use, &edges, &members, sink, operator,
+            ) else {
+                continue;
+            };
+            let Some(parent) = edge.condition.first().copied() else {
+                continue;
+            };
+            if edge
+                .condition
+                .iter()
+                .any(|value| self.is_unrecovered(*value))
+            {
+                continue;
+            }
+            absorbed.extend(members.iter().map(|block| block.0));
+            heads.push((head.0, parent, members, operator, guards));
+        }
+        for (head, parent, members, operator, guards) in heads {
+            let ordinal = self.next_ordinal(parent);
+            let node = self.chain_node(parent, ordinal, operator, &guards);
+            self.branch_conditions.insert(head, node.clone());
+            self.condition_chains
+                .insert(head, members.iter().skip(1).map(|block| block.0).collect());
+            // A header node is used by the structure and by nothing else, so §6.3
+            // keeps it un-inlined: the operands it joins stay shared.
+            if let Some(placed) = self.nodes.iter_mut().rev().find(|n| n.id == node) {
+                placed.use_count = 1;
+                placed.inlining = inlining_decision(placed, self.options);
+            }
+        }
+        absorbed
+    }
+
+    /// Publishes the left-nested `&&`/`||` tree of a condition chain and returns
+    /// the identity of its top node (§9.1). Unlike a value-side chain this one
+    /// explains a branch test, so no SSA value owns the result and the caller
+    /// reserves the top identity.
+    fn chain_node(
+        &mut self,
+        parent: u32,
+        ordinal: u32,
+        operator: JavaOperator,
+        guards: &[GuardCondition],
+    ) -> JavaExpressionId {
+        let id = SemanticIdBuilder::synthetic_expression_id(self.context, parent, ordinal);
+        let mut parts: Vec<JavaExpressionId> = Vec::with_capacity(guards.len());
+        for guard in guards {
+            let child = self.next_ordinal(parent);
+            parts.push(self.added_node(
+                parent,
+                &AddedSpec::Guard {
+                    ordinal: child,
+                    guard: *guard,
+                },
+            ));
+        }
+        let Some(mut previous) = parts.first().cloned() else {
+            return id;
+        };
+        let total = parts.len();
+        for (index, part) in parts.into_iter().enumerate().skip(1) {
+            // §9.1: `a && b && c` parses left-associative, so each operand joins
+            // the chain built so far, and the last join is the chain itself.
+            let node_id = if index + 1 == total {
+                id.clone()
+            } else {
+                let step = self.next_ordinal(parent);
+                SemanticIdBuilder::synthetic_expression_id(self.context, parent, step)
+            };
+            let kind = JavaExpressionKind::Binary { operator };
+            let operands = vec![previous.clone(), part];
+            let mut effects = SideEffectSummary::pure();
+            for operand in &operands {
+                if let Some(node) = self.nodes.iter().find(|n| n.id == *operand) {
+                    effects = effects.merge(&node.side_effects);
+                }
+            }
+            self.note_parentheses(&kind, &[], &operands);
+            let properties = properties_of(&kind, &effects);
+            let provenance = self.provenance_for(parent, InferenceKind::StructuralInference);
+            let mut node = ExpressionNode {
+                id: node_id.clone(),
+                expression_kind: kind,
+                expression_type: self.primitive_ref(PrimitiveType::Boolean),
+                operands,
+                properties,
+                provenance,
+                status: SemanticNodeStatus::Complete,
+                uncertainty: Vec::new(),
+                side_effects: effects,
+                bytecode_offset: self.value_offset(parent),
+                ssa_value: None,
+                use_count: 0,
+                inlining: InliningDecision::Inline,
+            };
+            node.inlining = inlining_decision(&node, self.options);
+            self.publish(node);
+            previous = node_id;
+        }
+        id
     }
 
     /// Whether a value's planned expression is an unrecovered placeholder.
@@ -6758,6 +6972,8 @@ struct Resolved {
     parenthesized: BTreeSet<JavaExpressionId>,
     phi_inputs: BTreeMap<JavaExpressionId, Vec<u32>>,
     branch_conditions: BTreeMap<u32, JavaExpressionId>,
+    /// CFG head block → chain members the head's condition carries (§9.1).
+    condition_chains: BTreeMap<u32, Vec<u32>>,
     findings: Vec<(u32, Finding)>,
     status: ExpressionRecoveryStatus,
     stop: Option<String>,
@@ -6776,6 +6992,7 @@ impl<'a> Resolver<'a> {
             parenthesized: self.parenthesized,
             phi_inputs: self.phi_inputs,
             branch_conditions: self.branch_conditions,
+            condition_chains: self.condition_chains,
             findings: self.findings,
             status: self.status,
             stop: self.stop,
@@ -6866,6 +7083,7 @@ pub fn recover_expressions(
         parenthesized,
         phi_inputs,
         branch_conditions,
+        condition_chains,
         findings,
         status: stage_status,
         stop,
@@ -6886,6 +7104,7 @@ pub fn recover_expressions(
         phi_inputs,
         branch_conditions,
         folded_branches: ternaries.subsumed,
+        condition_chains,
         deferred_conditionals: ternaries.deferred,
         local_slots,
         parenthesized,

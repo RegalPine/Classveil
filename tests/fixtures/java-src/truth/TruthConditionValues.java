@@ -44,6 +44,52 @@ public class TruthConditionValues {
         return pending.isEmpty() || pending.size() >= limit;
     }
 
+    /**
+     * `&&` in <em>condition</em> position: the guard clause a real service
+     * writes. The merge is a normal block, not an `iconst_0`/`iconst_1` pair, so
+     * the value-side chain premise cannot see it - the two tests have to be
+     * joined while the structure is built.
+     */
+    public static String keyed(String tenant, String dataId) {
+        if (tenant != null && !tenant.isEmpty()) {
+            return tenant + "/" + dataId;
+        }
+        return dataId;
+    }
+
+    /** `||` in condition position: the second test only runs when the first fails. */
+    public static boolean skip(String text, int length) {
+        if (text == null || length <= 0) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * A header whose jump takes the <em>true</em> reading (`ifne`), which is what
+     * `if (!closed)` compiles to. The fall-through is the `then` arm, so the
+     * header has to carry the `!`; dropping it states the opposite method body.
+     */
+    public static int drain(boolean closed, int pending) {
+        if (!closed) {
+            return 0;
+        }
+        return pending;
+    }
+
+    /**
+     * A chain whose head block already computed something: the tests join into
+     * one header, and the statements before them stay where they are. Only the
+     * absorbed test blocks may carry nothing.
+     */
+    public static String keyOf(String tenant, String tag) {
+        int width = tenant.length() + tag.length();
+        if (tag != null && !tag.isEmpty()) {
+            return tenant + "/" + tag + width;
+        }
+        return tenant;
+    }
+
     /** Ternary whose taken arm has a side effect (arm-purity premise). */
     public static int scale(boolean hot, int base) {
         return hot ? base * 2 : fallback(base);
