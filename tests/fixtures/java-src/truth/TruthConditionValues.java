@@ -147,6 +147,21 @@ public class TruthConditionValues {
         return fresh ? now + ttl : now;
     }
 
+    /** Comparison the branch carries only as a three-way result (§8.3). */
+    public static int overRate(double rate, double limit) {
+        return rate > limit ? 2 : 1;
+    }
+
+    /** The opposite polarity, which javac spells with the other variant. */
+    public static int underRate(double rate, double limit) {
+        return rate < limit ? 2 : 1;
+    }
+
+    /** A long ordering, which needs no NaN to decide its reading. */
+    public static boolean expired(long now, long created, long timeout) {
+        return now - created > timeout;
+    }
+
     static int fallback(int base) {
         return base > 0 ? -base : 0;
     }

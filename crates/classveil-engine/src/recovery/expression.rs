@@ -2146,7 +2146,8 @@ impl Ternaries {
                 // Java boolean expression. The opcode carries the
                 // relation, and `ifeq`/`ifne` additionally need to know
                 // whether what they test is a `boolean`.
-                let Some(guard) = guard_condition(input, ssa, offset, &values) else {
+                let Some((guard, falls_through)) = guard_condition(input, ssa, offset, &values)
+                else {
                     found.deferred.push(DeferredConditional {
                         block: offset,
                         bytecode_offset: offset,
@@ -2156,6 +2157,14 @@ impl Ternaries {
                             .to_string(),
                     });
                     continue;
+                };
+                // A guard read along the edge the branch falls through to names
+                // the other arm: the branch jumps over the arm its own condition
+                // selects, which is why the two belong together (§8.3).
+                let (then_value, else_value) = if falls_through {
+                    (else_value, then_value)
+                } else {
+                    (then_value, else_value)
                 };
                 found.guard_reads.extend(guard.values());
                 found.recovered.insert(
@@ -2491,11 +2500,13 @@ fn chain_operands(
         if index > 0 && !block_carries_only(ssa, def_use, *member, &edge.condition) {
             return None;
         }
-        let guard = guard_condition(input, ssa, edge.offset, &edge.condition)?;
+        let (guard, falls_through) = guard_condition(input, ssa, edge.offset, &edge.condition)?;
         // §9.1: the operand is read along the edge that leaves the chain. `&&`
         // keeps going while its operand holds, so its operand is the opposite of
-        // that reading; `||` leaves as soon as its operand holds.
-        let exits = if edge.target == sink {
+        // that reading; `||` leaves as soon as its operand holds. A guard spelled
+        // from the other edge of the branch inverts which of the two that is
+        // (§8.3).
+        let exits = if (edge.target == sink) != falls_through {
             guard
         } else {
             invert_guard_relation(guard)
@@ -2744,49 +2755,171 @@ fn guard_condition(
     ssa: &SsaFunction,
     offset: u32,
     condition: &[u32],
-) -> Option<GuardCondition> {
+) -> Option<(GuardCondition, bool)> {
     let opcode = input.instruction_at(offset)?.opcode;
-    match (branch_relation(opcode)?, condition) {
-        (BranchRelation::Pair(operator), [left, right]) => Some(GuardCondition::Relation {
-            operator,
-            left: *left,
-            right: *right,
-        }),
+    let relation = branch_relation(opcode)?;
+    match (relation, condition) {
+        (BranchRelation::Pair(operator), [left, right]) => Some((
+            GuardCondition::Relation {
+                operator,
+                left: *left,
+                right: *right,
+            },
+            false,
+        )),
         (BranchRelation::Truth { negated }, [value]) => {
+            if let Some(guard) = comparison_guard(ssa, relation, *value) {
+                return Some(guard);
+            }
             match boolean_evidence(input, ssa, *value) {
-                BooleanEvidence::Boolean => Some(GuardCondition::Truth {
-                    value: *value,
-                    negated,
-                }),
+                BooleanEvidence::Boolean => Some((
+                    GuardCondition::Truth {
+                        value: *value,
+                        negated,
+                    },
+                    false,
+                )),
                 // The runtime has no boolean type: `ifeq` on an `int` is the
                 // source writing `x == 0`, and writing `x` alone would not
                 // compile.
-                BooleanEvidence::NotBoolean => Some(GuardCondition::AgainstZero {
-                    operator: if negated {
-                        JavaOperator::Equal
-                    } else {
-                        JavaOperator::NotEqual
+                BooleanEvidence::NotBoolean => Some((
+                    GuardCondition::AgainstZero {
+                        operator: if negated {
+                            JavaOperator::Equal
+                        } else {
+                            JavaOperator::NotEqual
+                        },
+                        value: *value,
                     },
-                    value: *value,
-                }),
+                    false,
+                )),
                 BooleanEvidence::Comparison | BooleanEvidence::Unknown => None,
             }
         }
-        (BranchRelation::Zero(operator), [value]) => matches!(
-            boolean_evidence(input, ssa, *value),
-            BooleanEvidence::NotBoolean
-        )
-        .then_some(GuardCondition::AgainstZero {
-            operator,
-            value: *value,
-        }),
+        (BranchRelation::Zero(operator), [value]) => {
+            comparison_guard(ssa, relation, *value).or(matches!(
+                boolean_evidence(input, ssa, *value),
+                BooleanEvidence::NotBoolean
+            )
+            .then(|| {
+                (
+                    GuardCondition::AgainstZero {
+                        operator,
+                        value: *value,
+                    },
+                    false,
+                )
+            }))
+        }
         // `ifnull` pops a reference, and a reference is never a `boolean`,
         // so the opcode alone decides the spelling (§8.3).
-        (BranchRelation::Null(operator), [value]) => Some(GuardCondition::AgainstNull {
-            operator,
-            value: *value,
-        }),
+        (BranchRelation::Null(operator), [value]) => Some((
+            GuardCondition::AgainstNull {
+                operator,
+                value: *value,
+            },
+            false,
+        )),
         _ => None,
+    }
+}
+
+/// The Java comparison one branch spells out of a `lcmp`/`fcmp*`/`dcmp*`
+/// result, and whether the guard reads the edge the branch falls through to
+/// rather than the one it jumps to (§8.3).
+///
+/// `a > b` between two longs or two doubles is not one opcode: javac leaves a
+/// three-way comparison on the stack and tests that result against zero, so the
+/// operator the source wrote exists only in the pair (comparison opcode,
+/// branch opcode). Two spellings reproduce the arm the bytecode selects for
+/// every ordered pair of values - the relation the branch tests, read along the
+/// edge it jumps to, or its complement, read along the other edge - and they
+/// differ only on a NaN, which is what the choice of variant is for:
+/// `fcmpl`/`dcmpl` report a NaN as less than and `fcmpg`/`dcmpg` as greater
+/// than (JVMS 6.5) so that the branch answers like the source operator does
+/// (JLS 15.20.1, 15.21.1). Exactly one of the two agrees on a NaN, and that one
+/// is spelled; a long has no NaN to agree with, so the edge the branch tests is
+/// kept, as every other guard here reads it.
+fn comparison_guard(
+    ssa: &SsaFunction,
+    relation: BranchRelation,
+    value: u32,
+) -> Option<(GuardCondition, bool)> {
+    let producer = ssa.value(ValueId(value))?;
+    let IrOperation::Algebraic { opcode, inputs, .. } = &producer.operation else {
+        return None;
+    };
+    if !is_comparison(*opcode) || inputs.len() != 2 {
+        return None;
+    }
+    // The relation the branch tests, read along the edge it jumps to.
+    let tested = match relation {
+        BranchRelation::Zero(operator) => operator,
+        // `ifeq`/`ifne` on a three-way result ask whether the two values came
+        // out equal, which is what `==` and `!=` mean for a comparison.
+        BranchRelation::Truth { negated } => {
+            if negated {
+                JavaOperator::Equal
+            } else {
+                JavaOperator::NotEqual
+            }
+        }
+        _ => return None,
+    };
+    let complement = |operator| {
+        Some(match operator {
+            JavaOperator::Equal => JavaOperator::NotEqual,
+            JavaOperator::NotEqual => JavaOperator::Equal,
+            JavaOperator::LessThan => JavaOperator::GreaterThanOrEqual,
+            JavaOperator::LessThanOrEqual => JavaOperator::GreaterThan,
+            JavaOperator::GreaterThan => JavaOperator::LessThanOrEqual,
+            JavaOperator::GreaterThanOrEqual => JavaOperator::LessThan,
+            _ => return None,
+        })
+    };
+    let tested_by_nan = match *opcode {
+        // A long has no NaN, so both readings spell the same program and there
+        // is nothing to choose between them: the branch's own edge is kept.
+        0x94 => return comparison_operand(tested, inputs).map(|guard| (guard, false)),
+        0x95 | 0x97 => -1,
+        0x96 | 0x98 => 1,
+        _ => return None,
+    };
+    // Whether the branch takes its edge, and what the source comparison answers,
+    // for a NaN operand. Ordering against a NaN is false and `!=` is the one
+    // test a NaN passes (JLS 15.20.1, JLS 15.21.1).
+    let taken = reads_zero(tested, tested_by_nan);
+    for (operator, falls_through) in [(tested, false), (complement(tested)?, true)] {
+        let selects = if falls_through { !taken } else { taken };
+        if (matches!(operator, JavaOperator::NotEqual) == selects)
+            && let Some(guard) = comparison_operand(operator, inputs)
+        {
+            return Some((guard, falls_through));
+        }
+    }
+    None
+}
+
+/// The guard node for one spelled comparison.
+fn comparison_operand(operator: JavaOperator, inputs: &[ValueId]) -> Option<GuardCondition> {
+    Some(GuardCondition::Relation {
+        operator,
+        left: inputs.first()?.0,
+        right: inputs.get(1)?.0,
+    })
+}
+
+/// Whether a branch testing `value` against zero with the relation `operator`
+/// takes its edge.
+fn reads_zero(operator: JavaOperator, value: i32) -> bool {
+    match operator {
+        JavaOperator::LessThan => value < 0,
+        JavaOperator::LessThanOrEqual => value <= 0,
+        JavaOperator::GreaterThan => value > 0,
+        JavaOperator::GreaterThanOrEqual => value >= 0,
+        JavaOperator::Equal => value == 0,
+        JavaOperator::NotEqual => value != 0,
+        _ => false,
     }
 }
 
@@ -3484,7 +3617,9 @@ impl<'a> Resolver<'a> {
             let Some(first) = values.first().copied() else {
                 continue;
             };
-            let Some(guard) = guard_condition(self.input, self.ssa, offset, &values) else {
+            let Some((guard, falls_through)) =
+                guard_condition(self.input, self.ssa, offset, &values)
+            else {
                 continue;
             };
             // `ifeq` on a proven boolean leaves on `!flag`, so its fall-through
@@ -3496,7 +3631,11 @@ impl<'a> Resolver<'a> {
             if values.iter().any(|value| self.is_unrecovered(*value)) {
                 continue;
             }
-            let guard = invert_guard_relation(guard);
+            let guard = if falls_through {
+                guard
+            } else {
+                invert_guard_relation(guard)
+            };
             let ordinal = self.next_ordinal(first);
             let node = self.added_node(first, &AddedSpec::Guard { ordinal, guard });
             // `added_node` marks a comparison pure, but its operand may carry
@@ -8512,11 +8651,12 @@ mod tests {
     }
 
     #[test]
-    fn a_relation_the_opcode_does_not_carry_is_deferred() {
+    fn a_three_way_comparison_folds_into_the_tested_relation() {
         // `long a; int r = a != 1L ? 1 : 2;` compiles to `lcmp` + `ifne`:
-        // the guard value is a comparison whose own operands are the
-        // source's relation, and §8.3 does not let this stage re-derive
-        // it, so the merge travels to control flow with its reason.
+        // the guard value is a comparison whose own operands carry the
+        // source's relation, and §8.3 asks for that relation back. A long
+        // has no NaN, so the reading the branch itself tests is the one
+        // spelled, which is how every other guard here reads a branch.
         let graph = graph_framed(
             &[
                 0x1E, 0x0A, 0x94, 0x9A, 0x00, 0x08, 0x04, 0x3D, 0xA7, 0x00, 0x05, 0x05, 0x3D, 0x1C,
@@ -8525,23 +8665,30 @@ mod tests {
             &[DeclaredFrame::Same(11), DeclaredFrame::AppendIntLocal(13)],
             "(J)I",
         );
+        let conditional = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.expression_kind, JavaExpressionKind::Conditional))
+            .unwrap_or_else(|| panic!("the merge folds: {:?}", kinds(&graph)));
         assert!(
-            graph
-                .nodes
-                .iter()
-                .all(|node| !matches!(node.expression_kind, JavaExpressionKind::Conditional)),
-            "{:?}",
-            kinds(&graph)
-        );
-        assert_eq!(graph.deferred_conditionals.len(), 1, "the merge travels");
-        assert!(
-            graph
-                .deferred_conditionals
-                .iter()
-                .any(|deferred| deferred.reason.contains("spellable")),
+            graph.deferred_conditionals.is_empty(),
             "{:?}",
             graph.deferred_conditionals
         );
+        let guard = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == conditional.operands[0])
+            .expect("guard node");
+        assert_eq!(
+            guard.expression_kind,
+            JavaExpressionKind::Binary {
+                operator: JavaOperator::NotEqual
+            },
+            "{:?}",
+            kinds(&graph)
+        );
+        assert_eq!(guard.operands.len(), 2, "both sides of lcmp");
     }
 
     #[test]

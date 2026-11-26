@@ -806,6 +806,40 @@ fn truth_a_folded_guard_reads_the_named_local() {
     );
 }
 
+/// §8.3 ratchet: a branch that tests a three-way comparison result carries the
+/// source operator only as a pair of opcodes, and the reading has to be the one
+/// that survives `NaN`.
+///
+/// `rate > limit ? 2 : 1` compiles to `dcmpl` + `ifle`: the jump target is the
+/// `else` arm, so the branch's own edge reads `>`. `rate < limit ? 2 : 1` is
+/// spelled with `dcmpg`, where `NaN` becomes `+1` and the same edge would state
+/// `>=` - true for a `NaN` rate, which JLS 15.20.1 says is false. Only the other
+/// edge of that branch is `NaN`-consistent, and taking it also swaps which arm
+/// the merge names, so a fold that reads one edge for both spellings prints a
+/// comparison that compiles and is wrong exactly where the JVM says it is.
+#[test]
+fn truth_a_three_way_comparison_spells_the_source_operator() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("return rate > limit ? 2 : 1;"),
+        "overRate (dcmpl) must read the edge its branch jumps to:\n{source}"
+    );
+    assert!(
+        source.contains("return rate < limit ? 2 : 1;"),
+        "underRate (dcmpg) must read the edge it falls through to:\n{source}"
+    );
+    assert!(
+        !source.contains("rate >= limit") && !source.contains("rate <= limit"),
+        "a three-way comparison leaked its `NaN` ordering into the source:\n{source}"
+    );
+    // A long has no `NaN`, so the branch's own edge is enough and no arm swap
+    // is owed: `expired` is the shape that must stay where it is.
+    assert!(
+        source.contains("return now - created > timeout;"),
+        "expired (lcmp) must fold to the ordering the source wrote:\n{source}"
+    );
+}
+
 /// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
 /// package is the slash-delimited one - never the enclosing class.
 ///
