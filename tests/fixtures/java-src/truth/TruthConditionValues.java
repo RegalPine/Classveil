@@ -182,4 +182,36 @@ public class TruthConditionValues {
     static int fallback(int base) {
         return base > 0 ? -base : 0;
     }
+
+    /**
+     * A ternary whose guard reads through a named local. The call is stored and
+     * then used twice - once as an argument, once as the array the test takes the
+     * length of - so copy-propagation leaves the branch operand standing on the
+     * call itself. A fold that moves the call would run it a second time; a fold
+     * that reads the local spells what the author wrote.
+     */
+    public static int family(String csv) {
+        String[] parts = split(csv);
+        record(parts);
+        return parts.length == 16 ? 6 : 4;
+    }
+
+    /**
+     * A short-circuit chain whose two operands both read one named local. The call
+     * is stored, the local is tested against null and then read again inside the
+     * same condition, so the stored value has more than one reader and the chain
+     * may only fold when the fold is known to print the name instead of repeating
+     * the call.
+     */
+    public static boolean decoded(String csv) {
+        String[] parts = split(csv);
+        return parts != null && parts.length > 1;
+    }
+
+    static String[] split(String csv) {
+        return csv.split(",");
+    }
+
+    static void record(String[] parts) {
+    }
 }

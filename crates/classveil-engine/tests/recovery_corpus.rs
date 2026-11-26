@@ -806,6 +806,64 @@ fn truth_a_folded_guard_reads_the_named_local() {
     );
 }
 
+/// §12.1 read with §9.6: a guard may fold through a call the source named, as
+/// long as it reads the name.
+///
+/// `String[] parts = split(csv); record(parts); return parts.length == 16 ? 6 :
+/// 4;` stores a call and reads it twice, so copy-propagation leaves the branch
+/// operand standing on the call itself. The fold that inlines the call text runs
+/// `split` a second time - source that compiles and does something else - while
+/// the value already has a local name that no later write takes away.
+#[test]
+fn truth_a_folded_guard_reads_the_local_a_stored_call_was_named_in() {
+    let source = truth_sources("TruthConditionValues");
+    let family = source
+        .split("int family(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean decoded(").next())
+        .unwrap_or_default();
+    assert!(
+        !family.contains("classveil:"),
+        "the ternary over a stored call stayed a merge placeholder:\n{source}"
+    );
+    assert!(
+        family.contains("parts.length"),
+        "the guard must read the local the call was named in:\n{family}"
+    );
+    assert_eq!(
+        family.matches("split(").count(),
+        1,
+        "the fold evaluated the stored call a second time:\n{family}"
+    );
+}
+
+/// §9.2 ratchet: a short-circuit chain folds even when the value it reads has
+/// more than one reader, because the readers all print the local's name.
+///
+/// `parts != null && parts.length > 1` tests the stored call result twice, so
+/// `use_count` is 2 and the "the fold moves the expression" argument no longer
+/// applies on its own. The name is what does: the source bound the call to a
+/// slot it writes once, so the fold writes `parts` twice and `split` once.
+#[test]
+fn truth_a_condition_chain_folds_over_a_local_two_operands_read() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("return parts != null && parts.length > 1;"),
+        "decoded must mint one `&&` header over the named local:\n{source}"
+    );
+    assert_eq!(
+        source
+            .split("boolean decoded(")
+            .nth(1)
+            .and_then(|rest| rest.split("static String[] split(").next())
+            .unwrap_or_default()
+            .matches("split(")
+            .count(),
+        1,
+        "the folded chain evaluated the stored call a second time:\n{source}"
+    );
+}
+
 /// §8.3 ratchet: a branch that tests a three-way comparison result carries the
 /// source operator only as a pair of opcodes, and the reading has to be the one
 /// that survives `NaN`.
@@ -1172,6 +1230,38 @@ fn truth_well_formed_input_never_hard_fails() {
             !matches!(outcome.status, RecoveryStatus::Failed),
             "{class}: well-formed input must degrade, not fail: {:?}",
             outcome.diagnostics
+        );
+    }
+}
+
+/// §10.3 ratchet: a node the recovery adds is a parent like any other, so it
+/// owes the parenthesis record for the operands it spells around.
+///
+/// `added_node` publishes a guard, a store target and the literal a branch opcode
+/// implies, and it originally did so without the record the normal publish path
+/// writes, so a minted chain whose operand the recovery never shaped (`unknown ==
+/// null`) asked the validator for a pair nobody had written down. The answer was
+/// `CV-RCV-INT-001`, and a failed integrity check deletes the whole method body -
+/// the worst thing a decompiler can do to a method it had mostly recovered. On
+/// the real jar that cost `HmmpPushFrameDispatcher.handleConfigChanged` and
+/// `handleShutdownPrepare`. No truth class carries an unshaped branch operand
+/// today, so this locks the invariant rather than a reproduced failure: no
+/// published unit of any truth class may end with a missing parenthesis record.
+#[test]
+fn truth_no_published_node_lacks_its_parenthesis_record() {
+    for file in class_files("truth") {
+        let bytes = std::fs::read(&file)
+            .unwrap_or_else(|error| panic!("truth fixture {file:?} unreadable: {error}"));
+        let outcome = recover_bytes(bytes);
+        let missing: Vec<&str> = outcome
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("does not record them"))
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{file:?}: a published node needed parentheses nobody recorded: {missing:?}"
         );
     }
 }

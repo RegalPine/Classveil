@@ -2525,6 +2525,13 @@ fn chain_operands(
 /// positionable too as long as nothing else reads the value, because the fold
 /// *moves* the expression instead of copying it: `pending.isEmpty()` evaluates
 /// once, at the point the branch tested it, either way.
+///
+/// A call whose value the source named is positionable even when several readers
+/// remain, which is the third §7.5 case a value-side fold has: the call was
+/// stored to a local the method writes exactly once, so every reading of that
+/// value - the fold's own included - is spelled by the variable name, and no copy
+/// of the call text appears anywhere. `body != null && body.length == 2` reads
+/// `body` twice and `frame.getBody()` never again.
 fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) -> bool {
     let mut stack = vec![start];
     let mut seen: BTreeSet<u32> = BTreeSet::new();
@@ -2552,6 +2559,11 @@ fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) ->
         // calls (§7.5 rows 4-6).
         match &producer.operation {
             IrOperation::Call { inputs, .. } if def_use.use_count(ValueId(id)) <= 1 => {
+                stack.extend(inputs.iter().map(|value| value.0));
+            }
+            // The value already has a local name that no later write takes
+            // away, so the fold reads the local: no call is copied (§7.5).
+            IrOperation::Call { inputs, .. } if stored_to_final_local(ssa, id) => {
                 stack.extend(inputs.iter().map(|value| value.0));
             }
             _ => return false,
@@ -2921,6 +2933,42 @@ fn reads_zero(operator: JavaOperator, value: i32) -> bool {
         JavaOperator::NotEqual => value != 0,
         _ => false,
     }
+}
+
+/// Whether the source gave this value a name that cannot move on (§9.6 read
+/// with §12.1).
+///
+/// `byte[] ipBytes = parseIp(ip);` binds the call result to a slot, and the
+/// renderer already spells that value by its local name at every use. When the
+/// store is the slot's only write in the method, the name denotes this value
+/// wherever the debug range reaches, so a guard may read the local instead of
+/// repeating the call - `ipBytes.length` rather than a second `parseIp(ip)`.
+fn stored_to_final_local(ssa: &SsaFunction, value: u32) -> bool {
+    let mut writes: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut named: Option<u16> = None;
+    for producer in ssa
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|candidate| ssa.value(*candidate))
+    {
+        let (slot, of_value) = match &producer.operation {
+            IrOperation::LocalStore {
+                index,
+                value: stored,
+            } => (*index, stored.0 == value),
+            IrOperation::Increment { index, .. } => (*index, false),
+            _ => continue,
+        };
+        *writes.entry(slot).or_insert(0) += 1;
+        if of_value {
+            if named.is_some() {
+                return false;
+            }
+            named = Some(slot);
+        }
+    }
+    named.is_some_and(|slot| writes.get(&slot).copied() == Some(1))
 }
 
 /// The operands of a three-way comparison result, when this value is one
@@ -3654,8 +3702,9 @@ impl<'a> Resolver<'a> {
             if matches!(guard, GuardCondition::Truth { negated: true, .. }) {
                 continue;
             }
-            let reads = mint_reads(self.ssa, &values);
-            if reads.iter().any(|value| self.is_unrecovered(*value)) {
+            let mut reads = mint_reads(self.ssa, &values);
+            reads.extend(mint_reads(self.ssa, &guard.values()));
+            if !self.spells_cleanly(&reads) {
                 continue;
             }
             let guard = if falls_through {
@@ -3723,10 +3772,9 @@ impl<'a> Resolver<'a> {
             let Some(parent) = edge.condition.first().copied() else {
                 continue;
             };
-            if mint_reads(self.ssa, &edge.condition)
-                .iter()
-                .any(|value| self.is_unrecovered(*value))
-            {
+            let mut reads = mint_reads(self.ssa, &edge.condition);
+            reads.extend(guards.iter().flat_map(|guard| guard.values()));
+            if !self.spells_cleanly(&reads) {
                 continue;
             }
             absorbed.extend(members.iter().map(|block| block.0));
@@ -3823,6 +3871,27 @@ impl<'a> Resolver<'a> {
             .get(&value)
             .and_then(|id| self.nodes.iter().find(|node| node.id == *id))
             .is_some_and(|node| node.is_residual())
+    }
+
+    /// Whether every value a minted condition reads has a shape to print
+    /// (§8.3, §17.1).
+    ///
+    /// `is_unrecovered` alone cannot answer this: it only sees a value the walk
+    /// already planned, and a branch often tests a value nothing else reads, so
+    /// the walk never reaches it. Spelling the condition then invents a node for
+    /// it on the spot, and an invented node is a placeholder - a condition that
+    /// looks recovered except for one `/* unknown expression */` in the middle,
+    /// which is worse than the branch it replaced. Resolving first is what the
+    /// guard would do anyway; a value that still has no node afterwards is the
+    /// one the spelled condition would have had to invent.
+    fn spells_cleanly(&mut self, values: &[u32]) -> bool {
+        for value in values {
+            self.resolve(*value);
+            if !self.bindings.contains_key(value) || self.is_unrecovered(*value) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Depth-first resolution of one value over an explicit stack.
@@ -4592,6 +4661,16 @@ impl<'a> Resolver<'a> {
             AddedSpec::Guard { .. } => self.primitive_ref(PrimitiveType::Boolean),
             _ => JavaTypeRef::unknown(),
         };
+        // §10.3 applies to an added node exactly as to a planned one: the
+        // validator re-derives the requirement from the published graph, and a
+        // parent published without the record fails the whole method. Today the
+        // mint gate never spells a guard over a value that needs the pair, so
+        // this records nothing the jar can see. It is kept because the gate is a
+        // quality rule, not a correctness one: the day an unshaped branch operand
+        // recovers into a shape, `unknown == null` becomes a mintable chain, and
+        // a fold that then deleted `handleConfigChanged` would be a defect this
+        // line already prevents.
+        self.note_parentheses(&kind, &[], &operands);
         let properties = properties_of(&kind, &effects);
         let provenance = self.provenance_for(parent, InferenceKind::StructuralInference);
         let mut node = ExpressionNode {
