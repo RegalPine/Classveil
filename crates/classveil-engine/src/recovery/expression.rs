@@ -40,7 +40,8 @@ use super::adapter::{
     FieldAccess, FieldAccessKind, InvokeKind, IrConstant, IrOperation, IrTerminator, IrValue,
     MethodInvocation, MethodSemanticInput, ReferenceClassType, SsaBlock, SsaFunction, SsaKey,
     ValueId, VerificationType, method_descriptor_text, register_class_or_array_ref,
-    register_internal_name, register_kind, type_ref_from_state, verification_type_ref,
+    register_descriptor_ref, register_internal_name, register_kind, type_ref_from_state,
+    verification_type_ref,
 };
 use super::limits::CancellationToken;
 use super::model::identity::{JavaExpressionId, JavaMethodId, SemanticIdBuilder};
@@ -5098,6 +5099,29 @@ impl<'a> Resolver<'a> {
     /// one and from the lifted result type otherwise (§9.1).
     fn type_of_value(&mut self, value: u32) -> JavaTypeRef {
         let context = self.context;
+        // A field read carries the descriptor the constant pool recorded, and
+        // that descriptor is more precise than anything the type analysis can
+        // give back: the verifier folds boolean/byte/char/short into `int`
+        // (JVMS 2.3.6), so a `[[B` field would otherwise type as `int[][]` and
+        // the source it feeds would refuse to assign (§4.4).
+        let field_descriptor = match self.ssa.value(ValueId(value)).map(|p| &p.operation) {
+            Some(IrOperation::Field {
+                kind: FieldAccessKind::Get | FieldAccessKind::GetStatic,
+                access,
+                ..
+            }) => Some(access.descriptor.clone()),
+            _ => None,
+        };
+        if let Some(descriptor) = field_descriptor
+            && let Some(reference) = register_descriptor_ref(
+                self.types,
+                context,
+                &descriptor,
+                TypeOrigin::ClassDescriptor,
+            )
+        {
+            return reference;
+        }
         if let Some(state) = self.input.type_state(value).cloned() {
             return type_ref_from_state(self.types, context, &state);
         }

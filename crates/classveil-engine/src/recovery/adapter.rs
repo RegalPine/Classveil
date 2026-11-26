@@ -1921,8 +1921,16 @@ pub fn reference_class(context: &str, internal_name: &str) -> JavaTypeKind {
     let binary = binary_name_of(internal_name);
     let (package_name, innermost) = split_binary_name(&binary);
     let tail = binary.rsplit('.').next().unwrap_or(&binary);
-    let own_binary = binary_name_of(context);
-    let own = own_binary.rsplit('.').next().unwrap_or(&own_binary);
+    // `context` is either the class internal name (`io/github/x/Foo`) or a
+    // method label built from one (`io/github/x/Foo.bar:(...)V`), so the class
+    // is the last path segment minus any method name glued on with a dot. A
+    // context that carries no slash is already dotted, and there the last
+    // segment is the class.
+    let head = context.split(':').next().unwrap_or(context);
+    let own = match head.rsplit_once('/') {
+        Some((_, last)) => last.split('.').next().unwrap_or(last),
+        None => head.rsplit('.').next().unwrap_or(head),
+    };
     let in_scope = tail == own
         || tail
             .strip_prefix(own)
@@ -1976,6 +1984,25 @@ pub fn register_class_or_array_ref(
         _ => reference_class(context, internal_name),
     };
     register_kind(type_table, context, kind, origin)
+}
+
+/// Registers the exact Java type one field descriptor names.
+///
+/// A value's verification type cannot carry the descriptor's precision: the
+/// verifier folds `boolean`/`byte`/`char`/`short` into `int` (JVMS 2.3.6), so a
+/// `[[B` field reads back as an `int[][]` and every source it feeds then fails
+/// to assign. Where the constant pool recorded a descriptor, the descriptor is
+/// the oracle (§4.4). `None` when the text does not parse, so the caller falls
+/// back to the type analysis instead of inventing one.
+pub fn register_descriptor_ref(
+    type_table: &mut JavaTypeTable,
+    context: &str,
+    descriptor: &str,
+    origin: TypeOrigin,
+) -> Option<JavaTypeRef> {
+    let field = parse_field_descriptor(descriptor).ok()?;
+    let kind = descriptor_kind(&field, type_table, context, origin);
+    Some(register_kind(type_table, context, kind, origin))
 }
 
 /// Maps M3 type conclusions onto model references.

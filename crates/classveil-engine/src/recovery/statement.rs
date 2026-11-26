@@ -3863,10 +3863,41 @@ impl<'a> StatementValidator<'a> {
         }
     }
 
+    /// The expressions a declaration gives a name to.
+    ///
+    /// §7.5 forbids publishing one expression twice because the second spelling
+    /// would evaluate it again. A value the source bound to a local is the
+    /// exception the AST layer already relies on: `record_materialized_values`
+    /// renders every later read as that local's name, so the two `return future;`
+    /// arms of a diamond each print `future` and the allocation is spelled once.
+    /// Reporting those as an error failed the whole method and dropped its body.
+    fn materialized_values(&self) -> BTreeSet<JavaExpressionId> {
+        let mut named: BTreeSet<JavaExpressionId> = BTreeSet::new();
+        for declaration in &self.result.declarations {
+            let Some(initializer) = &declaration.initializer else {
+                continue;
+            };
+            // A declaration anchors on the write itself, so the value later reads
+            // print is the assignment's right-hand side (ast.rs
+            // `declaration_value` unwraps it the same way).
+            let value = match self.graph.node(initializer) {
+                Some(node) if matches!(node.expression_kind, JavaExpressionKind::Assignment) => {
+                    node.operands.get(1).cloned()
+                }
+                _ => Some(initializer.clone()),
+            };
+            if let Some(value) = value {
+                named.insert(value);
+            }
+        }
+        named
+    }
+
     /// §19.1 `ExpressionReferenceValidator`: statements reuse the graph
     /// (§3.3) and never publish one expression twice (§7.5).
     fn check_expression_references(&self, findings: &mut Findings) {
         const CATEGORY: StatementValidationCode = StatementValidationCode::ExpressionReference;
+        let named = self.materialized_values();
         let mut owners: BTreeMap<&JavaExpressionId, &JavaStatementId> = BTreeMap::new();
         for statement in &self.result.statements {
             let id = &statement.statement_id;
@@ -3879,6 +3910,9 @@ impl<'a> StatementValidator<'a> {
                     );
                 }
                 if let Some(previous) = owners.insert(expression, id) {
+                    if named.contains(expression) {
+                        continue;
+                    }
                     findings.error(
                         CATEGORY,
                         Some(id.clone()),
