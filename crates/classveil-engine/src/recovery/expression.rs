@@ -2923,6 +2923,32 @@ fn reads_zero(operator: JavaOperator, value: i32) -> bool {
     }
 }
 
+/// The operands of a three-way comparison result, when this value is one
+/// (§8.3).
+fn comparison_inputs(ssa: &SsaFunction, value: u32) -> Option<Vec<u32>> {
+    let producer = ssa.value(ValueId(value))?;
+    let IrOperation::Algebraic { opcode, inputs, .. } = &producer.operation else {
+        return None;
+    };
+    is_comparison(*opcode).then(|| inputs.iter().map(|id| id.0).collect())
+}
+
+/// The values a minted branch condition really reads (§8.3).
+///
+/// A `lcmp`/`dcmp*` result is deliberately published as nothing: its operator
+/// belongs to the branch, so the guard being minted here *is* its
+/// materialization. Asking whether the branch operand recovered therefore
+/// rejects exactly the shape the guard exists to spell, and the comparison
+/// stays an `if (/* unknown expression */)`. What has to have recovered are
+/// the two values the comparison compares; every other branch operand is read
+/// as itself.
+fn mint_reads(ssa: &SsaFunction, values: &[u32]) -> Vec<u32> {
+    values
+        .iter()
+        .flat_map(|value| comparison_inputs(ssa, *value).unwrap_or_else(|| vec![*value]))
+        .collect()
+}
+
 /// The relation one conditional branch opcode carries (`None` for an
 /// opcode that is not a conditional branch).
 fn branch_relation(opcode: u8) -> Option<BranchRelation> {
@@ -3628,7 +3654,8 @@ impl<'a> Resolver<'a> {
             if matches!(guard, GuardCondition::Truth { negated: true, .. }) {
                 continue;
             }
-            if values.iter().any(|value| self.is_unrecovered(*value)) {
+            let reads = mint_reads(self.ssa, &values);
+            if reads.iter().any(|value| self.is_unrecovered(*value)) {
                 continue;
             }
             let guard = if falls_through {
@@ -3696,8 +3723,7 @@ impl<'a> Resolver<'a> {
             let Some(parent) = edge.condition.first().copied() else {
                 continue;
             };
-            if edge
-                .condition
+            if mint_reads(self.ssa, &edge.condition)
                 .iter()
                 .any(|value| self.is_unrecovered(*value))
             {

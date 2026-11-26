@@ -162,6 +162,23 @@ public class TruthConditionValues {
         return now - created > timeout;
     }
 
+    /**
+     * Two three-way comparisons in <em>statement</em> position: nothing merges an
+     * {@code iconst_0}/{@code iconst_1} pair here, so no ternary fold exists to
+     * spell them. The comparison result is published as nothing on purpose - the
+     * minted {@code if} header is what gives it an operator - and a premise that
+     * asks whether the branch operand recovered rejects the very shape the header
+     * is for, leaving {@code if (/* unknown expression *)}.
+     */
+    public static boolean trip(long total, long minimum, double rate, double threshold) {
+        if (total >= minimum) {
+            if (rate > threshold) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static int fallback(int base) {
         return base > 0 ? -base : 0;
     }

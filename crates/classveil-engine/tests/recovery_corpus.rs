@@ -840,6 +840,29 @@ fn truth_a_three_way_comparison_spells_the_source_operator() {
     );
 }
 
+/// §8.3 ratchet, statement position: an `if` header that tests a three-way
+/// comparison result has to get its operator from the minted guard.
+///
+/// Nothing merges an `iconst_0`/`iconst_1` pair here, so no value-side fold runs,
+/// and the comparison result is deliberately published as nothing - the operator
+/// belongs to the branch. A premise that asks whether the branch operand
+/// recovered therefore rejects the very shape the minted header exists to spell,
+/// and the method rendered `if (/* unknown expression */)`, which does not parse.
+/// Two tests that both leave to the same block then join as the `&&` the source
+/// reads as, each carrying the operator its own variant encodes.
+#[test]
+fn truth_a_statement_test_over_a_comparison_gets_an_operator() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("if (total >= minimum && rate > threshold) {"),
+        "trip must mint both comparison headers and join them:\n{source}"
+    );
+    assert!(
+        !source.contains("total < minimum") && !source.contains("rate <= threshold"),
+        "a minted header kept the relation its branch tests instead of the one it skips:\n{source}"
+    );
+}
+
 /// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
 /// package is the slash-delimited one - never the enclosing class.
 ///
