@@ -332,16 +332,36 @@ pub fn rebuild_frames(
                 convert_stack(std::slice::from_ref(item), pool, decoded)?,
             ),
             StackMapFrame::Chop { k, .. } => {
-                let keep = previous_locals
-                    .len()
-                    .checked_sub(usize::from(*k))
-                    .ok_or_else(|| SemanticError::StackMapStructure {
+                // JVMS 4.7.4: chop removes the last k *logical* locals, not k
+                // slots. `previous_locals` is slot-expanded (a category 2 value
+                // is followed by its Top second slot), so a long/double counts
+                // as one local but two entries. Cutting `len - k` entries left
+                // the category 2 value without its second slot (`lstore_2`
+                // then `chop 1`), which check_local_pairs rejects and the whole
+                // method loses its body. Walk from the end counting logical
+                // locals so a pair is removed together.
+                let mut end = previous_locals.len();
+                let mut removed = 0u8;
+                while removed < *k && end > 0 {
+                    if end >= 2
+                        && previous_locals[end - 1] == VerificationType::Top
+                        && previous_locals[end - 2].is_category2()
+                    {
+                        end -= 2;
+                    } else {
+                        end -= 1;
+                    }
+                    removed += 1;
+                }
+                if removed < *k {
+                    return Err(SemanticError::StackMapStructure {
                         detail: format!(
                             "chop removes {k} locals but previous frame has {}",
                             previous_locals.len()
                         ),
-                    })?;
-                let locals = previous_locals[..keep].to_vec();
+                    });
+                }
+                let locals = previous_locals[..end].to_vec();
                 check_local_pairs(&locals)?;
                 (locals, Vec::new())
             }
@@ -801,15 +821,15 @@ mod tests {
             rebuild(&f, too_deep).unwrap_err().code(),
             "CV-SEM-STACKMAP-002"
         );
-        // Chop 1 splits the category 2 pair.
-        let split_pair = vec![StackMapFrame::Chop {
+        // Chop 1 removes the whole category 2 local: a long is one logical
+        // local occupying two slots, so the value and its Top second slot are
+        // removed together (JVMS 4.7.4), leaving empty locals - not a split pair.
+        let remove_pair = vec![StackMapFrame::Chop {
             offset_delta: 2,
             k: 1,
         }];
-        assert_eq!(
-            rebuild(&f, split_pair).unwrap_err().code(),
-            "CV-SEM-STACKMAP-002"
-        );
+        let rebuilt = rebuild(&f, remove_pair).unwrap();
+        assert!(rebuilt[0].locals.is_empty());
         // Append beyond max_locals (4): long(2) + float + double(2) = 5.
         let overflow = vec![StackMapFrame::Append {
             offset_delta: 2,

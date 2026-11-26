@@ -641,6 +641,25 @@ fn run_recovery(
         &ast_result.validation.status,
     );
 
+    // §15.2: a non-Complete result always has something to cite. A class
+    // downgraded only by approximate AST nodes (an inferred type, a grafted
+    // lambda body) carries no stage finding of its own, so the aggregation
+    // records the approximation rather than publishing a silent Partial.
+    if matches!(
+        aggregate,
+        RecoveryStatus::Partial | RecoveryStatus::Approximate
+    ) && diagnostics.is_empty()
+    {
+        diagnostics.push(RecoveryDiagnostic::warning(
+            RecoveryStage::Orchestration,
+            codes::RCV_ORCH_006,
+            format!(
+                "class recovered with approximate content (AST {:?}, generation {:?}); no stage finding was recorded",
+                ast.status, generated.status
+            ),
+        ));
+    }
+
     let summary = build_summary(&class_file, &method_results, &compilation_units, aggregate);
 
     let class_result = ClassRecoveryResult {

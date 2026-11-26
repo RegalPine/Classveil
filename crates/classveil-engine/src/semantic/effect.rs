@@ -155,7 +155,13 @@ pub fn resolve_fixed(opcode: u8) -> Option<ResolvedStackEffect> {
             inputs: vec![Exact(Integer), Exact(Integer)],
             outputs: Vec::new(),
         },
-        0xA5 | 0xA6 | 0xC6 | 0xC7 => ResolvedStackEffect {
+        0xA5 | 0xA6 => ResolvedStackEffect {
+            // if_acmpeq / if_acmpne compare two references (JVMS 6.5).
+            inputs: vec![Reference, Reference],
+            outputs: Vec::new(),
+        },
+        0xC6 | 0xC7 => ResolvedStackEffect {
+            // ifnull / ifnonnull test a single reference against null.
             inputs: vec![Reference],
             outputs: Vec::new(),
         },
@@ -525,7 +531,11 @@ mod tests {
     fn branch_and_return_effects_consume_only() {
         assert_eq!(resolve_fixed(0x99).unwrap().inputs, vec![Exact(Integer)]);
         assert_eq!(resolve_fixed(0x9F).unwrap().inputs.len(), 2);
-        assert_eq!(resolve_fixed(0xA5).unwrap().inputs, vec![Reference]);
+        assert_eq!(
+            resolve_fixed(0xA5).unwrap().inputs,
+            vec![Reference, Reference]
+        );
+        assert_eq!(resolve_fixed(0xC6).unwrap().inputs, vec![Reference]);
         assert_eq!(resolve_fixed(0xAA).unwrap().inputs, vec![Exact(Integer)]);
         assert_eq!(
             resolve_fixed(0xAC).unwrap().outputs,

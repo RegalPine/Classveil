@@ -208,6 +208,21 @@ public class TruthConditionValues {
         return parts != null && parts.length > 1;
     }
 
+    /**
+     * The same chain inside a {@code try}. The guarded region puts an exception
+     * edge between the branch and the join the merged boolean is read at, so the
+     * sink the chain search looks for is a block the region owns rather than the
+     * one the two tests fall through to.
+     */
+    public static boolean guarded(String csv) {
+        try {
+            String[] result = split(csv);
+            return result != null && result.length > 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     static String[] split(String csv) {
         return csv.split(",");
     }

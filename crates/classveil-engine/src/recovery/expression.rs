@@ -38,8 +38,8 @@ use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor}
 use super::adapter::{
     ArrayOpKind, BasicBlockId, BlockParamSource, DefUseInfo, DynamicArgumentFact, DynamicSiteFact,
     FieldAccess, FieldAccessKind, InvokeKind, IrConstant, IrOperation, IrTerminator, IrValue,
-    MethodInvocation, MethodSemanticInput, ReferenceClassType, SsaBlock, SsaFunction, ValueId,
-    VerificationType, method_descriptor_text, register_internal_name, register_kind,
+    MethodInvocation, MethodSemanticInput, ReferenceClassType, SsaBlock, SsaFunction, SsaKey,
+    ValueId, VerificationType, method_descriptor_text, register_internal_name, register_kind,
     type_ref_from_state, verification_type_ref,
 };
 use super::limits::CancellationToken;
@@ -1259,6 +1259,13 @@ enum Spec {
     },
     /// A method or constructor call (§8.7, §8.8).
     Invoke(InvokeSpec),
+    /// `qualifier::name` (§14.4): the method reference a lambda site names.
+    MethodRef {
+        /// Referenced method (`new` for a constructor reference).
+        method: JavaMethodReference,
+        /// Captured receiver of a bound reference; `None` qualifies by owner.
+        qualifier: Option<Child>,
+    },
     /// `new T(args)` (§8.8): `new` paired with its `<init>`.
     NewObject {
         /// Created type.
@@ -1564,6 +1571,11 @@ impl Spec {
         let mut push = |child: &Child| out.extend(child.dependencies());
         match self {
             Self::Plain(_) => {}
+            Self::MethodRef { qualifier, .. } => {
+                if let Some(qualifier) = qualifier {
+                    push(qualifier);
+                }
+            }
             Self::Binary { left, right, .. }
             | Self::Assignment {
                 target: left,
@@ -2563,9 +2575,16 @@ fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) ->
             }
             // The value already has a local name that no later write takes
             // away, so the fold reads the local: no call is copied (§7.5).
-            IrOperation::Call { inputs, .. } if stored_to_final_local(ssa, id) => {
-                stack.extend(inputs.iter().map(|value| value.0));
-            }
+            // The name shields the whole subtree - the call's own operands
+            // stay in the statement that defined the local, so the walk stops
+            // here instead of re-proving them (a slot the catch parameter
+            // reuses later is still a final local for this read).
+            IrOperation::Call { .. } if stored_to_final_local(ssa, id) => {}
+            // A merge keyed by a local slot reads as the slot's name (§7.4):
+            // every write stays a statement of its own, so the guard copies
+            // nothing (`return failures >= threshold;` tests the merge of the
+            // conditional assignments to `threshold`).
+            IrOperation::Phi { .. } if is_local_merge(ssa, id) => {}
             _ => return false,
         }
     }
@@ -2694,10 +2713,31 @@ fn arm_is_positionable(
     if chain_is_pure(ssa, arm) {
         return true;
     }
-    let only_for_this_merge = ssa
-        .value(ValueId(arm))
-        .is_some_and(|producer| matches!(&producer.operation, IrOperation::Call { .. }));
-    only_for_this_merge
+    let Some(producer) = ssa.value(ValueId(arm)) else {
+        return false;
+    };
+    // An arm the source named is read by that name wherever the debug range
+    // reaches (§7.5): the store stays a statement and the ternary reads the
+    // local, so several readers of the call copy no call text.
+    if matches!(&producer.operation, IrOperation::Call { .. })
+        && stored_to_final_local(ssa, arm)
+        && block_carries_only(ssa, def_use, from, &[arm])
+    {
+        return true;
+    }
+    // An array allocation is self-contained Java (`new byte[0]`): the fold
+    // moves it onto the edge that already evaluated it, exactly like a call
+    // nothing else reads. An `ObjectCreation` stays out - its `<init>`
+    // pairing cannot travel into a ternary arm.
+    let movable = matches!(
+        &producer.operation,
+        IrOperation::Call { .. }
+            | IrOperation::Array {
+                kind: ArrayOpKind::NewPrimitive { .. } | ArrayOpKind::NewReference { .. },
+                ..
+            }
+    );
+    movable
         && def_use.use_count(ValueId(arm)) <= 1
         && block_carries_only(ssa, def_use, from, &[arm])
 }
@@ -3268,6 +3308,14 @@ fn block_offset(input: &MethodSemanticInput, block: &SsaBlock) -> Option<u32> {
     ir.value(*first).map(|value| value.source.bytecode_offset)
 }
 
+/// Whether one SSA value is a merge the SSA index keys by a local slot:
+/// the slot's value at that point, which recovery reads by name (§7.4).
+fn is_local_merge(ssa: &SsaFunction, value: u32) -> bool {
+    ssa.phi_index
+        .iter()
+        .any(|((_, key), phi)| phi.0 == value && matches!(key, SsaKey::Local(_)))
+}
+
 /// Conservative, bounded test that computing one value cannot be
 /// observed (§12.1 premise 4).
 ///
@@ -3288,6 +3336,11 @@ fn chain_is_pure(ssa: &SsaFunction, start: u32) -> bool {
             return false;
         };
         if !operation_is_pure(&producer.operation) {
+            // A merge keyed by a local slot is a read of that local (§7.4):
+            // its writes stay statements, so computing it observes nothing.
+            if matches!(&producer.operation, IrOperation::Phi { .. }) && is_local_merge(ssa, id) {
+                continue;
+            }
             return false;
         }
         stack.extend(
@@ -5162,6 +5215,21 @@ impl<'a> Resolver<'a> {
                 {
                     return self.plan_local(slot, offset);
                 }
+                // §7.4 read with the SSA index: a merge keyed by a local slot
+                // is the slot's value here even when an arm only carries the
+                // previous version forward (`if (c) { x = ...; } return x;`):
+                // every write stays a statement of its own, so the merge reads
+                // as the slot's name rather than a value no expression explains.
+                if let Some((_, SsaKey::Local(slot))) = self
+                    .ssa
+                    .phi_index
+                    .iter()
+                    .find(|(_, phi)| phi.0 == value)
+                    .map(|(key, _)| key)
+                    && self.local_name(*slot, offset).is_some()
+                {
+                    return self.plan_local(*slot, offset);
+                }
                 let incoming: Vec<u32> = incoming.iter().map(|(_, value)| value.0).collect();
                 // A merge of anything else is not an expression. Its incoming
                 // values still need their own expressions, so they are
@@ -5893,7 +5961,7 @@ impl<'a> Resolver<'a> {
             );
         }
         if fact.is_lambda_metafactory() {
-            if let Some(plan) = self.lambda_reference(&fact, &site.name) {
+            if let Some(plan) = self.lambda_reference(&fact, &site.name, &ids) {
                 return plan;
             }
             // A synthetic lambda$ body exists in the model: emit the
@@ -5932,15 +6000,20 @@ impl<'a> Resolver<'a> {
     /// The method reference one lambda site may be published as (§14.4:
     /// only when lambda recovery is enabled and the implementation handle
     /// names a method; anything else keeps the site dynamic).
-    fn lambda_reference(&mut self, fact: &DynamicSiteFact, name: &str) -> Option<Plan> {
+    fn lambda_reference(
+        &mut self,
+        fact: &DynamicSiteFact,
+        name: &str,
+        ids: &[u32],
+    ) -> Option<Plan> {
         if !self.options.allow_lambda_recovery {
             return None;
         }
         let Some(DynamicArgumentFact::MethodHandle {
+            kind,
             owner: Some(owner),
             name: referenced,
             descriptor,
-            ..
         }) = fact.implementation_handle().cloned()
         else {
             return None;
@@ -5952,16 +6025,32 @@ impl<'a> Resolver<'a> {
         if referenced.contains('$') {
             return None;
         }
+        // JVMS 5.4.3.5 reference kinds: 5 invokeVirtual, 6 invokeStatic,
+        // 7 invokeSpecial, 8 newSpecial, 9 invokeInterface. An instance
+        // handle with a captured argument is a bound reference (`this::m`):
+        // the capture is the qualifier the source wrote, and it travels as
+        // the node's operand so the projection renders it like any receiver.
+        let qualifier = if matches!(kind, 5 | 7 | 9) {
+            ids.first().map(|value| Child::Ssa(*value))
+        } else {
+            None
+        };
         let method_owner = Some(self.owner_ref(&owner));
+        let method_name = if kind == 8 {
+            "new".to_string()
+        } else {
+            referenced
+        };
         Some(Plan::capability(
-            Spec::Plain(JavaExpressionKind::MethodReference {
+            Spec::MethodRef {
                 method: JavaMethodReference {
                     owner: method_owner,
-                    name: referenced,
+                    name: method_name,
                     descriptor,
                     declaration_id: None,
                 },
-            }),
+                qualifier,
+            },
             SemanticNodeStatus::Approximate,
             UncertaintyReason::UnsupportedLanguageFeature,
             format!(
@@ -6110,6 +6199,7 @@ impl<'a> Resolver<'a> {
 fn spec_children(spec: &Spec) -> Vec<Child> {
     match spec {
         Spec::Plain(_) => Vec::new(),
+        Spec::MethodRef { qualifier, .. } => qualifier.iter().cloned().collect(),
         Spec::Binary { left, right, .. } => vec![left.clone(), right.clone()],
         Spec::Unary { operand, .. }
         | Spec::Cast { operand, .. }
@@ -6156,6 +6246,9 @@ fn kind_of(spec: &Spec, operands: &[JavaExpressionId]) -> JavaExpressionKind {
     let child = |index: usize| operands.get(index).cloned();
     match spec {
         Spec::Plain(kind) => kind.clone(),
+        Spec::MethodRef { method, .. } => JavaExpressionKind::MethodReference {
+            method: method.clone(),
+        },
         Spec::Binary { operator, .. } => JavaExpressionKind::Binary {
             operator: *operator,
         },
@@ -6832,11 +6925,15 @@ impl<'a> ExpressionValidator<'a> {
                     ..
                 } => Some(dimensions.len() + initializer.len()),
                 JavaExpressionKind::Lambda { captures, .. } => Some(captures.len()),
+                // A bound reference carries its captured receiver as operand
+                // zero; an unbound or static one qualifies by owner and carries
+                // none (§14.4). The kind does not record which, so the count is
+                // not checked here.
+                JavaExpressionKind::MethodReference { .. } => None,
                 JavaExpressionKind::Literal(_)
                 | JavaExpressionKind::VariableReference { .. }
                 | JavaExpressionKind::ThisReference
                 | JavaExpressionKind::SuperReference
-                | JavaExpressionKind::MethodReference { .. }
                 | JavaExpressionKind::ClassLiteral { .. }
                 | JavaExpressionKind::ArrayInitializer => Some(0),
                 // A residual node keeps whatever operands the input had:

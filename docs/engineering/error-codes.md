@@ -251,6 +251,7 @@ AnalysisError 变体与诊断码同表映射（InputNotReady→ORCH-002、Resour
 | CV-RCV-ORCH-003 | 单方法失败已隔离于类结果 | M4-J |
 | CV-RCV-ORCH-004 | 请求范围内无可恢复对象 | M4-J |
 | CV-RCV-ORCH-005 | 任务状态迁移非法 | M4-J |
+| CV-RCV-ORCH-006 | 非 Complete 类结果无阶段级诊断，聚合补充引用近似内容 | M4-J |
 | CV-RCV-RES-001 | 恢复资源预算耗尽（保留 Partial） | M4-A（仅 `RecoveryError`）/ M4-B…M4-J |
 | CV-RCV-CAN-001 | 阶段边界取消 | M4-A |
 | CV-RCV-INT-001 | 内部一致性错误（绝不应触发） | M4-A（仅 `RecoveryError`） |

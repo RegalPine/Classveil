@@ -1057,13 +1057,14 @@ impl Lifter<'_> {
                 );
                 if let Some(ty) = outputs.first() {
                     stack.push(Tracked { id, ty: ty.clone() });
-                } else if opcode == 0xb7 && site.name == "<init>" {
-                    // Initialization transformation: the object reference
-                    // returns to the operand stack (identity preserved).
-                    if let Some(receiver) = popped.first() {
-                        stack.push(receiver.clone());
-                    }
                 }
+                // JVMS 6.5 invokespecial: `<init>` consumes the objectref and
+                // its arguments and pushes nothing. The initialized reference
+                // the source keeps is the `dup` copy already on the stack;
+                // pushing the receiver back here (a compensation from when
+                // `dup` was a no-op) leaked one reference per construction,
+                // which merged into successor joins as a phantom stack slot
+                // and unified with a handler's exception parameter.
                 Step::Emit(vec![id])
             }
             0xbb => {

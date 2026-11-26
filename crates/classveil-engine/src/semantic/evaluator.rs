@@ -831,11 +831,22 @@ impl<'a> Evaluator<'a> {
         let name = self.type_name(instruction)?;
         // The target must be a reference type; both class and array
         // descriptors are accepted (JVMS 6.5.checkcast/instanceof).
-        let _target = reference_type_from_name(&name)?;
+        let target = reference_type_from_name(&name)?;
         if instruction.opcode == 0xC0 {
-            let top = next.stack.peek()?.value_type.clone();
-            self.check_initialized_reference(&top, "checkcast")?;
-            // checkcast does not change the verification stack type.
+            let top = next.stack.pop()?;
+            self.check_initialized_reference(&top.value_type, "checkcast")?;
+            // JVMS 4.10.1.9: checkcast refines the verification type of the
+            // reference it leaves on the stack. A value that already satisfies
+            // the target keeps its (more specific) type; otherwise the cast
+            // asserts the target, so the stack top becomes the target. This is
+            // what lets a generic `Map.get` (which returns Object) followed by
+            // `checkcast [B` verify against an `areturn` of `[B`: without the
+            // narrowing the return still sees Object and the method is rejected.
+            let narrowed = match is_assignable(&top.value_type, &target, self.hierarchy) {
+                CompatibilityResult::Compatible => top.value_type,
+                _ => target,
+            };
+            next.stack.push(narrowed.into())?;
         } else {
             let value = next.stack.pop()?.value_type;
             self.check_initialized_reference(&value, "instanceof")?;
@@ -2156,10 +2167,11 @@ mod tests {
             .unwrap()
             .fall_through
             .unwrap();
-        // checkcast leaves the verification stack type unchanged.
+        // checkcast narrows the verification type to the target: Object is
+        // not assignable to String, so the cast asserts String (JVMS 4.10.1.9).
         assert_eq!(
             after.stack.peek().unwrap().value_type,
-            VerificationType::object("java/lang/Object")
+            VerificationType::object("java/lang/String")
         );
         let instanceof = instruction(
             0,

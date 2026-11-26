@@ -609,9 +609,10 @@
           "12": 1,
           "14": 2,
           "16": 1,
-          "19": 1,
-          "2": 4,
-          "4": 5
+          "18": 2,
+          "19": 4,
+          "2": 2,
+          "4": 2
         },
         "uses": {
           "0": [
@@ -661,24 +662,7 @@
               "user": 19
             }
           ],
-          "19": [
-            {
-              "block": 1,
-              "operand": 0,
-              "user": 7
-            }
-          ],
-          "2": [
-            {
-              "block": 0,
-              "operand": 0,
-              "user": 3
-            },
-            {
-              "block": 1,
-              "operand": 0,
-              "user": 18
-            },
+          "18": [
             {
               "block": 2,
               "operand": 0,
@@ -690,16 +674,11 @@
               "user": 17
             }
           ],
-          "4": [
-            {
-              "block": 0,
-              "operand": 0,
-              "user": 5
-            },
+          "19": [
             {
               "block": 1,
               "operand": 0,
-              "user": 19
+              "user": 7
             },
             {
               "block": 2,
@@ -715,6 +694,30 @@
               "block": 2,
               "operand": 0,
               "user": 16
+            }
+          ],
+          "2": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 3
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 18
+            }
+          ],
+          "4": [
+            {
+              "block": 0,
+              "operand": 0,
+              "user": 5
+            },
+            {
+              "block": 1,
+              "operand": 0,
+              "user": 19
             }
           ]
         }
@@ -854,7 +857,7 @@
             "phis": [],
             "terminator": {
               "Return": {
-                "value": 2
+                "value": 18
               }
             }
           }
@@ -1032,8 +1035,8 @@
             "operation": {
               "Algebraic": {
                 "inputs": [
-                  4,
-                  4
+                  19,
+                  19
                 ],
                 "mnemonic": "imul",
                 "opcode": 104,
@@ -1051,7 +1054,7 @@
             "operation": {
               "Algebraic": {
                 "inputs": [
-                  2,
+                  18,
                   11
                 ],
                 "mnemonic": "iadd",
@@ -1115,7 +1118,7 @@
             "id": 16,
             "operation": {
               "Increment": {
-                "current": 4,
+                "current": 19,
                 "delta": 1,
                 "index": 3
               }

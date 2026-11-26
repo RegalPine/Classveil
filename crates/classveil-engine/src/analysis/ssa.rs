@@ -214,7 +214,13 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
                     current_in.insert((id, key), Some(value));
                     changed = true;
                 }
-                // Exit: definition in this block wins.
+                // Exit: definition in this block wins. The raw seed names the
+                // lifting's entry ids; when the join replaced an entry id with
+                // a phi, a definition that stores that entry value must carry
+                // the resolved version, or a successor reading the slot sees
+                // the lifting's block parameter instead of the merge
+                // (`boolean stale = a > b; ... return stale;` returned the raw
+                // stack parameter of the diamond's join).
                 let seeded_out = match key {
                     SsaKey::Local(slot) => {
                         ir.block(id).and_then(|b| b.locals_out.get(&slot)).copied()
@@ -224,6 +230,23 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
                         .and_then(|b| b.stack_out.get(position))
                         .copied(),
                 };
+                let seeded_out = seeded_out.map(|out| {
+                    let Some(block) = ir.block(id) else {
+                        return out;
+                    };
+                    for entry_key in keys_by_block.get(&id).cloned().unwrap_or_default() {
+                        let seed = match entry_key {
+                            SsaKey::Local(slot) => block.locals_in.get(&slot).copied(),
+                            SsaKey::Stack(position) => block.stack_in.get(position).copied(),
+                        };
+                        if seed == Some(out)
+                            && let Some(Some(resolved)) = current_in.get(&(id, entry_key))
+                        {
+                            return *resolved;
+                        }
+                    }
+                    out
+                });
                 let is_definition = match (seeded_out, resolved) {
                     (Some(out), Some(entry)) => out != entry,
                     (Some(_), None) => true,

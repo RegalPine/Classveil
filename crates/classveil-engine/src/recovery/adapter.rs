@@ -80,7 +80,7 @@ pub use crate::analysis::ir::{
     ArrayOpKind, BlockParamSource, FieldAccessKind, InvokeKind, IrConstant, IrOperation,
     IrTerminator, IrValue, Lifted, MethodIR, SourceMapping, ValueId,
 };
-pub use crate::analysis::ssa::{SsaBlock, SsaFunction};
+pub use crate::analysis::ssa::{SsaBlock, SsaFunction, SsaKey};
 pub use crate::analysis::type_analysis::TypeState;
 pub use crate::semantic::effect::{FieldAccess, MethodInvocation};
 pub use crate::semantic::types::verification_type::{ReferenceClassType, VerificationType};

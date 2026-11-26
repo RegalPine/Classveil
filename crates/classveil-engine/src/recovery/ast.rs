@@ -1119,8 +1119,8 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
         | AstNodeKind::Literal(_)
         | AstNodeKind::Name(_)
         | AstNodeKind::Break { .. }
-        | AstNodeKind::Continue { .. }
-        | AstNodeKind::MethodReference { .. } => {}
+        | AstNodeKind::Continue { .. } => {}
+        AstNodeKind::MethodReference { qualifier, .. } => out.push(*qualifier),
         AstNodeKind::TypeDeclaration(t) => {
             out.extend(t.superclass);
             out.extend(t.interfaces.iter().copied());
@@ -2993,8 +2993,33 @@ fn build_expression(
         },
         // P2 surface forms stay honest placeholders until they are modelled.
         JavaExpressionKind::Lambda { .. } => AstNodeKind::UnknownExpression("lambda".to_string()),
-        JavaExpressionKind::MethodReference { .. } => {
-            AstNodeKind::UnknownExpression("method reference".to_string())
+        JavaExpressionKind::MethodReference { method } => {
+            // A bound reference renders its captured receiver (`this::m`);
+            // a static or unbound one qualifies by the owner type, which is
+            // mandatory syntax here even for the current class (§14.4).
+            let qualifier = match operands.first() {
+                Some(receiver) => build_expression(builder, receiver, method_id, index),
+                None => {
+                    let name = builder
+                        .foreign_owner(method.owner.as_ref())
+                        .or_else(|| {
+                            method
+                                .owner
+                                .as_ref()
+                                .and_then(|owner| owner.display_name.clone())
+                        })
+                        .unwrap_or_else(|| "?".to_string());
+                    builder.push(
+                        AstNodeKind::Name(NamePayload { name, symbol: None }),
+                        AstNodeStatus::Complete,
+                        AstProvenance::synthetic(),
+                    )
+                }
+            };
+            AstNodeKind::MethodReference {
+                qualifier,
+                name: method.name.clone(),
+            }
         }
         JavaExpressionKind::Unknown => AstNodeKind::UnknownExpression(
             // A residual node knows why nothing could be spelled: an SSA merge

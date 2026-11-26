@@ -208,6 +208,9 @@ pub mod codes {
     pub const RCV_ORCH_004: &str = "CV-RCV-ORCH-004";
     /// Task state transition is illegal.
     pub const RCV_ORCH_005: &str = "CV-RCV-ORCH-005";
+    /// Non-Complete class result carried no stage finding; the aggregation
+    /// cites the approximation itself (§15.2: a status is never silent).
+    pub const RCV_ORCH_006: &str = "CV-RCV-ORCH-006";
 
     // Resources (frozen plan decision 5)
     /// Recovery resource budget exhausted (Partial preserved).
@@ -526,6 +529,7 @@ mod tests {
             codes::RCV_QUAL_005,
             codes::RCV_ORCH_001,
             codes::RCV_ORCH_005,
+            codes::RCV_ORCH_006,
             codes::RCV_RES_001,
             codes::RCV_CAN_001,
             codes::RCV_INT_001,
