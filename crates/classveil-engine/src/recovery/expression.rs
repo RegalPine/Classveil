@@ -2038,6 +2038,11 @@ struct Ternaries {
     /// Blocks whose branch test became a value, so the structure that tested
     /// it carries no statement any more (§9.4).
     subsumed: BTreeSet<u32>,
+    /// Values a minted guard reads (§8.3). The SSA pass copy-propagates the
+    /// local read a branch tested into the value stored there, and def-use
+    /// cannot see that the test still reads it, so §5.3 would drop the read as
+    /// unobservable while the guard is asking for it by name.
+    guard_reads: BTreeSet<u32>,
     /// Branches that looked like a ternary but failed a premise, so the
     /// control-flow stage gets them (§12.3).
     deferred: Vec<DeferredConditional>,
@@ -2069,7 +2074,13 @@ impl Ternaries {
                 continue;
             };
             let (target, fall_through) = (*target, *fall_through);
-            let values: Vec<u32> = condition.iter().map(|value| value.0).collect();
+            // The SSA pass may have stepped over the local read the branch
+            // tested, and the guard is spelled from that read when it is
+            // still here (§12.1 read with §9.3).
+            let values: Vec<u32> = condition
+                .iter()
+                .map(|value| condition_local_read(ssa, block, value.0).unwrap_or(value.0))
+                .collect();
             // Premise 1: the two edges of the branch meet again at
             // exactly one block, and that block is not one of the arms.
             let Some(merge) = ternary_join(dominance, block.id, target, fall_through) else {
@@ -2146,6 +2157,7 @@ impl Ternaries {
                     });
                     continue;
                 };
+                found.guard_reads.extend(guard.values());
                 found.recovered.insert(
                     phi_id.0,
                     TernaryFact {
@@ -2210,6 +2222,8 @@ impl Ternaries {
                     else {
                         continue;
                     };
+                    self.guard_reads
+                        .extend(guards.iter().flat_map(|guard| guard.values()));
                     self.chains.insert(
                         phi_id.0,
                         ChainFact {
@@ -2303,7 +2317,10 @@ fn branch_edges(
             BranchEdge {
                 target: *target,
                 fall_through: *fall_through,
-                condition: condition.iter().map(|value| value.0).collect(),
+                condition: condition
+                    .iter()
+                    .map(|value| condition_local_read(ssa, block, value.0).unwrap_or(value.0))
+                    .collect(),
                 offset,
             },
         );
@@ -2530,6 +2547,79 @@ fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) ->
         }
     }
     true
+}
+
+/// The read of the local one branch actually tested, when the SSA pass stepped
+/// over it (§12.1 read with §9.3).
+///
+/// `int permits = counter.decrementAndGet(); return permits >= 0;` stores the
+/// call and reads it back, and the SSA pass rewrites the branch operand into the
+/// value that read stands for, so the terminator names the call while the
+/// `LocalLoad` the source wrote sits in the block unread. A guard spelled from
+/// the call repeats it where the branch tested it; spelled from the read it is
+/// the name the source gave the value, which is what every later read of that
+/// slot prints too (§9.3).
+///
+/// The write is looked up by the value it stored, so it may sit in a block
+/// ahead of the branch. Two things end the search: one value reaching two
+/// slots, which has no single name to read it back by, and any other write of
+/// the slot before the read, which means the value the test consumed is not the
+/// one the read produces. A block parameter is never the answer, because it
+/// stands for the value the block entered with rather than this read.
+fn condition_local_read(ssa: &SsaFunction, block: &SsaBlock, value: u32) -> Option<u32> {
+    let mut slot: Option<u16> = None;
+    let mut written_at: Option<u32> = None;
+    for candidate in ssa
+        .blocks
+        .iter()
+        .flat_map(|candidate| &candidate.operations)
+    {
+        let Some(producer) = ssa.value(*candidate) else {
+            continue;
+        };
+        let IrOperation::LocalStore {
+            index,
+            value: stored,
+        } = &producer.operation
+        else {
+            continue;
+        };
+        if stored.0 != value {
+            continue;
+        }
+        if slot.is_some_and(|seen| seen != *index) {
+            return None;
+        }
+        slot = Some(*index);
+        written_at = Some(producer.source.bytecode_offset);
+    }
+    let slot = slot?;
+    let written_at = written_at?;
+    let mut read: Option<(ValueId, u32)> = None;
+    for candidate in &block.operations {
+        let producer = ssa.value(*candidate)?;
+        let offset = producer.source.bytecode_offset;
+        if matches!(&producer.operation, IrOperation::LocalLoad { index } if *index == slot)
+            && offset > written_at
+        {
+            read = Some((*candidate, offset));
+        }
+    }
+    let (read, read_at) = read?;
+    ssa.blocks
+        .iter()
+        .flat_map(|candidate| &candidate.operations)
+        .all(|candidate| {
+            ssa.value(*candidate).is_none_or(|producer| {
+                !matches!(
+                    &producer.operation,
+                    IrOperation::LocalStore { index, .. } | IrOperation::Increment { index, .. }
+                        if *index == slot
+                ) || producer.source.bytecode_offset <= written_at
+                    || producer.source.bytecode_offset > read_at
+            })
+        })
+        .then_some(read.0)
 }
 
 /// Whether a diamond's guard and both arms may be gathered into one ternary
@@ -3663,11 +3753,14 @@ impl<'a> Resolver<'a> {
                 .ssa
                 .value(ValueId(value))
                 .is_some_and(|producer| is_droppable(&producer.operation))
+            && !self.ternaries.guard_reads.contains(&value)
         {
             // §5.3: the graph holds anchors. A value nothing consumes and
             // nothing can observe is not an expression the source could
             // have written, and publishing it would duplicate a live node
-            // and add a root statement recovery cannot place.
+            // and add a root statement recovery cannot place. A value a
+            // folded guard reads is not one of those: the branch is the
+            // consumer, and the guard the fold mints keeps its name (§8.3).
             return;
         }
         self.on_path.insert(value);
@@ -4102,6 +4195,18 @@ impl<'a> Resolver<'a> {
         self.owner_ref("java/lang/String")
     }
 
+    /// Resolves and returns the node of one guard operand (§8.3).
+    ///
+    /// A branch reads the local it tested, and the SSA pass can leave that read
+    /// with no statement of its own: nothing walks to it, so it would arrive
+    /// here unplanned and take a residual node, which §10 then has to wrap and
+    /// §17 reports as unrecovered. Planning it spells the read the way every
+    /// other read of the slot is spelled - with the name the source gave it.
+    fn guard_operand(&mut self, value: u32) -> JavaExpressionId {
+        self.resolve(value);
+        self.binding_of(value)
+    }
+
     /// Node id of one resolved value. A value that was never resolved
     /// gets a residual node here instead of an unresolvable reference
     /// (§17.1 check 2: every operand must resolve).
@@ -4238,7 +4343,7 @@ impl<'a> Resolver<'a> {
                 GuardCondition::Truth {
                     negated: false,
                     value,
-                } => return self.binding_of(value),
+                } => return self.guard_operand(value),
                 GuardCondition::Truth { .. } => (
                     JavaExpressionKind::Unary {
                         operator: JavaOperator::LogicalNot,
@@ -4275,7 +4380,7 @@ impl<'a> Resolver<'a> {
             // against zero or null materializes the literal the opcode
             // implies but the IR never carries.
             for value in guard.values() {
-                operands.push(self.binding_of(value));
+                operands.push(self.guard_operand(value));
             }
             let implicit = match *guard {
                 GuardCondition::AgainstZero { .. } => Some(AddedSpec::NumberSegment {

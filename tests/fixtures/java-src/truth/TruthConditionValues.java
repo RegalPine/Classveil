@@ -1,4 +1,5 @@
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Ground-truth fixture for condition-shaped values (JRX-CORE-009 §12,
@@ -105,6 +106,30 @@ public class TruthConditionValues {
             }
         }
         return false;
+    }
+
+    /**
+     * A test on the value the source <em>named</em>: the call is stored, the
+     * branch reads the local back. The SSA pass rewrites that read into the call
+     * it stands for, so the branch operand no longer mentions the local at all,
+     * and a guard built from it either prints the call a second time - source
+     * that compiles and takes a permit twice - or cannot see the test and leaves
+     * the diamond unfolded.
+     */
+    public static boolean acquired(AtomicInteger permits) {
+        int left = permits.decrementAndGet();
+        return left >= 0;
+    }
+
+    /**
+     * Two named tests joined by {@code &&}. Only the first read sits beside the
+     * test that uses it; the second block holds nothing but its own load, so a
+     * fold that reads the operands back has to look past its own block.
+     */
+    public static boolean bothAcquired(AtomicInteger first, AtomicInteger second) {
+        int left = first.decrementAndGet();
+        int right = second.decrementAndGet();
+        return left >= 0 && right >= 0;
     }
 
     /** Ternary whose taken arm has a side effect (arm-purity premise). */

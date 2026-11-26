@@ -770,6 +770,42 @@ fn truth_chain_folding_keeps_a_statement_that_discards_its_value() {
     );
 }
 
+/// A folded guard reads the local the source named, not the expression the SSA
+/// pass stepped over.
+///
+/// `int left = permits.decrementAndGet(); return left >= 0;` compiles to a store
+/// followed by a load the branch consumes, and copy-propagation replaces that
+/// load with the call (JRX-M2-004 local frame, JRX-CORE-007 §12.1), so the branch
+/// operand names an expression the source never wrote at that point. Spelling the
+/// guard from it either states the call twice - source that compiles and takes a
+/// second permit - or fails the purity premise and leaves the diamond as an empty
+/// `if` plus an unrecovered merge.
+#[test]
+fn truth_a_folded_guard_reads_the_named_local() {
+    let source = truth_sources("TruthConditionValues");
+    assert!(
+        source.contains("int left = permits.decrementAndGet();"),
+        "the store lost its declaration:\n{source}"
+    );
+    assert!(
+        source.contains("return left >= 0;"),
+        "acquired must fold to the test the source named:\n{source}"
+    );
+    assert!(
+        source.contains("return left >= 0 && right >= 0;"),
+        "bothAcquired must fold both named tests into one chain:\n{source}"
+    );
+    let acquired = source
+        .split("boolean acquired(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean bothAcquired(").next())
+        .unwrap_or_default();
+    assert!(
+        acquired.matches("decrementAndGet()").count() <= 1,
+        "one call was evaluated twice in the recovered source:\n{source}"
+    );
+}
+
 /// Phase 5a ratchet: a member type is spelled the way Java writes it, and its
 /// package is the slash-delimited one - never the enclosing class.
 ///
@@ -953,7 +989,13 @@ fn truth_source_carries_its_own_imports() {
             "TruthNaming",
             &["import java.util.ArrayList;", "import java.util.List;"],
         ),
-        ("TruthConditionValues", &["import java.util.List;"]),
+        (
+            "TruthConditionValues",
+            &[
+                "import java.util.List;",
+                "import java.util.concurrent.atomic.AtomicInteger;",
+            ],
+        ),
         (
             "TruthArrayArgs",
             &["import java.util.Arrays;", "import java.util.List;"],

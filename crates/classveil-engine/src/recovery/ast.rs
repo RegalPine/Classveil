@@ -1398,9 +1398,9 @@ impl Builder {
     /// Records one type spelling the unit writes, with every word that reaches it.
     fn spell(&mut self, text: &str) {
         let spelled = self.spelled.entry(self.unit).or_default();
-        for token in text.split(|ch: char| {
-            !(ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.')
-        }) {
+        for token in
+            text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.'))
+        {
             if token.is_empty() {
                 continue;
             }
