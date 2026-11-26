@@ -1651,18 +1651,38 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
             match &producer.operation {
                 IrOperation::LocalStore { index, value } => {
                     let offset = producer.source.bytecode_offset;
-                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
-                    facts.stores.entry(*index).or_default().push((offset, block.id, value.0));
+                    facts
+                        .accesses
+                        .entry(*index)
+                        .or_default()
+                        .insert((offset, block.id));
+                    facts
+                        .stores
+                        .entry(*index)
+                        .or_default()
+                        .push((offset, block.id, value.0));
                     facts.stored_values.insert(value.0);
                 }
                 IrOperation::LocalLoad { index } => {
                     let offset = producer.source.bytecode_offset;
-                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
+                    facts
+                        .accesses
+                        .entry(*index)
+                        .or_default()
+                        .insert((offset, block.id));
                 }
                 IrOperation::Increment { index, current, .. } => {
                     let offset = producer.source.bytecode_offset;
-                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
-                    facts.stores.entry(*index).or_default().push((offset, block.id, current.0));
+                    facts
+                        .accesses
+                        .entry(*index)
+                        .or_default()
+                        .insert((offset, block.id));
+                    facts
+                        .stores
+                        .entry(*index)
+                        .or_default()
+                        .push((offset, block.id, current.0));
                 }
                 _ => {}
             }
@@ -2428,7 +2448,8 @@ impl StatementRun<'_> {
         // belongs to a compiler temporary whose lifetime starts where the
         // previous row stopped.
         let bound = self.lifetime_bound(slot, site.bytecode_offset);
-        let Some((first_block, first_value, first_offset)) = self.first_store_at(slot, bound) else {
+        let Some((first_block, first_value, first_offset)) = self.first_store_at(slot, bound)
+        else {
             return DeclarationPlan::NotADeclaration;
         };
         if first_offset != site.bytecode_offset || first_block != site.block {
@@ -2593,7 +2614,12 @@ impl StatementRun<'_> {
             .facts
             .stores
             .get(&slot)
-            .map(|stores| stores.iter().filter(|(offset, _, _)| *offset >= bound).count())
+            .map(|stores| {
+                stores
+                    .iter()
+                    .filter(|(offset, _, _)| *offset >= bound)
+                    .count()
+            })
             .unwrap_or(0);
         if writes <= 1 {
             DeclarationPlacement::WithStatement

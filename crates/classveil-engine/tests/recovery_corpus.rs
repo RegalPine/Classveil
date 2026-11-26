@@ -844,6 +844,10 @@ fn truth_a_folded_guard_reads_the_local_a_stored_call_was_named_in() {
 /// `use_count` is 2 and the "the fold moves the expression" argument no longer
 /// applies on its own. The name is what does: the source bound the call to a
 /// slot it writes once, so the fold writes `parts` twice and `split` once.
+///
+/// The count is taken over `decoded`'s own body. Cutting at the next method
+/// declaration instead reached into `guarded`, which really does call `split`
+/// once and made the ratchet count two for a reason unrelated to the fold.
 #[test]
 fn truth_a_condition_chain_folds_over_a_local_two_operands_read() {
     let source = truth_sources("TruthConditionValues");
@@ -855,7 +859,7 @@ fn truth_a_condition_chain_folds_over_a_local_two_operands_read() {
         source
             .split("boolean decoded(")
             .nth(1)
-            .and_then(|rest| rest.split("static String[] split(").next())
+            .and_then(|rest| rest.split("\n    }").next())
             .unwrap_or_default()
             .matches("split(")
             .count(),

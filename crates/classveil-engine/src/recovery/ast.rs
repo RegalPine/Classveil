@@ -2156,12 +2156,14 @@ fn build_method(
     // A8/A9：方法体。
     let body = method.body.as_ref().and_then(|body| {
         body.entry_block.as_ref().map(|entry| {
-            build_statement(
+            let node = build_statement(
                 builder,
                 entry,
                 &method.method_id,
                 &body_index(model, &body.method_id),
-            )
+            );
+            hoist_escapes(builder, node);
+            node
         })
     });
     if is_enum_constructor {
@@ -2305,16 +2307,13 @@ impl BodyIndex<'_> {
             // recording `that` for it renamed those reads and an `equals` that
             // starts with `this == o` printed `this == that` - a variable its own
             // declaration has not introduced yet (§9.3).
-            let already_named = self
-                .expressions
-                .get(&value)
-                .is_some_and(|node| {
-                    matches!(
-                        node.expression_kind,
-                        JavaExpressionKind::VariableReference { .. }
-                            | JavaExpressionKind::ThisReference
-                    )
-                });
+            let already_named = self.expressions.get(&value).is_some_and(|node| {
+                matches!(
+                    node.expression_kind,
+                    JavaExpressionKind::VariableReference { .. }
+                        | JavaExpressionKind::ThisReference
+                )
+            });
             if already_named {
                 continue;
             }
@@ -2325,11 +2324,24 @@ impl BodyIndex<'_> {
 
 /// Whether the node already in the arena is a block holding no statement.
 /// p3c uses it to spot an `if` whose arms collapsed to nothing, in which case
-/// the shape is noise the source never had.
+/// the shape is noise the source never had. An arm holding only other empty
+/// blocks is the same noise one level down: the region stage wraps a block
+/// around whatever it absorbs, so an absorbed test body leaves `{ { } }`
+/// behind, and dropping only the outermost pair would still print a branch.
 fn is_empty_block(builder: &Builder, id: AstNodeId) -> bool {
-    builder.nodes.get(id.0 as usize).is_some_and(
-        |node| matches!(&node.kind, AstNodeKind::Block(children) if children.is_empty()),
-    )
+    let Some(node) = usize::try_from(id.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+    else {
+        return false;
+    };
+    match &node.kind {
+        AstNodeKind::EmptyStatement => true,
+        AstNodeKind::Block(children) => {
+            children.iter().all(|child| is_empty_block(builder, *child))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the node in the arena is one JLS 14.8 accepts as an expression
@@ -2653,6 +2665,378 @@ fn build_statement(
         ),
     };
     builder.push(kind, status, provenance)
+}
+
+/// Hoists a local declaration whose uses reach out of its nested block.
+///
+/// javac opens a `LocalVariableTable` range at a store inside one branch of an
+/// if/else while a sibling branch writes the same slot
+/// (`String content; if (chunked) { content = a(); } else { content = b(); }`),
+/// and the statement stage anchors the declaration on that first store. The
+/// projection renders the store where it happened, so the name escaped its
+/// block and every later read was unresolvable. A declaration hidden under a
+/// statement whose name is read anywhere outside that statement is therefore
+/// rewritten: the bare `T name;` moves in front of the hiding statement and the
+/// declaration site keeps a plain `name = value;` assignment. A declaration no
+/// outer read reaches stays where the source had it, and one whose type never
+/// settled cannot be spelled hoisted, so it stays too.
+fn hoist_escapes(builder: &mut Builder, entry: AstNodeId) {
+    let mut declarations: BTreeMap<AstNodeId, String> = BTreeMap::new();
+    collect_hoist_candidates(builder, entry, &mut declarations);
+    if declarations.is_empty() {
+        return;
+    }
+    visit_scope(builder, entry, entry, &declarations);
+}
+
+/// Re-enters one statement with the hoist pass. A block decides the placement
+/// of every declaration its direct children hide; any other statement only
+/// carries the walk down into the blocks it nests, so an expression subtree -
+/// a grafted lambda body included - is never rewritten here.
+fn visit_scope(
+    builder: &mut Builder,
+    node: AstNodeId,
+    root: AstNodeId,
+    declarations: &BTreeMap<AstNodeId, String>,
+) {
+    let Some(at) = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+    else {
+        return;
+    };
+    let kind = at.kind.clone();
+    if matches!(kind, AstNodeKind::Block(_)) {
+        hoist_in(builder, node, root, declarations);
+        return;
+    }
+    for child in nested_scopes(builder, &kind) {
+        visit_scope(builder, child, root, declarations);
+    }
+}
+
+/// The statement bodies one node hides: a region's arms, a loop's body, a
+/// try's blocks, a switch's cases and a bare block's own statements.
+fn nested_scopes(builder: &Builder, kind: &AstNodeKind) -> Vec<AstNodeId> {
+    match kind {
+        AstNodeKind::If {
+            then, else_branch, ..
+        } => std::iter::once(*then)
+            .chain(else_branch.iter().copied())
+            .collect(),
+        AstNodeKind::Loop(payload) => vec![payload.body],
+        AstNodeKind::Try(payload) => {
+            let mut out = vec![payload.body];
+            for catch in &payload.catches {
+                if let Some(slot) = usize::try_from(catch.0)
+                    .ok()
+                    .and_then(|at| builder.nodes.get(at))
+                    && let AstNodeKind::Catch(payload) = &slot.kind
+                {
+                    out.push(payload.body);
+                }
+            }
+            if let Some(finally) = payload.finally {
+                out.push(finally);
+            }
+            out
+        }
+        AstNodeKind::Synchronized { body, .. }
+        | AstNodeKind::Labeled {
+            statement: body, ..
+        } => {
+            vec![*body]
+        }
+        AstNodeKind::Switch { cases, .. } => cases.clone(),
+        AstNodeKind::SwitchCase { body, .. } => body.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Places a bare declaration in front of each child statement whose hidden
+/// declaration some outer read needs, and rewrites that declaration site into
+/// a plain assignment. Decisions are taken after the whole level has been
+/// read, so a rewrite here cannot confuse what the level still has to judge.
+fn hoist_in(
+    builder: &mut Builder,
+    block: AstNodeId,
+    root: AstNodeId,
+    declarations: &BTreeMap<AstNodeId, String>,
+) {
+    let children = {
+        let Some(at) = usize::try_from(block.0)
+            .ok()
+            .and_then(|at| builder.nodes.get(at))
+        else {
+            return;
+        };
+        match &at.kind {
+            AstNodeKind::Block(children) => children.clone(),
+            _ => return,
+        }
+    };
+    let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
+    let mut seen: BTreeSet<AstNodeId> = BTreeSet::new();
+    for child in &children {
+        if !seen.insert(*child) {
+            continue;
+        }
+        let bare_nodes = {
+            let Some(node) = usize::try_from(child.0)
+                .ok()
+                .and_then(|at| builder.nodes.get(at))
+            else {
+                out.push(*child);
+                continue;
+            };
+            let mut candidates = BTreeMap::new();
+            for scope in nested_scopes(builder, &node.kind) {
+                collect_declarations_under(builder, scope, declarations, &mut candidates);
+            }
+            let mut lifted: Vec<AstNodeId> = Vec::new();
+            for (name, decl) in &candidates {
+                if !is_declaration(builder, *decl) || !name_read_beyond(builder, root, *child, name)
+                {
+                    continue;
+                }
+                // The bare declaration is cut out of the node first: the rewrite
+                // below turns that node into an assignment, and the hoisted
+                // spelling has to come from what it still is here. A name whose
+                // type never settled has nothing legal to print, so the
+                // declaration is left exactly where the source had it.
+                let Some(hoisted) = bare_declaration(builder, *decl, name) else {
+                    continue;
+                };
+                convert_to_assignment(builder, *decl, name);
+                lifted.push(hoisted);
+            }
+            lifted
+        };
+        out.extend(bare_nodes);
+        out.push(*child);
+    }
+    if out != children {
+        replace_kind(builder, block, AstNodeKind::Block(out));
+    }
+    // Descend after this level is settled, so an inner use-check reads the
+    // declarations this level already rewrote into assignments.
+    for child in &children {
+        visit_scope(builder, *child, root, declarations);
+    }
+}
+
+/// Whether the arena slot still holds a local declaration (an earlier
+/// decision may already have rewritten it into an assignment).
+fn is_declaration(builder: &Builder, node: AstNodeId) -> bool {
+    matches!(
+        usize::try_from(node.0)
+            .ok()
+            .and_then(|at| builder.nodes.get(at))
+            .map(|slot| &slot.kind),
+        Some(AstNodeKind::LocalVariableDeclaration(_))
+    )
+}
+
+/// Adds every declared name under `root` that still sits on an in-place
+/// declaration, first spelling of a repeated name winning.
+fn collect_declarations_under(
+    builder: &Builder,
+    root: AstNodeId,
+    declarations: &BTreeMap<AstNodeId, String>,
+    out: &mut BTreeMap<String, AstNodeId>,
+) {
+    let Some(at) = usize::try_from(root.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+    else {
+        return;
+    };
+    if let Some(name) = declarations.get(&root)
+        && !out.contains_key(name)
+    {
+        out.insert(name.clone(), root);
+    }
+    for child in referenced_children(&at.kind) {
+        collect_declarations_under(builder, child, declarations, out);
+    }
+}
+
+/// Walks the statement tree below `node`, recording the declarations that sit
+/// in a nested block and so may need to be lifted out of it.
+fn collect_hoist_candidates(
+    builder: &Builder,
+    node: AstNodeId,
+    declarations: &mut BTreeMap<AstNodeId, String>,
+) {
+    let Some(at) = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+    else {
+        return;
+    };
+    match &at.kind {
+        AstNodeKind::Block(children) | AstNodeKind::SwitchCase { body: children, .. } => {
+            for child in children {
+                collect_hoist_candidates(builder, *child, declarations);
+            }
+        }
+        AstNodeKind::LocalVariableDeclaration(local) => {
+            for declarator in &local.declarators {
+                if declarator.name != UNNAMED_LOCAL {
+                    declarations.insert(node, declarator.name.clone());
+                }
+            }
+        }
+        AstNodeKind::If {
+            then, else_branch, ..
+        } => {
+            collect_hoist_candidates(builder, *then, declarations);
+            if let Some(other) = else_branch {
+                collect_hoist_candidates(builder, *other, declarations);
+            }
+        }
+        AstNodeKind::Loop(loop_) => {
+            collect_hoist_candidates(builder, loop_.body, declarations);
+        }
+        AstNodeKind::Try(try_) => {
+            collect_hoist_candidates(builder, try_.body, declarations);
+            for catch in &try_.catches {
+                if let Some(at) = usize::try_from(catch.0)
+                    .ok()
+                    .and_then(|at| builder.nodes.get(at))
+                    && let AstNodeKind::Catch(payload) = &at.kind
+                {
+                    collect_hoist_candidates(builder, payload.body, declarations);
+                }
+            }
+            if let Some(finally) = try_.finally {
+                collect_hoist_candidates(builder, finally, declarations);
+            }
+        }
+        AstNodeKind::Synchronized { body, .. } => {
+            collect_hoist_candidates(builder, *body, declarations);
+        }
+        AstNodeKind::Labeled { statement, .. } => {
+            collect_hoist_candidates(builder, *statement, declarations);
+        }
+        AstNodeKind::Switch { cases, .. } => {
+            for case in cases {
+                collect_hoist_candidates(builder, *case, declarations);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `name` is read anywhere in `root` except under `exclude`. A use that
+/// stays inside the statement hiding the declaration is already in scope; only
+/// one the statement cannot reach makes the declaration escape its block.
+fn name_read_beyond(builder: &Builder, root: AstNodeId, exclude: AstNodeId, name: &str) -> bool {
+    let mut stack = vec![root];
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if id == exclude || !seen.insert(id.0) {
+            continue;
+        }
+        let Some(at) = usize::try_from(id.0)
+            .ok()
+            .and_then(|at| builder.nodes.get(at))
+        else {
+            continue;
+        };
+        if let AstNodeKind::Name(payload) = &at.kind
+            && payload.name == name
+        {
+            return true;
+        }
+        stack.extend(referenced_children(&at.kind));
+    }
+    false
+}
+
+/// Splices a hoisted declaration's bare `T name;` node out of the original,
+/// unnamed or unsettled types excluded (nothing legal to print exists then).
+fn bare_declaration(builder: &mut Builder, node: AstNodeId, name: &str) -> Option<AstNodeId> {
+    let at = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))?;
+    let AstNodeKind::LocalVariableDeclaration(local) = &at.kind else {
+        return None;
+    };
+    let status = at.header.status;
+    if matches!(
+        builder
+            .nodes
+            .get(usize::try_from(local.declared_type.0).ok()?)
+            .map(|slot| &slot.kind),
+        Some(AstNodeKind::UnknownType) | None
+    ) {
+        return None;
+    }
+    let declared_type = local.declared_type;
+    Some(builder.push(
+        AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
+            declared_type,
+            declarators: vec![VariableDeclarator {
+                name: name.to_string(),
+                initializer: None,
+            }],
+        }),
+        status,
+        AstProvenance::synthetic(),
+    ))
+}
+
+/// Rewrites a hoisted declaration node into a plain `name = value;` statement.
+fn convert_to_assignment(builder: &mut Builder, node: AstNodeId, name: &str) {
+    let Some(at) = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+    else {
+        return;
+    };
+    let AstNodeKind::LocalVariableDeclaration(local) = &at.kind else {
+        return;
+    };
+    let Some(first) = local
+        .declarators
+        .iter()
+        .find(|d| d.name == name && d.initializer.is_some())
+    else {
+        return;
+    };
+    let Some(value) = first.initializer else {
+        return;
+    };
+    let status = at.header.status;
+    let target = builder.push(
+        AstNodeKind::Name(NamePayload {
+            name: name.to_string(),
+            symbol: None,
+        }),
+        status,
+        AstProvenance::synthetic(),
+    );
+    let assign = builder.push(
+        AstNodeKind::Assignment {
+            target,
+            operator: "=".to_string(),
+            value,
+        },
+        status,
+        AstProvenance::synthetic(),
+    );
+    replace_kind(builder, node, AstNodeKind::ExpressionStatement(assign));
+}
+
+/// Swaps the kind of an arena slot, keeping its identity.
+fn replace_kind(builder: &mut Builder, node: AstNodeId, kind: AstNodeKind) {
+    if let Some(at) = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get_mut(at))
+    {
+        at.kind = kind;
+    }
 }
 
 /// Grafts a synthetic `lambda$*` method body as an [`AstNodeKind::Lambda`] node.

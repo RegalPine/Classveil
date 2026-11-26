@@ -1206,11 +1206,7 @@ impl<'a> Generator<'a> {
                             | AstNodeKind::InstanceOf { .. }
                     )
                 });
-                let o = if needs_parens {
-                    format!("({o})")
-                } else {
-                    o
-                };
+                let o = if needs_parens { format!("({o})") } else { o };
                 format!("({}) {o}", self.render_type_inline(*target))
             }
             AstNodeKind::InstanceOf {
@@ -1265,7 +1261,10 @@ impl<'a> Generator<'a> {
                 | AstNodeKind::InstanceOf { .. }
                 | AstNodeKind::Conditional { .. }
         );
-        if child_may_need_parens && precedence(parent_operator) > 0 && !is_strongly_bound(&node.kind) {
+        if child_may_need_parens
+            && precedence(parent_operator) > 0
+            && !is_strongly_bound(&node.kind)
+        {
             let child_precedence = match &node.kind {
                 AstNodeKind::Binary { operator, .. } => precedence(operator),
                 AstNodeKind::InstanceOf { .. } => precedence("instanceof"),

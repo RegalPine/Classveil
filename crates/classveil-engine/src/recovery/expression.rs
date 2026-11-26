@@ -2608,6 +2608,16 @@ fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) ->
             // nothing (`return failures >= threshold;` tests the merge of the
             // conditional assignments to `threshold`).
             IrOperation::Phi { .. } if is_local_merge(ssa, id) => {}
+            // `checkcast`/`instanceof` observe a type and allocate nothing; the
+            // only hazard a repeat carries is a trap on a value the chain is
+            // already reading (JVMS 6.5), so the walk steps through the node
+            // and proves its input instead (`a instanceof Point && ((Point) a)
+            // .x == 0` folds both tests, cast included).
+            IrOperation::Algebraic {
+                opcode: 0xc0 | 0xc1,
+                inputs,
+                ..
+            } => stack.extend(inputs.iter().map(|value| value.0)),
             _ => return false,
         }
     }
@@ -5743,11 +5753,7 @@ impl<'a> Resolver<'a> {
                 let stored = *stored;
                 let ordinal = self.next_ordinal(value);
                 let value_child = if access.descriptor == "Z" {
-                    match self
-                        .ssa
-                        .value(ValueId(stored))
-                        .map(|v| &v.operation)
-                    {
+                    match self.ssa.value(ValueId(stored)).map(|v| &v.operation) {
                         Some(IrOperation::Constant(IrConstant::Int(0))) => {
                             Child::Added(AddedSpec::BoolLiteral {
                                 ordinal: self.next_ordinal(value),
@@ -5787,11 +5793,7 @@ impl<'a> Resolver<'a> {
                 let stored = *stored;
                 let ordinal = self.next_ordinal(value);
                 let value_child = if access.descriptor == "Z" {
-                    match self
-                        .ssa
-                        .value(ValueId(stored))
-                        .map(|v| &v.operation)
-                    {
+                    match self.ssa.value(ValueId(stored)).map(|v| &v.operation) {
                         Some(IrOperation::Constant(IrConstant::Int(0))) => {
                             Child::Added(AddedSpec::BoolLiteral {
                                 ordinal: self.next_ordinal(value),
@@ -6009,8 +6011,7 @@ impl<'a> Resolver<'a> {
                 None => JavaTypeRef::unknown(),
             };
             let bool_positions = bool_arg_indices(&site.descriptor);
-            let mut arguments: Vec<Child> =
-                ids[1..].iter().copied().map(Child::Ssa).collect();
+            let mut arguments: Vec<Child> = ids[1..].iter().copied().map(Child::Ssa).collect();
             for &pos in &bool_positions {
                 let id = match arguments.get(pos) {
                     Some(Child::Ssa(id)) => *id,
@@ -6031,7 +6032,10 @@ impl<'a> Resolver<'a> {
                 };
                 let already_cast = matches!(
                     self.ssa.value(ValueId(id)).map(|v| &v.operation),
-                    Some(IrOperation::Algebraic { opcode: 0x91 | 0x93, .. })
+                    Some(IrOperation::Algebraic {
+                        opcode: 0x91 | 0x93,
+                        ..
+                    })
                 );
                 if already_cast {
                     continue;
@@ -6111,7 +6115,10 @@ impl<'a> Resolver<'a> {
             // whose recovery would emit a cast on its own.
             let already_cast = matches!(
                 self.ssa.value(ValueId(id)).map(|v| &v.operation),
-                Some(IrOperation::Algebraic { opcode: 0x91 | 0x93, .. })
+                Some(IrOperation::Algebraic {
+                    opcode: 0x91 | 0x93,
+                    ..
+                })
             );
             if already_cast {
                 continue;

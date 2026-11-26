@@ -363,8 +363,8 @@ impl JavaTypeKind {
     pub fn display_name(&self) -> Option<String> {
         match self {
             Self::Primitive(primitive) => Some(primitive.name().to_string()),
-            Self::Class(class) => Some(class.simple_name.clone()),
-            Self::Interface(interface) => Some(interface.simple_name.clone()),
+            Self::Class(class) => Some(class.simple_name.replace('$', ".")),
+            Self::Interface(interface) => Some(interface.simple_name.replace('$', ".")),
             Self::Array(array) => {
                 let component = array.component_type.display_name.as_deref()?;
                 Some(format!(
