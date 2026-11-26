@@ -3051,11 +3051,27 @@ fn graft_lambda(
     index: &BodyIndex<'_>,
 ) -> AstNodeId {
     let num_captures = invocation.arguments.len();
+    // The site's operands are the captured values, and they fill the synthetic
+    // method's slots from 0 upward. An *instance* synthetic method - what javac
+    // emits for a lambda that reads `this` from within an instance method -
+    // already keeps the enclosing instance in slot 0, so its site passes that
+    // first capture as the receiver and it consumes no declared parameter.
+    // Counting it as a capture ate a real formal: `id -> new Foo(id, cfg)`
+    // compiles to `lambda$getBreaker$0(String)` behind a site capturing `this`,
+    // and the graft printed `() -> { ... id ... }` - a body reading a name its
+    // own header never declared, which also stops the SAM signature matching
+    // (§14.5, JVMS 4.7.3).
+    let receiver_slots = usize::from(
+        !synthetic
+            .modifiers
+            .contains(crate::recovery::model::JavaModifier::Static),
+    );
+    let captured_formals = num_captures.saturating_sub(receiver_slots);
     // Lambda formals = synthetic parameters beyond the captured ones.
     let parameters: Vec<String> = synthetic
         .parameters
         .iter()
-        .skip(num_captures)
+        .skip(captured_formals)
         .map(|p| p.name.clone().unwrap_or_else(|| "_".to_string()))
         .collect();
     // Build the body from the synthetic method's entry block.
