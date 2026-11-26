@@ -3531,6 +3531,24 @@ fn is_droppable(operation: &IrOperation) -> bool {
     }
 }
 
+/// The Java primitive a `newarray` `atype` operand names (JVMS 6.5).
+///
+/// This is the one place the element width survives: the verification type the
+/// rest of the pipeline carries folds boolean/byte/char/short into `Integer`
+/// (JRX-M2-005 §3.2), so without the operand every primitive array but
+/// `int`/`long`/`float`/`double` would be spelled `int[]`.
+fn primitive_of_atype(atype: u8) -> PrimitiveType {
+    match atype {
+        4 => PrimitiveType::Boolean,
+        5 => PrimitiveType::Char,
+        6 => PrimitiveType::Float,
+        7 => PrimitiveType::Double,
+        8 => PrimitiveType::Byte,
+        9 => PrimitiveType::Short,
+        _ => PrimitiveType::Int,
+    }
+}
+
 /// Positions of boolean (`Z`) parameters in a JVM method descriptor.
 /// The verifier folds boolean into int (JVMS 2.3.6), so the recovery needs
 /// the original descriptor to emit `true`/`false` instead of `1`/`0`.
@@ -5883,7 +5901,27 @@ impl<'a> Resolver<'a> {
                     target: Some(Child::Ssa(array)),
                 })
             }
-            ArrayOpKind::NewPrimitive { element } | ArrayOpKind::NewReference { element } => {
+            ArrayOpKind::NewPrimitive { atype, .. } => {
+                let Some(size) = ids.first().copied() else {
+                    return self.residual(
+                        operands(),
+                        UncertaintyReason::ConflictingEvidence,
+                        format!("array creation v{value} has no count operand"),
+                        codes::RCV_EXPR_001,
+                    );
+                };
+                // The element type comes from the `atype` operand, not from the
+                // verification type: the latter folds boolean/byte/char/short
+                // into `Integer`, so `new byte[16]` would print `new int[16]`
+                // and then refuse to assign to the `byte[]` it feeds (§8.6).
+                let component = self.primitive_ref(primitive_of_atype(atype));
+                let created = self.array_ref(component, 1);
+                Plan::node(Spec::NewArray {
+                    created,
+                    dimensions: vec![Child::Ssa(size)],
+                })
+            }
+            ArrayOpKind::NewReference { element } => {
                 let Some(size) = ids.first().copied() else {
                     return self.residual(
                         operands(),

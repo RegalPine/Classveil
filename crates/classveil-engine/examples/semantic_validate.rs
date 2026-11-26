@@ -4,6 +4,10 @@
 //! Usage: semantic_validate <path-to-class-file>
 //! Prints one of: Passed / Failed / Incomplete / Unsupported / Skipped /
 //! ParseRejected. On ParseRejected the parse error goes to stderr.
+//!
+//! A class-level status alone does not say *which* method was rejected, and a
+//! rejected body is what makes the decompiler emit a bodyless prototype, so
+//! every method that did not pass also lists its diagnostics.
 
 use classveil_engine::classfile::{ClassParser, ParseOptions};
 use classveil_engine::semantic::validation::{
@@ -32,4 +36,16 @@ fn main() {
         ValidationStatus::Skipped => "Skipped",
     };
     println!("{name}");
+    for method in &report.methods {
+        if method.status == ValidationStatus::Passed {
+            continue;
+        }
+        println!("  {} -> {:?}", method.method_name, method.status);
+        for diagnostic in &method.diagnostics {
+            println!(
+                "    {:?} @{:?}: {}",
+                diagnostic.code, diagnostic.code_offset, diagnostic.message
+            );
+        }
+    }
 }

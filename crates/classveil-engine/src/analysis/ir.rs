@@ -91,6 +91,15 @@ pub enum ArrayOpKind {
     NewPrimitive {
         /// Primitive array element type.
         element: VerificationType,
+        /// The `atype` operand (JVMS 6.5 `newarray`): 4 boolean, 5 char,
+        /// 6 float, 7 double, 8 byte, 9 short, 10 int.
+        ///
+        /// `element` is a *verification* type, where boolean/byte/char/short
+        /// all collapse to `Integer` (JRX-M2-005 §3.2) - correct for the
+        /// verifier, but it cannot spell `new byte[n]`, which prints `int`
+        /// and then fails to assign. The operand is the only exact evidence
+        /// of the width the source wrote, so it travels with the node.
+        atype: u8,
     },
     /// `anewarray` reference creation.
     NewReference {

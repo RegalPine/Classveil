@@ -1156,7 +1156,7 @@ pub fn assemble_declarations(class_file: &ClassFile) -> DeclarationFacts {
             Some(register_kind(
                 &mut type_table,
                 &context,
-                reference_class(name),
+                reference_class(&context, name),
                 TypeOrigin::ClassDescriptor,
             ))
         }
@@ -1170,7 +1170,7 @@ pub fn assemble_declarations(class_file: &ClassFile) -> DeclarationFacts {
             register_kind(
                 &mut type_table,
                 &context,
-                reference_class(name),
+                reference_class(&context, name),
                 TypeOrigin::ClassDescriptor,
             )
         })
@@ -1412,7 +1412,7 @@ fn method_semantic(
                     register_kind(
                         type_table,
                         context,
-                        reference_class(internal),
+                        reference_class(context, internal),
                         TypeOrigin::ClassDescriptor,
                     )
                 })
@@ -1784,7 +1784,7 @@ fn reference_type_ref(
                 Ok(field) if name.starts_with('[') => {
                     descriptor_kind(&field, type_table, context, origin)
                 }
-                _ => reference_class(name),
+                _ => reference_class(context, name),
             };
             register_kind(type_table, context, kind, origin)
         }
@@ -1826,7 +1826,7 @@ fn descriptor_kind(
 ) -> JavaTypeKind {
     match field {
         FieldType::Base(base) => JavaTypeKind::Primitive(primitive_for_base(*base)),
-        FieldType::Object(name) => reference_class(name),
+        FieldType::Object(name) => reference_class(context, name),
         FieldType::Array(_) => {
             // M1's `array_dimensions` is the dimension count of record.
             // Counting a leading `dimensions = 1` and then adding one per
@@ -1907,9 +1907,34 @@ pub fn register_kind(
 /// A descriptor does not tell class from interface, so every reference
 /// becomes a `Class` entity; the distinction is recovered only where the
 /// class file itself states it (the class being assembled here).
-pub fn reference_class(internal_name: &str) -> JavaTypeKind {
+///
+/// `context` is the class being recovered, and it decides how a member type is
+/// spelled. A type the source can name directly - the class itself, its own
+/// members and any class enclosing it - keeps the short form, because writing
+/// `TruthTypeShapes.State current()` where the source wrote `State current()`
+/// is noise. A member of an unrelated class is *not* in scope: the bare inner
+/// name resolves to nothing and no member import is emitted for it either, so
+/// `ListenConfigRequest$ListenEntry` has to keep its outer chain (§4.4,
+/// JLS 6.5.5). javac's local and anonymous encodings (`Outer$1`) keep their
+/// `$`: no source ever wrote them, and a dotted guess would be a lie.
+pub fn reference_class(context: &str, internal_name: &str) -> JavaTypeKind {
     let binary = binary_name_of(internal_name);
-    let (package_name, simple_name) = split_binary_name(&binary);
+    let (package_name, innermost) = split_binary_name(&binary);
+    let tail = binary.rsplit('.').next().unwrap_or(&binary);
+    let own_binary = binary_name_of(context);
+    let own = own_binary.rsplit('.').next().unwrap_or(&own_binary);
+    let in_scope = tail == own
+        || tail
+            .strip_prefix(own)
+            .is_some_and(|rest| rest.starts_with('$'))
+        || own
+            .strip_prefix(tail)
+            .is_some_and(|rest| rest.starts_with('$'));
+    let simple_name = if in_scope {
+        innermost
+    } else {
+        source_type_name(tail)
+    };
     JavaTypeKind::Class(JavaClassType {
         binary_name: binary,
         package_name,
@@ -1926,7 +1951,12 @@ pub fn register_internal_name(
     internal_name: &str,
     origin: TypeOrigin,
 ) -> JavaTypeRef {
-    register_kind(type_table, context, reference_class(internal_name), origin)
+    register_kind(
+        type_table,
+        context,
+        reference_class(context, internal_name),
+        origin,
+    )
 }
 
 /// Registers one CP `CONSTANT_Class` name for use as a `checkcast`/`instanceof`
@@ -1943,7 +1973,7 @@ pub fn register_class_or_array_ref(
         Ok(field) if internal_name.starts_with('[') => {
             descriptor_kind(&field, type_table, context, origin)
         }
-        _ => reference_class(internal_name),
+        _ => reference_class(context, internal_name),
     };
     register_kind(type_table, context, kind, origin)
 }

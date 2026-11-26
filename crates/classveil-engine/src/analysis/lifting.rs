@@ -1115,10 +1115,19 @@ impl Lifter<'_> {
                 Step::Emit(vec![id])
             }
             0xbc | 0xbd => {
-                let element = if opcode == 0xbc {
-                    let InstructionOperands::NewArray(atype) = instruction.operands else {
+                // The `atype` operand is the only exact record of the primitive
+                // width the source wrote: the verification element type below
+                // collapses boolean/byte/char/short to `Integer`, so a
+                // `newarray` of bytes would otherwise reach the source stage as
+                // an `int` array (JVMS 6.5, JRX-M2-005 §3.2).
+                let atype = match instruction.operands {
+                    InstructionOperands::NewArray(atype) => atype,
+                    _ if opcode == 0xbc => {
                         return Step::Unsupported("newarray operand missing".into());
-                    };
+                    }
+                    _ => 0,
+                };
+                let element = if opcode == 0xbc {
                     primitive_array_element(atype)
                 } else {
                     let InstructionOperands::Type(index) = instruction.operands else {
@@ -1143,7 +1152,7 @@ impl Lifter<'_> {
                     Err(reason) => return Step::Unsupported(reason),
                 };
                 let kind = if opcode == 0xbc {
-                    ArrayOpKind::NewPrimitive { element }
+                    ArrayOpKind::NewPrimitive { element, atype }
                 } else {
                     ArrayOpKind::NewReference { element }
                 };
