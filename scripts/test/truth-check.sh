@@ -36,6 +36,9 @@
 # still reports `arg<N>` means the LocalVariableTable lookup regressed.
 #
 # javac is a test-environment tool only, never a Classveil runtime dependency.
+#
+# The run needs a writable `target/` inside this repository, so two concurrent
+# runs collide (they share `target/truth-check`): run one at a time.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -73,31 +76,49 @@ if [ -z "$PID" ]; then
     echo "project create returned no id" >&2
     exit 1
 fi
-ARTIFACTS=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
+# `decompile` returns as soon as the task reaches a terminal status, while the
+# result record is published by a step of its own. On a loaded machine that row
+# can still be absent in the first read, which used to end this script with a
+# traceback on `result.artifact_ids` - a yardstick that fails because it asked
+# too early is not measuring the engine. The artifact list keyed by the task is
+# the same data, it also carries each file's display name (so no second lookup
+# per artifact), and it is re-read until it answers.
+DECOMPILE=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
         decompile "$KIND" --project "$PID" "$TARGET" 2>/dev/null \
-      | grep -vE "$FILTER" \
-      | python3 -c "import sys,json;print(' '.join(json.load(sys.stdin)['data']['result']['artifact_ids']))")
-if [ -z "$ARTIFACTS" ]; then
-    echo "decompile of $TARGET produced no artifacts" >&2
+      | grep -vE "$FILTER")
+TASK=$(printf '%s' "$DECOMPILE" \
+      | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['task']['id'])" 2>/dev/null)
+if [ -z "$TASK" ]; then
+    echo "decompile of $TARGET reported no task" >&2
     exit 1
 fi
+LISTED=""
+for _ in 1 2 3 4 5; do
+    LISTED=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
+            artifact list --task "$TASK" 2>/dev/null | grep -vE "$FILTER" \
+          | python3 -c "import sys,json;[print(i['id']+'\t'+i['display_name']) for i in json.load(sys.stdin)['data']['items']]" 2>/dev/null)
+    if [ -n "$LISTED" ]; then break; fi
+    sleep 1
+done
+if [ -z "$LISTED" ]; then
+    echo "task $TASK published no artifacts" >&2
+    exit 1
+fi
+EXPECTED=$(printf '%s\n' "$LISTED" | wc -l | tr -d ' ')
 
 FAILED=""
-for A in $ARTIFACTS; do
-    NAME=$(cargo run -q -p classveil-cli -- --home "$HOME_DIR" --output json \
-            artifact show "$A" 2>/dev/null | grep -vE "$FILTER" \
-            | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['display_name'])" 2>/dev/null)
-    [ -n "$NAME" ] || { FAILED="$FAILED $A(unresolved display name)"; continue; }
+while IFS=$'\t' read -r A NAME; do
+    [ -n "$A" ] || continue
     case "$NAME" in *.java);; *) NAME="$NAME.java";; esac
     if ! cargo run -q -p classveil-cli -- --home "$HOME_DIR" artifact export "$A" \
             --output-file "$OUT/$NAME" >/dev/null 2>&1; then
         FAILED="$FAILED $A($NAME)"
     fi
-done
+done <<< "$LISTED"
 
 echo "target:    $TARGET ($KIND)"
 echo "sources:   $SRC_ROOT"
-echo "exported:  $(find "$OUT" -name '*.java' | wc -l | tr -d ' ')/$(echo "$ARTIFACTS" | wc -w | tr -d ' ') artifacts"
+echo "exported:  $(find "$OUT" -name '*.java' | wc -l | tr -d ' ')/$EXPECTED artifacts"
 if [ -n "$FAILED" ]; then
     echo "export failed for:$FAILED"
 fi
