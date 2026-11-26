@@ -1066,7 +1066,7 @@ impl<'a> Generator<'a> {
                 is_super,
             } => {
                 let qualifier = receiver
-                    .map(|r| self.render_expression(r))
+                    .map(|r| self.render_postfix_receiver(r))
                     .unwrap_or_else(|| {
                         if *is_super {
                             "super".to_string()
@@ -1105,11 +1105,11 @@ impl<'a> Generator<'a> {
                     // An empty name is a chained `super(...)` / `this(...)`: no
                     // member selector, so no dot between receiver and parens.
                     Some(receiver) if invocation.name.is_empty() => {
-                        format!("{}({joined})", self.render_expression(receiver))
+                        format!("{}({joined})", self.render_postfix_receiver(receiver))
                     }
                     Some(receiver) => format!(
                         "{}.{}({joined})",
-                        self.render_expression(receiver),
+                        self.render_postfix_receiver(receiver),
                         invocation.name
                     ),
                     None => {
@@ -1169,7 +1169,7 @@ impl<'a> Generator<'a> {
                 prefix,
                 operand,
             } => {
-                let o = self.render_expression(*operand);
+                let o = self.render_operand(*operand, operator, true);
                 if *prefix {
                     format!("{operator}{o}")
                 } else {
@@ -1196,11 +1196,22 @@ impl<'a> Generator<'a> {
                 format!("{c} ? {t} : {e}")
             }
             AstNodeKind::Cast { target, operand } => {
-                format!(
-                    "({}) {}",
-                    self.render_type_inline(*target),
-                    self.render_expression(*operand)
-                )
+                let o = self.render_expression(*operand);
+                let needs_parens = self.ast.node(*operand).is_some_and(|node| {
+                    matches!(
+                        node.kind,
+                        AstNodeKind::Binary { .. }
+                            | AstNodeKind::Conditional { .. }
+                            | AstNodeKind::Assignment { .. }
+                            | AstNodeKind::InstanceOf { .. }
+                    )
+                });
+                let o = if needs_parens {
+                    format!("({o})")
+                } else {
+                    o
+                };
+                format!("({}) {o}", self.render_type_inline(*target))
             }
             AstNodeKind::InstanceOf {
                 operand, tested, ..
@@ -1245,10 +1256,20 @@ impl<'a> Generator<'a> {
         let Some(node) = self.ast.node(id) else {
             return rendered;
         };
-        let child_is_binary = matches!(node.kind, AstNodeKind::Binary { .. });
-        if child_is_binary && precedence(parent_operator) > 0 && !is_strongly_bound(&node.kind) {
+        // `instanceof` binds looser than `!`, so `!x instanceof Y` means
+        // `(!x) instanceof Y` in Java; the engine's intent is `!(x instanceof Y)`
+        // and the operand check must cover it (§10.3, JLS 15.15.4).
+        let child_may_need_parens = matches!(
+            node.kind,
+            AstNodeKind::Binary { .. }
+                | AstNodeKind::InstanceOf { .. }
+                | AstNodeKind::Conditional { .. }
+        );
+        if child_may_need_parens && precedence(parent_operator) > 0 && !is_strongly_bound(&node.kind) {
             let child_precedence = match &node.kind {
                 AstNodeKind::Binary { operator, .. } => precedence(operator),
+                AstNodeKind::InstanceOf { .. } => precedence("instanceof"),
+                AstNodeKind::Conditional { .. } => 0,
                 _ => 0,
             };
             let parent_precedence = precedence(parent_operator);
@@ -1259,6 +1280,32 @@ impl<'a> Generator<'a> {
             }
         }
         rendered
+    }
+
+    /// Renders one receiver for a postfix selector (`.method()` / `.field`).
+    /// JLS 15.20: a primary followed by a selector needs no parentheses,
+    /// but a cast, unary, binary, conditional or instanceof expression has
+    /// lower precedence than `.` and must be wrapped so that
+    /// `((Type) expr).method()` is not parsed as `(Type) expr.method()`
+    /// (§10.3, JLS 15.15–15.16).
+    fn render_postfix_receiver(&mut self, id: AstNodeId) -> String {
+        let rendered = self.render_expression(id);
+        let needs_parens = self.ast.node(id).is_some_and(|node| {
+            matches!(
+                node.kind,
+                AstNodeKind::Cast { .. }
+                    | AstNodeKind::Unary { .. }
+                    | AstNodeKind::Binary { .. }
+                    | AstNodeKind::Conditional { .. }
+                    | AstNodeKind::InstanceOf { .. }
+                    | AstNodeKind::Assignment { .. }
+            )
+        });
+        if needs_parens {
+            format!("({rendered})")
+        } else {
+            rendered
+        }
     }
 
     fn render_node(&mut self, id: AstNodeId) {

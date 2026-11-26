@@ -332,6 +332,16 @@ impl MethodSemanticInput {
         fact.class_name.as_deref()
     }
 
+    /// The target type of a `checkcast` at one offset, when the decode
+    /// carries it (JRX-M4-003 §9.4).
+    pub fn checkcast_type(&self, offset: u32) -> Option<&str> {
+        let fact = self.instruction_at(offset)?;
+        if fact.opcode != 0xc0 {
+            return None;
+        }
+        fact.class_name.as_deref()
+    }
+
     /// The single bootstrap fact of one dynamic call site, when the call
     /// site resolves to exactly one interpretation.
     pub fn dynamic_site(&self, name: &str, descriptor: &str) -> Option<&DynamicSiteFact> {
@@ -1917,6 +1927,25 @@ pub fn register_internal_name(
     origin: TypeOrigin,
 ) -> JavaTypeRef {
     register_kind(type_table, context, reference_class(internal_name), origin)
+}
+
+/// Registers one CP `CONSTANT_Class` name for use as a `checkcast`/`instanceof`
+/// target, handling both ordinary class names and array descriptors (`[B`,
+/// `[[I`, `[Ljava/lang/String;` etc.) as the Java source would spell them
+/// (JVMS 4.4.8, §10.3).
+pub fn register_class_or_array_ref(
+    type_table: &mut JavaTypeTable,
+    context: &str,
+    internal_name: &str,
+    origin: TypeOrigin,
+) -> JavaTypeRef {
+    let kind = match parse_field_descriptor(internal_name) {
+        Ok(field) if internal_name.starts_with('[') => {
+            descriptor_kind(&field, type_table, context, origin)
+        }
+        _ => reference_class(internal_name),
+    };
+    register_kind(type_table, context, kind, origin)
 }
 
 /// Maps M3 type conclusions onto model references.

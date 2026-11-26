@@ -562,13 +562,35 @@ impl Lifter<'_> {
         if (0x57..=0x5f).contains(&opcode) {
             return lift_stack_algebra(opcode, stack);
         }
-        // checkcast keeps the producer value (alias).
+        // checkcast produces a new SSA value so that the recovery can
+        // emit `(Type) expr` explicitly (§9.4, JRX-M4-003 §9.3): keeping the
+        // alias prevented field accesses from distinguishing `that` from `o`.
         if opcode == 0xc0 {
-            if !matches!(stack.last(), Some(top) if top.ty.is_reference() || top.ty == VerificationType::Top)
-            {
+            let Some(top) = stack.pop() else {
+                return Step::Unsupported("checkcast with empty stack".into());
+            };
+            if !top.ty.is_reference() && top.ty != VerificationType::Top {
                 return Step::Unsupported("checkcast on a non-reference".into());
             }
-            return Step::Emit(Vec::new());
+            let InstructionOperands::Type(index) = instruction.operands else {
+                return Step::Unsupported("checkcast operand missing".into());
+            };
+            let Some(name) = class_name_at(self.pool, index) else {
+                return Step::Unsupported("checkcast class unresolvable".into());
+            };
+            let target_ty = VerificationType::object(name);
+            let id = self.new_value(
+                IrOperation::Algebraic {
+                    opcode: 0xc0,
+                    mnemonic: instruction.mnemonic,
+                    inputs: vec![top.id],
+                    outputs: vec![],
+                },
+                Some(target_ty.clone()),
+                source,
+            );
+            stack.push(Tracked { id, ty: target_ty });
+            return Step::Emit(vec![id]);
         }
         // Remaining fixed-effect operations.
         match resolve_fixed(opcode) {

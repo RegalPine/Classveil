@@ -907,12 +907,15 @@ struct OpSite {
 /// Slot access facts the declaration decision needs (§9.3, §9.4).
 #[derive(Debug, Default)]
 struct SlotFacts {
-    /// Blocks that read or write the slot.
-    accesses: BTreeMap<u16, BTreeSet<BasicBlockId>>,
-    /// How many distinct store sites write the slot.
-    store_sites: BTreeMap<u16, usize>,
-    /// First store in walk order: (block, stored value, offset).
-    first_store: BTreeMap<u16, (BasicBlockId, u32, u32)>,
+    /// Blocks that read or write the slot, with the offset of each access: a
+    /// slot carries several lifetimes, so which access belongs to which one
+    /// is decided by where it sits (§9.3).
+    accesses: BTreeMap<u16, BTreeSet<(u32, BasicBlockId)>>,
+    /// Every store of the slot in offset order: (offset, block, stored value).
+    /// Kept as a list rather than as one "first store" because javac reuses a
+    /// slot: the write that declares something is the first write of the
+    /// lifetime a store sits in, not the first write of the slot (§9.3).
+    stores: BTreeMap<u16, Vec<(u32, BasicBlockId, u32)>>,
     /// SSA values a real local store writes. Such a value already has a
     /// variable binding (the assignment names it), so §9.6 must not also mint a
     /// synthetic temporary for it — that duplicates the expression under an
@@ -1613,8 +1616,7 @@ impl<'a> StatementRun<'a> {
     }
 }
 
-/// Whether a `LocalVariableTable` range beginning at `start` identifies the
-/// store at `store` as the variable's declaration.
+/// How far before its `LocalVariableTable` range a defining store may sit.
 ///
 /// javac opens the range at the instruction *after* the store that brings the
 /// variable into scope, so strict equality against the store offset never
@@ -1624,8 +1626,12 @@ impl<'a> StatementRun<'a> {
 /// 6.25). This is the same slack `MethodSemanticInput::debug_name_for_store`
 /// grants when it names the assignment target, so the declaration and the
 /// reference cannot disagree.
+const DEBUG_RANGE_WINDOW: u32 = 4;
+
+/// Whether a `LocalVariableTable` range beginning at `start` identifies the
+/// store at `store` as the variable's declaration.
 fn debug_range_starts_at_store(start: u32, store: u32) -> bool {
-    start == store || (start > store && start - store <= 4)
+    start == store || (start > store && start - store <= DEBUG_RANGE_WINDOW)
 }
 
 /// Computes the slot access facts of §9.3 over the whole method.
@@ -1644,38 +1650,28 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
             };
             match &producer.operation {
                 IrOperation::LocalStore { index, value } => {
-                    facts.accesses.entry(*index).or_default().insert(block.id);
-                    *facts.store_sites.entry(*index).or_default() += 1;
-                    facts.stored_values.insert(value.0);
                     let offset = producer.source.bytecode_offset;
-                    let first = facts
-                        .first_store
-                        .entry(*index)
-                        .or_insert((block.id, value.0, offset));
-                    // Walk order is the SSA block order, which is offset
-                    // order; the earliest block wins deterministically.
-                    if first.2 > offset {
-                        *first = (block.id, value.0, offset);
-                    }
+                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
+                    facts.stores.entry(*index).or_default().push((offset, block.id, value.0));
+                    facts.stored_values.insert(value.0);
                 }
                 IrOperation::LocalLoad { index } => {
-                    facts.accesses.entry(*index).or_default().insert(block.id);
+                    let offset = producer.source.bytecode_offset;
+                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
                 }
                 IrOperation::Increment { index, current, .. } => {
-                    facts.accesses.entry(*index).or_default().insert(block.id);
-                    *facts.store_sites.entry(*index).or_default() += 1;
                     let offset = producer.source.bytecode_offset;
-                    let first = facts
-                        .first_store
-                        .entry(*index)
-                        .or_insert((block.id, current.0, offset));
-                    if first.2 > offset {
-                        *first = (block.id, current.0, offset);
-                    }
+                    facts.accesses.entry(*index).or_default().insert((offset, block.id));
+                    facts.stores.entry(*index).or_default().push((offset, block.id, current.0));
                 }
                 _ => {}
             }
         }
+    }
+    // Walk order is the SSA block order, which is offset order; sorting keeps
+    // the "first store of a lifetime" query independent of it.
+    for stores in facts.stores.values_mut() {
+        stores.sort_by_key(|(offset, block, _)| (*offset, block.0));
     }
     facts
 }
@@ -2388,8 +2384,16 @@ struct CandidateInfo<'b> {
 
 impl StatementRun<'_> {
     /// §9.3 and §9.4, in the order the evidence is trusted: a debug range
-    /// start is direct metadata, the first write of a slot is structural
+    /// start is direct metadata, the first write of a lifetime is structural
     /// inference, and an SSA merge is never a declaration (§9.5).
+    ///
+    /// A slot is not a variable. `javac` writes several source variables to
+    /// one slot one after another, and the debug rows record that as separate
+    /// ranges (JVMS 4.7.13 lists live ranges, not identities). Asking "is this
+    /// the first write of the slot" therefore made every variable after the
+    /// first an assignment to a name no statement had ever declared, and the
+    /// `LocalVariableTable` evidence for the later ones - which is exactly the
+    /// evidence that says a new lifetime starts here - was never consulted.
     fn declaration_plan(&self, site: &OpSite, slot: u16, node: &ExpressionNode) -> DeclarationPlan {
         let value = node.operands.get(1).cloned();
         if slot < self.parameter_slot_end {
@@ -2397,14 +2401,39 @@ impl StatementRun<'_> {
             // signature declares it, not this statement.
             return DeclarationPlan::NotADeclaration;
         }
-        let Some((first_block, first_value, first_offset)) =
-            self.facts.first_store.get(&slot).copied()
-        else {
+        // §9.3 direct evidence: the store opens a debug range, so this is
+        // where that variable begins - whatever the slot held earlier.
+        if let Some(start) = self.declared_range_at(slot, site.bytecode_offset) {
+            if self.store_is_merge(slot, site) {
+                return DeclarationPlan::CandidateOnly {
+                    placement: DeclarationPlacement::Deferred,
+                    reason: "the stored value is an SSA merge, and §9.5 forbids turning a merge \
+                             into a declaration"
+                        .to_string(),
+                };
+            }
+            return DeclarationPlan::WithStatement {
+                evidence: DeclarationEvidence::DebugRangeStart,
+                placement: self.placement_for(slot, start.saturating_sub(DEBUG_RANGE_WINDOW)),
+                variable: self.variable_id(slot, start),
+                value,
+            };
+        }
+        if self.lifetime_is_open(slot, site.bytecode_offset) {
+            // A range covers this write: the variable already exists, so this
+            // is an assignment inside its lifetime (§9.4).
+            return DeclarationPlan::NotADeclaration;
+        }
+        // Between two ranges - and in a slot no row mentions - the write
+        // belongs to a compiler temporary whose lifetime starts where the
+        // previous row stopped.
+        let bound = self.lifetime_bound(slot, site.bytecode_offset);
+        let Some((first_block, first_value, first_offset)) = self.first_store_at(slot, bound) else {
             return DeclarationPlan::NotADeclaration;
         };
         if first_offset != site.bytecode_offset || first_block != site.block {
-            // Not the first write of the slot: this is an assignment
-            // inside an already declared variable's lifetime (§9.4).
+            // Not the first write of the lifetime: this is an assignment
+            // inside an already declared variable's scope (§9.4).
             return DeclarationPlan::NotADeclaration;
         }
         let merged = matches!(
@@ -2419,49 +2448,6 @@ impl StatementRun<'_> {
                     .to_string(),
             };
         }
-        if self.options.preserve_debug_variables && self.has_debug_metadata {
-            // A slot can carry several ranges - javac reuses slots for distinct
-            // variables - so the row that matters is the one beginning at this
-            // store, not merely the first row mentioning the slot.
-            let rows = self
-                .request_input
-                .debug_variables
-                .iter()
-                .filter(|fact| fact.slot == slot)
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                // Debug metadata is direct evidence of where the
-                // variable begins: a write at the range start is the
-                // declaration, any other write is an assignment
-                // inside its lifetime (§9.3).
-                let declared_by = rows.iter().copied().find(|fact| {
-                    debug_range_starts_at_store(fact.start_offset, site.bytecode_offset)
-                });
-                if let Some(fact) = declared_by {
-                    // M4-F keys a variable's identity on the first range of its
-                    // (slot, name) group, so this reference has to be built the
-                    // same way. Minting it from the store offset names a variable
-                    // nobody declared, and the statement then degrades into a
-                    // synthetic temporary carrying a leaked `var:` id (§9.2,
-                    // ADR-037).
-                    let first_start = self
-                        .request_input
-                        .debug_variables
-                        .iter()
-                        .filter(|other| other.slot == slot && other.name == fact.name)
-                        .map(|other| other.start_offset)
-                        .min()
-                        .unwrap_or(fact.start_offset);
-                    return DeclarationPlan::WithStatement {
-                        evidence: DeclarationEvidence::DebugRangeStart,
-                        placement: self.placement_for(slot),
-                        variable: self.variable_id(slot, first_start),
-                        value,
-                    };
-                }
-                return DeclarationPlan::NotADeclaration;
-            }
-        }
         // §9.3 without metadata: the first write may stand for the
         // declaration only if every other access to the slot happens in a
         // block this one dominates; otherwise the declaration belongs
@@ -2474,7 +2460,7 @@ impl StatementRun<'_> {
                     .to_string(),
             };
         };
-        let accesses = self.facts.accesses.get(&slot).cloned().unwrap_or_default();
+        let accesses = self.access_blocks(slot, bound);
         let dominates = accesses
             .iter()
             .all(|access| dominance.dominators.dominates(site.block, *access));
@@ -2488,34 +2474,142 @@ impl StatementRun<'_> {
         }
         DeclarationPlan::WithStatement {
             evidence: DeclarationEvidence::FirstWriteInMethod,
-            placement: self.placement_for(slot),
+            placement: self.placement_for(slot, bound),
             variable: self.variable_id(slot, site.bytecode_offset),
             value,
         }
     }
 
+    /// The lifetime start the store at `offset` opens, when the debug metadata
+    /// says so (§9.3).
+    ///
+    /// `javac` starts a variable's range at the instruction after the store
+    /// that defines it, so the row to look for is the one beginning within one
+    /// instruction of the write. The identity is the first range of the
+    /// `(slot, name)` group, because that is how JRX-M4-007 groups the
+    /// fragments (ADR-037); a later range of the same group is the same
+    /// variable re-entering scope, and declaring it twice would not compile.
+    fn declared_range_at(&self, slot: u16, offset: u32) -> Option<u32> {
+        if !self.options.preserve_debug_variables || !self.has_debug_metadata {
+            return None;
+        }
+        let rows = self
+            .request_input
+            .debug_variables
+            .iter()
+            .filter(|fact| fact.slot == slot)
+            .collect::<Vec<_>>();
+        let fact = rows
+            .iter()
+            .copied()
+            .filter(|fact| debug_range_starts_at_store(fact.start_offset, offset))
+            .min_by_key(|fact| fact.start_offset)?;
+        let first_start = rows
+            .iter()
+            .filter(|other| other.name == fact.name)
+            .map(|other| other.start_offset)
+            .min()
+            .unwrap_or(fact.start_offset);
+        (first_start == fact.start_offset).then_some(first_start)
+    }
+
+    /// Whether a debug range is live at `offset`, meaning the slot already
+    /// holds a variable this write merely assigns to (§9.4).
+    fn lifetime_is_open(&self, slot: u16, offset: u32) -> bool {
+        if !self.options.preserve_debug_variables || !self.has_debug_metadata {
+            return false;
+        }
+        self.request_input.debug_name_for(slot, offset).is_some()
+    }
+
+    /// Where the lifetime containing `offset` begins, for the structural
+    /// reading of §9.3: after the last range the slot already gave up.
+    fn lifetime_bound(&self, slot: u16, offset: u32) -> u32 {
+        if !self.options.preserve_debug_variables || !self.has_debug_metadata {
+            return 0;
+        }
+        self.request_input
+            .debug_variables
+            .iter()
+            .filter(|fact| fact.slot == slot)
+            .map(|fact| fact.start_offset.saturating_add(fact.length))
+            .filter(|end| *end <= offset)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The first store of `slot` at or after `bound`: (block, stored value,
+    /// offset).
+    fn first_store_at(&self, slot: u16, bound: u32) -> Option<(BasicBlockId, u32, u32)> {
+        self.facts
+            .stores
+            .get(&slot)?
+            .iter()
+            .find(|(offset, _, _)| *offset >= bound)
+            .map(|(offset, block, value)| (*block, *value, *offset))
+    }
+
+    /// The value the store at this site writes, when the site is one.
+    fn stored_value_at(&self, slot: u16, site: &OpSite) -> Option<u32> {
+        self.facts
+            .stores
+            .get(&slot)?
+            .iter()
+            .find(|(offset, block, _)| *offset == site.bytecode_offset && *block == site.block)
+            .map(|(_, _, value)| *value)
+    }
+
+    /// §9.5: whether this store writes an SSA merge.
+    fn store_is_merge(&self, slot: u16, site: &OpSite) -> bool {
+        self.stored_value_at(slot, site).is_some_and(|value| {
+            matches!(
+                self.ssa.value(ValueId(value)).map(|p| &p.operation),
+                Some(IrOperation::Phi { .. })
+            )
+        })
+    }
+
+    /// Blocks touching `slot` from `bound` on - the accesses one lifetime
+    /// owns, which is what the dominance question of §9.3 is about.
+    fn access_blocks(&self, slot: u16, bound: u32) -> BTreeSet<BasicBlockId> {
+        self.facts
+            .accesses
+            .get(&slot)
+            .map(|accesses| {
+                accesses
+                    .iter()
+                    .filter(|(offset, _)| *offset >= bound)
+                    .map(|(_, block)| *block)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// §9.3: one write site and one lifetime means the statement itself
     /// is the whole declaration; more writes mean later assignments exist
     /// whose scope the variable stage has to confirm.
-    fn placement_for(&self, slot: u16) -> DeclarationPlacement {
-        if self.facts.store_sites.get(&slot).copied().unwrap_or(0) <= 1 {
+    fn placement_for(&self, slot: u16, bound: u32) -> DeclarationPlacement {
+        let writes = self
+            .facts
+            .stores
+            .get(&slot)
+            .map(|stores| stores.iter().filter(|(offset, _, _)| *offset >= bound).count())
+            .unwrap_or(0);
+        if writes <= 1 {
             DeclarationPlacement::WithStatement
         } else {
             DeclarationPlacement::NeedsScopeConfirmation
         }
     }
 
-    /// Whether this site is the first write of its slot (§9.4 evidence).
+    /// Whether this site is the first write of its lifetime (§9.4 evidence).
     fn first_write_of(&self, site: &OpSite) -> bool {
         let Some(slot) = site.slot else {
             return false;
         };
-        self.facts
-            .first_store
-            .get(&slot)
-            .is_some_and(|(block, _, offset)| {
-                *block == site.block && *offset == site.bytecode_offset
-            })
+        let bound = self.lifetime_bound(slot, site.bytecode_offset);
+        self.first_store_at(slot, bound)
+            .is_some_and(|(block, _, offset)| block == site.block && offset == site.bytecode_offset)
     }
 
     /// Variable identity of one slot lifetime fragment (JRX-M4-007 §6).

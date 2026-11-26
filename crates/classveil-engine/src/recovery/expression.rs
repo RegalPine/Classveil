@@ -39,8 +39,8 @@ use super::adapter::{
     ArrayOpKind, BasicBlockId, BlockParamSource, DefUseInfo, DynamicArgumentFact, DynamicSiteFact,
     FieldAccess, FieldAccessKind, InvokeKind, IrConstant, IrOperation, IrTerminator, IrValue,
     MethodInvocation, MethodSemanticInput, ReferenceClassType, SsaBlock, SsaFunction, SsaKey,
-    ValueId, VerificationType, method_descriptor_text, register_internal_name, register_kind,
-    type_ref_from_state, verification_type_ref,
+    ValueId, VerificationType, method_descriptor_text, register_class_or_array_ref,
+    register_internal_name, register_kind, type_ref_from_state, verification_type_ref,
 };
 use super::limits::CancellationToken;
 use super::model::identity::{JavaExpressionId, JavaMethodId, SemanticIdBuilder};
@@ -1170,6 +1170,25 @@ enum AddedSpec {
         /// Relation the branch tests.
         guard: GuardCondition,
     },
+    /// `true`/`false` stored into a `boolean` field (descriptor `Z`).
+    /// The JVM folds `boolean` into `int` (JVMS 2.3.6) so `iconst_0`/`iconst_1`
+    /// reaches the SSA as `Int(0)`/`Int(1)`; recovery must render `false`/`true`.
+    BoolLiteral {
+        /// Ordinal inside the owning value's derivation.
+        ordinal: u32,
+        /// Boolean value.
+        value: bool,
+    },
+    /// An explicit narrowing cast `(byte)`/`(short)`/`(char)` wrapping an SSA
+    /// value passed to a method parameter whose descriptor is `B`/`S`/`C`.
+    CastArg {
+        /// Ordinal inside the owning value's derivation.
+        ordinal: u32,
+        /// Target primitive type.
+        target: JavaTypeRef,
+        /// SSA value being cast.
+        operand: u32,
+    },
 }
 
 impl AddedSpec {
@@ -1179,11 +1198,13 @@ impl AddedSpec {
             Self::FieldTarget { receiver, .. } => vec![*receiver],
             Self::ArrayTarget { array, index, .. } => vec![*array, *index],
             Self::Guard { guard, .. } => guard.values(),
+            Self::CastArg { operand, .. } => vec![*operand],
             Self::LocalTarget { .. }
             | Self::StaticFieldTarget { .. }
             | Self::TextSegment { .. }
             | Self::NumberSegment { .. }
-            | Self::NullLiteral { .. } => Vec::new(),
+            | Self::NullLiteral { .. }
+            | Self::BoolLiteral { .. } => Vec::new(),
         }
     }
 
@@ -1197,6 +1218,8 @@ impl AddedSpec {
             | Self::TextSegment { ordinal, .. }
             | Self::NumberSegment { ordinal, .. }
             | Self::NullLiteral { ordinal, .. }
+            | Self::BoolLiteral { ordinal, .. }
+            | Self::CastArg { ordinal, .. }
             | Self::Guard { ordinal, .. } => *ordinal,
         }
     }
@@ -3111,10 +3134,20 @@ fn invert_guard_relation(guard: GuardCondition) -> GuardCondition {
 /// means calling `coll.iterator()` again inside the loop head).
 ///
 /// A parameter slot is left unnamed - the signature declares it, not a store -
-/// and so is a slot that carries any debug row, whose ranges decide the name.
-pub(crate) fn synthetic_local_name(input: &MethodSemanticInput, slot: u16) -> Option<String> {
+/// and so is a slot that carries a debug row *at this offset*. Only a row live
+/// here (or begun by the store here) spells the value; `javac` reuses slots for
+/// several lifetimes, so a row that the slot carried earlier says nothing about
+/// what lives in it now (JVMS 4.7.13 lists live ranges, not identities). A
+/// blanket "any row mentions the slot" test left a temporary in a reused slot
+/// unnamed, and an unnamed iterator is re-read by calling `coll.iterator()`
+/// again in the loop head - which is not the loop the source had.
+pub(crate) fn synthetic_local_name(
+    input: &MethodSemanticInput,
+    slot: u16,
+    offset: u32,
+) -> Option<String> {
     let is_parameter = slot < super::statement::parameter_slot_end(input);
-    let is_named = input.debug_variables.iter().any(|fact| fact.slot == slot);
+    let is_named = input.debug_name_for_store(slot, offset).is_some();
     (!is_parameter && !is_named).then(|| format!("local{slot}"))
 }
 
@@ -3486,6 +3519,88 @@ fn is_droppable(operation: &IrOperation) -> bool {
         }
         _ => false,
     }
+}
+
+/// Positions of boolean (`Z`) parameters in a JVM method descriptor.
+/// The verifier folds boolean into int (JVMS 2.3.6), so the recovery needs
+/// the original descriptor to emit `true`/`false` instead of `1`/`0`.
+fn bool_arg_indices(descriptor: &str) -> Vec<usize> {
+    param_indices(descriptor, |c| c == b'Z')
+}
+
+/// Positions of narrowing-primitive parameters (`B`, `S`) in a JVM
+/// method descriptor. Passing an `int` constant to these requires an
+/// explicit cast in Java source (e.g. `(byte) 4`).
+/// Note: `C` (char) is excluded because `char_arguments` already folds
+/// int constants into character literals.
+fn narrow_arg_indices(descriptor: &str) -> Vec<(usize, u8)> {
+    let mut out = Vec::new();
+    let bytes = descriptor.as_bytes();
+    let mut idx = 0;
+    if idx < bytes.len() && bytes[idx] == b'(' {
+        idx += 1;
+    }
+    let mut pos = 0;
+    while idx < bytes.len() && bytes[idx] != b')' {
+        match bytes[idx] {
+            b'B' | b'S' => out.push((pos, bytes[idx])),
+            b'L' => {
+                while idx < bytes.len() && bytes[idx] != b';' {
+                    idx += 1;
+                }
+            }
+            b'[' => {
+                while idx < bytes.len() && bytes[idx] == b'[' {
+                    idx += 1;
+                }
+                if idx < bytes.len() && bytes[idx] == b'L' {
+                    while idx < bytes.len() && bytes[idx] != b';' {
+                        idx += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+        pos += 1;
+    }
+    out
+}
+
+/// Generic descriptor parser: returns positions where the predicate matches
+/// a single-char primitive descriptor.
+fn param_indices(descriptor: &str, pred: impl Fn(u8) -> bool) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let bytes = descriptor.as_bytes();
+    let mut idx = 0;
+    if idx < bytes.len() && bytes[idx] == b'(' {
+        idx += 1;
+    }
+    let mut pos = 0;
+    while idx < bytes.len() && bytes[idx] != b')' {
+        match bytes[idx] {
+            b'L' => {
+                while idx < bytes.len() && bytes[idx] != b';' {
+                    idx += 1;
+                }
+            }
+            b'[' => {
+                while idx < bytes.len() && bytes[idx] == b'[' {
+                    idx += 1;
+                }
+                if idx < bytes.len() && bytes[idx] == b'L' {
+                    while idx < bytes.len() && bytes[idx] != b';' {
+                        idx += 1;
+                    }
+                }
+            }
+            c if pred(c) => positions.push(pos),
+            _ => {}
+        }
+        idx += 1;
+        pos += 1;
+    }
+    positions
 }
 
 /// Wrapper type ↔ primitive type pairs used by boxing/unboxing (§9.5).
@@ -4550,7 +4665,7 @@ impl<'a> Resolver<'a> {
                         .input
                         .debug_name_for_store(*slot, *offset)
                         .map(|fact| fact.name.clone())
-                        .or_else(|| synthetic_local_name(self.input, *slot)),
+                        .or_else(|| synthetic_local_name(self.input, *slot, *offset)),
                 },
                 SideEffectSummary::pure(),
                 Some(*slot),
@@ -4622,6 +4737,19 @@ impl<'a> Resolver<'a> {
                 SideEffectSummary::pure(),
                 None,
             ),
+            AddedSpec::BoolLiteral { value, .. } => (
+                JavaExpressionKind::Literal(JavaConstantSemantic::Bool(*value)),
+                SideEffectSummary::pure(),
+                None,
+            ),
+            AddedSpec::CastArg { target, .. } => (
+                JavaExpressionKind::Cast {
+                    target: target.clone(),
+                    explicit: true,
+                },
+                SideEffectSummary::pure(),
+                None,
+            ),
             AddedSpec::Guard { guard, .. } => match *guard {
                 // §6.3: `flag ? a : b` spells its guard with the very
                 // expression that produced `flag`, so no node is added —
@@ -4660,6 +4788,9 @@ impl<'a> Resolver<'a> {
             // first (§11.1 keeps that order).
             operands.push(self.binding_of(*array));
             operands.push(self.binding_of(*index));
+        }
+        if let AddedSpec::CastArg { operand, .. } = spec {
+            operands.push(self.binding_of(*operand));
         }
         if let AddedSpec::Guard { guard, .. } = spec {
             // §8.3: the relation is spelled around the values the branch
@@ -4963,6 +5094,19 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    /// Reference for a CP class/array name used as a `checkcast` or `instanceof`
+    /// target. Array descriptors (`[B`, `[[I`, etc.) are decoded into the Java
+    /// array type the source would write (JVM 4.4.8, §9.4).
+    fn class_or_array_ref(&mut self, internal_name: &str) -> JavaTypeRef {
+        let context = self.context;
+        register_class_or_array_ref(
+            self.types,
+            context,
+            internal_name,
+            TypeOrigin::ClassDescriptor,
+        )
+    }
+
     /// Reference for one primitive type.
     fn primitive_ref(&mut self, primitive: PrimitiveType) -> JavaTypeRef {
         let context = self.context;
@@ -4985,6 +5129,16 @@ impl<'a> Resolver<'a> {
                 .map(|producer| &producer.operation),
             Some(IrOperation::LocalLoad { index: 0 })
         )
+    }
+
+    /// Returns `Some(bool)` when the SSA value is an `Int(0)` or `Int(1)`
+    /// constant, used to render `false`/`true` where Java expects boolean.
+    fn bool_constant_value(&self, id: u32) -> Option<bool> {
+        match self.ssa.value(ValueId(id)).map(|v| &v.operation) {
+            Some(IrOperation::Constant(IrConstant::Int(0))) => Some(false),
+            Some(IrOperation::Constant(IrConstant::Int(1))) => Some(true),
+            _ => None,
+        }
     }
 
     /// Whether one SSA value is the instance receiver `this` at a *call site*.
@@ -5314,7 +5468,7 @@ impl<'a> Resolver<'a> {
         self.input
             .debug_name_for(slot, offset)
             .map(|fact| fact.name.clone())
-            .or_else(|| synthetic_local_name(self.input, slot))
+            .or_else(|| synthetic_local_name(self.input, slot, offset))
     }
 
     /// One materialized constant (§8.1).
@@ -5421,12 +5575,38 @@ impl<'a> Resolver<'a> {
             );
         }
         match opcode {
+            0xc0 => {
+                // `checkcast` produces a new SSA value (post-lifting fix §9.4);
+                // render it as an explicit Java cast so the target name differs
+                // from the source name (§9.3: `that = (SubscriptionKey) o`).
+                if ids.len() != 1 {
+                    return self.arity_residual(value, opcode, &ids, 1);
+                }
+                let target = match self.input.checkcast_type(offset).map(str::to_string) {
+                    Some(internal) => self.class_or_array_ref(&internal),
+                    None => {
+                        return self.residual(
+                            operands(),
+                            UncertaintyReason::MissingMetadata,
+                            format!(
+                                "the target type of the checkcast at offset {offset} is not readable"
+                            ),
+                            codes::RCV_EXPR_001,
+                        );
+                    }
+                };
+                Plan::node(Spec::Cast {
+                    target,
+                    explicit: true,
+                    operand: Child::Ssa(ids[0]),
+                })
+            }
             0xc1 => {
                 if ids.len() != 1 {
                     return self.arity_residual(value, opcode, &ids, 1);
                 }
                 let tested = match self.input.instanceof_type(offset).map(str::to_string) {
-                    Some(internal) => self.owner_ref(&internal),
+                    Some(internal) => self.class_or_array_ref(&internal),
                     None => {
                         return self.residual(
                             operands(),
@@ -5562,6 +5742,29 @@ impl<'a> Resolver<'a> {
                 let receiver = *receiver;
                 let stored = *stored;
                 let ordinal = self.next_ordinal(value);
+                let value_child = if access.descriptor == "Z" {
+                    match self
+                        .ssa
+                        .value(ValueId(stored))
+                        .map(|v| &v.operation)
+                    {
+                        Some(IrOperation::Constant(IrConstant::Int(0))) => {
+                            Child::Added(AddedSpec::BoolLiteral {
+                                ordinal: self.next_ordinal(value),
+                                value: false,
+                            })
+                        }
+                        Some(IrOperation::Constant(IrConstant::Int(1))) => {
+                            Child::Added(AddedSpec::BoolLiteral {
+                                ordinal: self.next_ordinal(value),
+                                value: true,
+                            })
+                        }
+                        _ => Child::Ssa(stored),
+                    }
+                } else {
+                    Child::Ssa(stored)
+                };
                 Plan::node(Spec::Assignment {
                     target: Child::Added(AddedSpec::FieldTarget {
                         ordinal,
@@ -5569,7 +5772,7 @@ impl<'a> Resolver<'a> {
                         name,
                         owner,
                     }),
-                    value: Child::Ssa(stored),
+                    value: value_child,
                 })
             }
             FieldAccessKind::PutStatic => {
@@ -5583,13 +5786,36 @@ impl<'a> Resolver<'a> {
                 };
                 let stored = *stored;
                 let ordinal = self.next_ordinal(value);
+                let value_child = if access.descriptor == "Z" {
+                    match self
+                        .ssa
+                        .value(ValueId(stored))
+                        .map(|v| &v.operation)
+                    {
+                        Some(IrOperation::Constant(IrConstant::Int(0))) => {
+                            Child::Added(AddedSpec::BoolLiteral {
+                                ordinal: self.next_ordinal(value),
+                                value: false,
+                            })
+                        }
+                        Some(IrOperation::Constant(IrConstant::Int(1))) => {
+                            Child::Added(AddedSpec::BoolLiteral {
+                                ordinal: self.next_ordinal(value),
+                                value: true,
+                            })
+                        }
+                        _ => Child::Ssa(stored),
+                    }
+                } else {
+                    Child::Ssa(stored)
+                };
                 Plan::node(Spec::Assignment {
                     target: Child::Added(AddedSpec::StaticFieldTarget {
                         ordinal,
                         name,
                         owner,
                     }),
-                    value: Child::Ssa(stored),
+                    value: value_child,
                 })
             }
         }
@@ -5782,11 +6008,50 @@ impl<'a> Resolver<'a> {
                 Some(owner) => self.owner_ref(&owner),
                 None => JavaTypeRef::unknown(),
             };
-            let arguments = ids[1..].iter().copied().map(Child::Ssa).collect();
+            let bool_positions = bool_arg_indices(&site.descriptor);
+            let mut arguments: Vec<Child> =
+                ids[1..].iter().copied().map(Child::Ssa).collect();
+            for &pos in &bool_positions {
+                let id = match arguments.get(pos) {
+                    Some(Child::Ssa(id)) => *id,
+                    _ => continue,
+                };
+                if let Some(bv) = self.bool_constant_value(id) {
+                    arguments[pos] = Child::Added(AddedSpec::BoolLiteral {
+                        ordinal: self.next_ordinal(value),
+                        value: bv,
+                    });
+                }
+            }
+            let narrow_positions = narrow_arg_indices(&site.descriptor);
+            for (pos, desc_char) in &narrow_positions {
+                let id = match arguments.get(*pos) {
+                    Some(Child::Ssa(id)) => *id,
+                    _ => continue,
+                };
+                let already_cast = matches!(
+                    self.ssa.value(ValueId(id)).map(|v| &v.operation),
+                    Some(IrOperation::Algebraic { opcode: 0x91 | 0x93, .. })
+                );
+                if already_cast {
+                    continue;
+                }
+                let prim = match desc_char {
+                    b'B' => PrimitiveType::Byte,
+                    b'S' => PrimitiveType::Short,
+                    _ => continue,
+                };
+                let target = self.primitive_ref(prim);
+                arguments[*pos] = Child::Added(AddedSpec::CastArg {
+                    ordinal: self.next_ordinal(value),
+                    target,
+                    operand: id,
+                });
+            }
             return Plan::node(Spec::NewObject { created, arguments });
         }
         let expected = site.parameters.len();
-        let (mut receiver, arguments) = if kind == InvokeKind::Static {
+        let (mut receiver, mut arguments) = if kind == InvokeKind::Static {
             (
                 None,
                 ids.iter().copied().map(Child::Ssa).collect::<Vec<_>>(),
@@ -5817,6 +6082,51 @@ impl<'a> Resolver<'a> {
                 ),
                 codes::RCV_EXPR_001,
             );
+        }
+        // Replace `Int(0)`/`Int(1)` with `false`/`true` for boolean parameters
+        // (descriptor `Z`), because the verifier folds boolean into int.
+        let bool_positions = bool_arg_indices(&site.descriptor);
+        for &pos in &bool_positions {
+            let id = match arguments.get(pos) {
+                Some(Child::Ssa(id)) => *id,
+                _ => continue,
+            };
+            if let Some(bv) = self.bool_constant_value(id) {
+                arguments[pos] = Child::Added(AddedSpec::BoolLiteral {
+                    ordinal: self.next_ordinal(value),
+                    value: bv,
+                });
+            }
+        }
+        // Wrap arguments passed to byte/short parameters with an explicit
+        // cast when the SSA produces a raw int (constant or expression such
+        // as a ternary), because Java narrows explicitly.
+        let narrow_positions = narrow_arg_indices(&site.descriptor);
+        for (pos, desc_char) in &narrow_positions {
+            let id = match arguments.get(*pos) {
+                Some(Child::Ssa(id)) => *id,
+                _ => continue,
+            };
+            // Skip if the SSA value already IS an i2b/i2s (opcode 0x91/0x93)
+            // whose recovery would emit a cast on its own.
+            let already_cast = matches!(
+                self.ssa.value(ValueId(id)).map(|v| &v.operation),
+                Some(IrOperation::Algebraic { opcode: 0x91 | 0x93, .. })
+            );
+            if already_cast {
+                continue;
+            }
+            let prim = match desc_char {
+                b'B' => PrimitiveType::Byte,
+                b'S' => PrimitiveType::Short,
+                _ => continue,
+            };
+            let target = self.primitive_ref(prim);
+            arguments[*pos] = Child::Added(AddedSpec::CastArg {
+                ordinal: self.next_ordinal(value),
+                target,
+                operand: id,
+            });
         }
         let mut surface = InvocationSurface::Call;
         if receiver.is_some_and(|target| self.is_this_receiver(target)) {
@@ -6498,7 +6808,9 @@ fn added_effect(spec: &AddedSpec) -> SideEffectSummary {
         },
         AddedSpec::TextSegment { .. }
         | AddedSpec::NumberSegment { .. }
-        | AddedSpec::NullLiteral { .. } => SideEffectSummary::pure(),
+        | AddedSpec::NullLiteral { .. }
+        | AddedSpec::BoolLiteral { .. }
+        | AddedSpec::CastArg { .. } => SideEffectSummary::pure(),
         // A relational operator over already-resolved operands is total:
         // `==` and `<` on the JVM never unbox and never trap (§11.3).
         AddedSpec::Guard { .. } => SideEffectSummary::pure(),

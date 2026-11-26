@@ -1079,24 +1079,8 @@ fn mint_anonymous_slots(
         let [slot] = candidate.local_slots.as_slice() else {
             continue;
         };
-        let Some(name) = super::expression::synthetic_local_name(input, *slot) else {
-            continue;
-        };
-        // The candidate's own conclusion first, the stored value's type second;
-        // both are evidence and neither is a guess (§11.1).
-        let variable_type = if candidate.variable_type.resolution == TypeResolutionStatus::Unknown {
-            candidate
-                .initializer
-                .as_ref()
-                .and_then(|value| graph.node(value))
-                .map(|node| node.expression_type.clone())
-                .unwrap_or_else(JavaTypeRef::unknown)
-        } else {
-            candidate.variable_type.clone()
-        };
-        if variable_type.resolution == TypeResolutionStatus::Unknown {
-            continue;
-        }
+        // The store offset decides which name the slot carries here, so the
+        // lifetime start has to be known before the slot is called anonymous.
         let start = candidate
             .statement
             .as_ref()
@@ -1117,6 +1101,24 @@ fn mint_anonymous_slots(
                     })
             })
             .unwrap_or(0);
+        let Some(name) = super::expression::synthetic_local_name(input, *slot, start) else {
+            continue;
+        };
+        // The candidate's own conclusion first, the stored value's type second;
+        // both are evidence and neither is a guess (§11.1).
+        let variable_type = if candidate.variable_type.resolution == TypeResolutionStatus::Unknown {
+            candidate
+                .initializer
+                .as_ref()
+                .and_then(|value| graph.node(value))
+                .map(|node| node.expression_type.clone())
+                .unwrap_or_else(JavaTypeRef::unknown)
+        } else {
+            candidate.variable_type.clone()
+        };
+        if variable_type.resolution == TypeResolutionStatus::Unknown {
+            continue;
+        }
         let wide = variable_type
             .display_name
             .as_deref()

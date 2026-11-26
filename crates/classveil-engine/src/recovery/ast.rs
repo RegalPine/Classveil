@@ -2297,6 +2297,27 @@ impl BodyIndex<'_> {
             else {
                 continue;
             };
+            // The recording exists so a read does not re-emit the expression the
+            // source stored - a second `new StringBuilder(head)` where the method
+            // wrote `builder`. A node that already spells a name needs no alias:
+            // `SubscriptionKey that = o;` shares its initializer node with every
+            // read of `o`, because SSA keeps an unmodified local as one value, so
+            // recording `that` for it renamed those reads and an `equals` that
+            // starts with `this == o` printed `this == that` - a variable its own
+            // declaration has not introduced yet (§9.3).
+            let already_named = self
+                .expressions
+                .get(&value)
+                .is_some_and(|node| {
+                    matches!(
+                        node.expression_kind,
+                        JavaExpressionKind::VariableReference { .. }
+                            | JavaExpressionKind::ThisReference
+                    )
+                });
+            if already_named {
+                continue;
+            }
             self.materialized.insert(value, name);
         }
     }
