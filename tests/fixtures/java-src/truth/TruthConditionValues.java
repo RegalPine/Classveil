@@ -291,6 +291,16 @@ public class TruthConditionValues {
         return LOOKUP.get("fallback:" + key);
     }
 
+    /**
+     * A raw receiver states no type argument, so the erased {@code Object}
+     * the call hands back only becomes a {@code String} through the cast:
+     * it is the source's own text here and has to survive recovery.
+     */
+    @SuppressWarnings("rawtypes")
+    public static String fromRaw(Map raw, String key) {
+        return (String) raw.get(key);
+    }
+
     static void record(String[] parts) {
     }
 }

@@ -2290,6 +2290,55 @@ fn truth_a_local_declaration_keeps_the_type_the_lvt_erased() {
     );
 }
 
+/// javac inserts a `checkcast` after a generic call whose erased return is
+/// `Object`: `LOOKUP.get(key)` on a `Map<String, String>` field compiles to
+/// `invokeinterface Map.get` plus `checkcast String`, and the source never
+/// spelled that cast. Where the receiver's own signature proves the type
+/// argument, the cast is the compiler's text and recovery must drop it
+/// (JLS 5.5, §9.4); the erased descriptor alone cannot tell it from a cast
+/// the author wrote.
+#[test]
+fn truth_a_cast_the_generic_receiver_proves_is_not_spelled() {
+    let values = truth_sources("TruthConditionValues");
+    assert!(
+        values.contains("String cached = LOOKUP.get(key);"),
+        "the compiler's checkcast survived a provably generic receiver:\n{values}"
+    );
+    assert!(
+        values.contains("return LOOKUP.get(\"fallback:\" + key);"),
+        "the return-position lookup kept the inserted cast:\n{values}"
+    );
+    assert!(
+        !values.contains("(String) LOOKUP.get"),
+        "a cast the field's type argument already proves must not print:\n{values}"
+    );
+
+    let scope = truth_sources("TruthDeclarationScope");
+    assert!(
+        scope.contains("return copy.get(0);"),
+        "the local's List<String> signature proves the element type:\n{scope}"
+    );
+
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        shapes.contains("return state.get();"),
+        "AtomicReference<State> proves what get() hands back:\n{shapes}"
+    );
+}
+
+/// The same bytecode shape without the evidence: a raw `Map` parameter has
+/// no type argument, so `Object` only becomes `String` through the cast the
+/// author wrote. Dropping it would not compile (§9.4: omission needs proof).
+#[test]
+fn truth_a_cast_a_raw_receiver_needs_stays_spelled() {
+    let values = truth_sources("TruthConditionValues");
+    let body = values.split("String fromRaw(").nth(1).unwrap_or_default();
+    assert!(
+        body.contains("(String) raw.get(key)"),
+        "the cast a raw receiver needs was dropped:\n{body}"
+    );
+}
+
 /// A second write into a local names its value with the variable the method
 /// already declared. SSA makes that stored expression and every later read of
 /// the slot one node, and only a declaration left a record of the name, so the

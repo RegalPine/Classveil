@@ -181,6 +181,137 @@ pub fn member_type_in_scope(own_tail: &str, other_tail: &str) -> bool {
             .is_some_and(|inner| inner.starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
 }
 
+/// The erased type arguments of a field-form class type signature.
+///
+/// `Ljava/util/Map<Ljava/lang/String;Ljava/lang/Long;>;` answers
+/// `[Some("java/lang/String"), Some("java/lang/Long")]`; a nested generic
+/// argument contributes its erasure (`CopyOnWriteArrayList<...>` is
+/// `java/util/concurrent/CopyOnWriteArrayList`). A wildcard, a type variable
+/// or an array argument proves no class type and answers `None` in its place;
+/// a raw type answers an empty list. Anything the grammar walk cannot read
+/// completely yields `None` rather than a partial guess (§4.6).
+pub fn signature_type_arguments(text: &str) -> Option<Vec<Option<String>>> {
+    let bytes = text.as_bytes();
+    if bytes.first()? != &b'L' {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() && !matches!(bytes[index], b'<' | b';' | b'.') {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'<') {
+        return Some(Vec::new());
+    }
+    index += 1;
+    let mut arguments = Vec::new();
+    loop {
+        match bytes.get(index)? {
+            b'>' => {
+                // An inner-class suffix spells its own arguments; the ones
+                // read here belong to the outer class and prove nothing
+                // about the member the receiver actually is.
+                if bytes.get(index + 1) == Some(&b'.') {
+                    return None;
+                }
+                return Some(arguments);
+            }
+            b'*' => {
+                arguments.push(None);
+                index += 1;
+            }
+            b'+' | b'-' => {
+                arguments.push(None);
+                index += 1;
+                skip_type_signature(bytes, &mut index)?;
+            }
+            b'L' => {
+                let start = index;
+                skip_type_signature(bytes, &mut index)?;
+                arguments.push(class_argument_erasure(bytes, start, index));
+            }
+            _ => {
+                arguments.push(None);
+                skip_type_signature(bytes, &mut index)?;
+            }
+        }
+    }
+}
+
+/// Skips a balanced `<...>` run starting at the opening bracket.
+fn skip_angle_brackets(bytes: &[u8], index: &mut usize) -> Option<()> {
+    let mut depth = 0u32;
+    while *index < bytes.len() {
+        match bytes[*index] {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    *index += 1;
+                    return Some(());
+                }
+            }
+            _ => {}
+        }
+        *index += 1;
+    }
+    None
+}
+
+/// The binary name a class-type argument erases to: package separators stay,
+/// inner-class suffixes become `$`, and any type arguments drop (JLS 4.6).
+fn class_argument_erasure(bytes: &[u8], start: usize, end: usize) -> Option<String> {
+    let mut name = String::new();
+    let mut index = start + 1;
+    loop {
+        let segment_start = index;
+        while index < end && !matches!(bytes[index], b'<' | b';' | b'.') {
+            index += 1;
+        }
+        if !name.is_empty() {
+            name.push('$');
+        }
+        name.push_str(std::str::from_utf8(&bytes[segment_start..index]).ok()?);
+        if bytes.get(index) == Some(&b'<') {
+            skip_angle_brackets(bytes, &mut index)?;
+        }
+        match bytes.get(index) {
+            Some(b'.') => index += 1,
+            Some(b';') => return Some(name),
+            _ => return None,
+        }
+    }
+}
+
+/// Which type argument of the receiver a standard-library generic method
+/// hands back, when its erased return is `Object`.
+///
+/// The JDK's own class files are not recovery input, so the generic return
+/// of `Map.get` cannot be read from a `Signature` attribute; it is the
+/// documented contract of the standard library (Javadoc: `V get(Object)`,
+/// `E next()`, `V put(K, V)`), stated here once and applied only where the
+/// receiver's own signature proves the argument at that position. The
+/// erased-`Object` return gates the table: a method whose descriptor already
+/// returns a concrete type never needed the compiler's cast (§9.4).
+pub fn generic_return_argument(owner: &str, name: &str, descriptor: &str) -> Option<usize> {
+    if !descriptor.ends_with(")Ljava/lang/Object;") {
+        return None;
+    }
+    match (owner, name) {
+        ("java/util/Map", "get" | "getOrDefault" | "put" | "remove") => Some(1),
+        (
+            "java/util/concurrent/ConcurrentMap",
+            "get" | "getOrDefault" | "put" | "remove" | "computeIfAbsent",
+        ) => Some(1),
+        ("java/util/List", "get") => Some(0),
+        ("java/util/Iterator", "next") => Some(0),
+        ("java/util/Map$Entry", "getKey") => Some(0),
+        ("java/util/Map$Entry", "getValue") => Some(1),
+        ("java/util/concurrent/atomic/AtomicReference", "get") => Some(0),
+        ("java/util/Optional", "get") => Some(0),
+        _ => None,
+    }
+}
+
 /// Renders the leading formal type parameter header of a JVMS 4.7.9.1 signature
 /// as the source spelling of each declared parameter, bounds included.
 ///

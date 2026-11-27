@@ -5235,6 +5235,122 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether a `checkcast` after a call is the compiler's text, not the
+    /// source's.
+    ///
+    /// `LOOKUP.get(key)` on a `Map<String, String>` compiles to the call plus
+    /// `checkcast String`: the erased return is `Object` and javac restores
+    /// the type argument (JLS 5.5). The cast is provably inserted when the
+    /// call is a standard-library generic method and the receiver's own
+    /// signature states a type argument whose erasure is the target. A raw
+    /// receiver, a wildcard argument or a receiver that is itself a call
+    /// proves nothing, and the cast stays (§9.4: omission needs proof).
+    fn generic_call_cast_is_proven(&self, operand: u32, target: &str, call_offset: u32) -> bool {
+        let Some(producer) = self.ssa.value(ValueId(operand)) else {
+            return false;
+        };
+        let IrOperation::Call { kind, site, inputs } = &producer.operation else {
+            return false;
+        };
+        if !matches!(kind, InvokeKind::Virtual | InvokeKind::Interface) {
+            return false;
+        }
+        let Some(owner) = site.owner.as_deref() else {
+            return false;
+        };
+        let Some(position) =
+            super::model::generic_return_argument(owner, &site.name, &site.descriptor)
+        else {
+            return false;
+        };
+        let Some(signature) = inputs
+            .first()
+            .and_then(|receiver| self.receiver_signature(receiver.0, call_offset))
+        else {
+            return false;
+        };
+        let Some(arguments) = super::model::signature_type_arguments(&signature) else {
+            return false;
+        };
+        arguments
+            .get(position)
+            .and_then(|argument| argument.as_deref())
+            == Some(target)
+    }
+
+    /// The generic signature of a call receiver, when the receiver's declared
+    /// type is stated exactly: a local's `LocalVariableTypeTable` row or an
+    /// own-class field's `Signature` attribute. Any other producer (a call
+    /// result, a cast, a merge) has no such statement to read.
+    ///
+    /// SSA hands a read the very value the store wrote, so the receiver of
+    /// `copy.get(0)` is the allocation the declaration stored, not a load of
+    /// the slot. The source still reads it through the local, and the slot
+    /// that store wrote - live at the call - states the type the call site
+    /// sees; two stores into differently-typed slots prove nothing.
+    fn receiver_signature(&self, value: u32, call_offset: u32) -> Option<String> {
+        let producer = self.ssa.value(ValueId(value))?;
+        let offset = self.value_offset(value)?;
+        match &producer.operation {
+            IrOperation::LocalLoad { index } => self.local_signature(*index, offset),
+            IrOperation::BlockParam {
+                which: BlockParamSource::Local(index),
+                ..
+            } => self.local_signature(*index, offset),
+            IrOperation::Field {
+                kind: FieldAccessKind::Get | FieldAccessKind::GetStatic,
+                access,
+                ..
+            } if access.owner == self.input.owner_class => {
+                self.input.field_signatures.get(&access.name).cloned()
+            }
+            _ => {
+                let mut signature = None;
+                for block in &self.ssa.blocks {
+                    for operation in &block.operations {
+                        let Some(stored) = self.ssa.value(*operation) else {
+                            continue;
+                        };
+                        let IrOperation::LocalStore {
+                            index,
+                            value: stored_value,
+                        } = &stored.operation
+                        else {
+                            continue;
+                        };
+                        if stored_value.0 != value {
+                            continue;
+                        }
+                        let Some(live) = self.local_signature(*index, call_offset) else {
+                            continue;
+                        };
+                        if signature.is_some() && signature.as_ref() != Some(&live) {
+                            return None;
+                        }
+                        signature = Some(live);
+                    }
+                }
+                signature
+            }
+        }
+    }
+
+    /// The `LocalVariableTypeTable` row live at one read of a slot; the
+    /// `LocalVariableTable` row beside it carries the erased descriptor and
+    /// proves no type argument (JVMS 4.7.13/4.7.14).
+    fn local_signature(&self, slot: u16, offset: u32) -> Option<String> {
+        self.input
+            .debug_variables
+            .iter()
+            .find(|fact| {
+                fact.slot == slot
+                    && fact.from_type_table
+                    && offset >= fact.start_offset
+                    && offset < fact.start_offset + fact.length
+            })
+            .map(|fact| fact.descriptor.clone())
+    }
+
     /// Type reference for one SSA value, from M3's conclusion when it has
     /// one and from the lifted result type otherwise (§9.1).
     fn type_of_value(&mut self, value: u32) -> JavaTypeRef {
@@ -5906,19 +6022,24 @@ impl<'a> Resolver<'a> {
                 if ids.len() != 1 {
                     return self.arity_residual(value, opcode, &ids, 1);
                 }
-                let target = match self.input.checkcast_type(offset).map(str::to_string) {
-                    Some(internal) => self.class_or_array_ref(&internal),
-                    None => {
-                        return self.residual(
-                            operands(),
-                            UncertaintyReason::MissingMetadata,
-                            format!(
-                                "the target type of the checkcast at offset {offset} is not readable"
-                            ),
-                            codes::RCV_EXPR_001,
-                        );
-                    }
+                let Some(internal) = self.input.checkcast_type(offset) else {
+                    return self.residual(
+                        operands(),
+                        UncertaintyReason::MissingMetadata,
+                        format!(
+                            "the target type of the checkcast at offset {offset} is not readable"
+                        ),
+                        codes::RCV_EXPR_001,
+                    );
                 };
+                // A generic call erases its return to `Object` and javac
+                // inserts the cast that restores it; where the receiver's
+                // own signature proves the target, the cast is the
+                // compiler's text, not the source's (JLS 5.5, §9.4).
+                if self.generic_call_cast_is_proven(ids[0], internal, offset) {
+                    return Plan::alias(ids[0]);
+                }
+                let target = self.class_or_array_ref(internal);
                 Plan::node(Spec::Cast {
                     target,
                     explicit: true,

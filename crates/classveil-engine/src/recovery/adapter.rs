@@ -210,6 +210,10 @@ pub struct MethodSemanticInput {
     /// The offsets at which an unnamed local lifetime of one slot begins, per
     /// slot and in offset order (JLS 6.4, read with JRX-M4-007 §7.2).
     pub slot_fragments: BTreeMap<u16, Vec<u32>>,
+    /// Generic `Signature` text of the declaring class's own fields, keyed by
+    /// field name. A field read's descriptor is erased, so the type arguments
+    /// a generic receiver proves are only readable here (JVMS 4.7.9, §9.4).
+    pub field_signatures: BTreeMap<String, String>,
     /// Declared thrown types (`Exceptions` attribute).
     pub thrown_types: Vec<String>,
     /// `max_locals` slot count of the code attribute.
@@ -722,6 +726,7 @@ pub fn adapt_method_analysis(
         protected_regions,
         debug_variables,
         slot_fragments,
+        field_signatures: field_signature_texts(class_file),
         thrown_types: exceptions_attribute(&method.attributes)
             .map_or_else(Vec::new, |exceptions| {
                 resolved_names(class_file, &exceptions.exception_index_table)
@@ -2423,6 +2428,31 @@ fn convert_value(pool: &ConstantPool, value: &ElementValue) -> JavaAnnotationEle
                 .collect(),
         ),
     }
+}
+
+/// Generic `Signature` text of the class's own fields, keyed by field name.
+///
+/// The descriptor a field read carries is erased; the type arguments of
+/// `ConcurrentMap<String, ServiceSnapshot>` survive only in the attribute,
+/// and a cast after a generic call off that field is the compiler's text
+/// exactly when the argument proves the target (JVMS 4.7.9, §9.4).
+fn field_signature_texts(class_file: &ClassFile) -> BTreeMap<String, String> {
+    let mut texts = BTreeMap::new();
+    for field in &class_file.fields {
+        let Some(name) = class_file.constant_pool.utf8(field.name_index) else {
+            continue;
+        };
+        let Some(signature) = known_attributes(&field.attributes).find_map(|known| match known {
+            KnownAttribute::Signature(signature) => Some(signature),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if let Some(text) = class_file.constant_pool.utf8(signature.signature_index) {
+            texts.insert(name.to_string(), text.to_string());
+        }
+    }
+    texts
 }
 
 /// Reads a `Signature` attribute and records unparsed text (§4.6, P2).
