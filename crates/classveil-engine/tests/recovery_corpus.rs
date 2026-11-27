@@ -602,7 +602,7 @@ fn truth_array_creations_keep_their_dimensions() {
 fn truth_array_arguments_count_as_one_operand() {
     let source = truth_sources("TruthArrayArgs");
     for expected in [
-        "public static List asList(String... values) {",
+        "public static List<String> asList(String... values) {",
         "return Arrays.asList(values);",
         "return String.join(",
         "return rows(grid);",
@@ -965,6 +965,82 @@ fn truth_member_types_are_spelled_in_source_form() {
     );
 }
 
+/// The `Signature` attribute is the only place a field's type arguments survive,
+/// and here the argument names a member of the class being restored. The source
+/// writes `AtomicReference<State>`: a member type is in scope inside its own
+/// outermost class, so qualifying it claims a spelling the author never wrote
+/// (JLS 6.5.5, §4.6).
+#[test]
+fn truth_a_generic_field_names_its_member_argument_simply() {
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        shapes.contains("AtomicReference<State>"),
+        "the field's type argument lost its simple member spelling:\n{shapes}"
+    );
+    assert!(
+        !shapes.contains("AtomicReference<TruthTypeShapes.State>"),
+        "the type argument was over-qualified with the class being restored:\n{shapes}"
+    );
+}
+
+/// A generic method states its parameter and result types only in the signature;
+/// the erased descriptor reduces `V` to `Object` and `List<V>` to `List`. The
+/// formal header already survives, so a body written against the variables must
+/// not be handed erased types to compile against (§4.6, JLS 8.4.4).
+#[test]
+fn truth_a_generic_method_keeps_its_type_variables() {
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        shapes.contains("V pickFirst(List<V> values, V fallback)"),
+        "the method signature's type variables were erased to Object/List:\n{shapes}"
+    );
+}
+
+/// A nested class reaches the members of its enclosing class by simple name:
+/// `Snapshot` declares `State state`, not `TruthTypeShapes.State state`. The
+/// two are siblings under one outermost class, and the enclosing scope chain
+/// puts `State` in reach without a qualifier (JLS 6.5.5).
+#[test]
+fn truth_a_nested_class_writes_a_sibling_member_by_simple_name() {
+    let root = corpus_root().join("truth");
+    let mut inputs = vec![RecoveryInput::ClassBytes(
+        std::fs::read(root.join("TruthTypeShapes.class")).unwrap(),
+    )];
+    for member in [
+        "TruthTypeShapes$State.class",
+        "TruthTypeShapes$Snapshot.class",
+    ] {
+        inputs.push(RecoveryInput::ClassBytes(
+            std::fs::read(root.join(member)).unwrap(),
+        ));
+    }
+    let request = RecoveryRequest {
+        request_id: classveil_engine::recovery::orchestration::RecoveryRequestId(
+            "siblings".to_string(),
+        ),
+        inputs,
+        scope: RecoveryScopeDescriptor::Class,
+        options: RecoveryOptions::default(),
+    };
+    let result = recover_with_cancellation(&request, CancellationToken::new())
+        .result
+        .expect("a grouped recovery must publish a result");
+    let shapes = first_source(&result).expect("a grouped recovery must emit source");
+    let snapshot = shapes
+        .split("class Snapshot")
+        .nth(1)
+        .and_then(|rest| rest.split("public enum State").next())
+        .unwrap_or_default();
+    assert!(
+        snapshot.contains("State state"),
+        "the nested class lost its sibling member's simple name:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("TruthTypeShapes.State"),
+        "a sibling member was over-qualified inside the same outermost class:\n{snapshot}"
+    );
+}
+
 /// Phase 5d ratchet: a member type is declared inside the class that declares it.
 ///
 /// `TruthTypeShapes$State.class` is a file of its own on disk, and recovering each
@@ -1090,7 +1166,7 @@ fn truth_generics_survive_erasure() {
         "public class TruthTypeShapes<T extends Comparable<T>> {",
         "private final List<String> notes;",
         "String... rest",
-        "public static <V> Object pickFirst(",
+        "public static <V> V pickFirst(List<V> values, V fallback)",
     ] {
         assert!(
             source.contains(expected),

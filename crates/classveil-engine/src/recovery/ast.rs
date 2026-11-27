@@ -1338,6 +1338,11 @@ struct Builder {
     /// current class must not gain a redundant qualifier, so the projection
     /// needs to tell the two apart (§8.8).
     class_name: Option<String>,
+    /// Binary tail of the type being projected (`TruthTypeShapes$Snapshot`),
+    /// which is the scope a signature's member types are spelled against: a
+    /// sibling under one outermost class is written by its simple name
+    /// (JLS 6.5.5, §4.6).
+    class_tail: Option<String>,
     /// Whether the method being projected declares a `boolean` result. javac
     /// materializes booleans as `iconst_0`/`iconst_1` and the JVM has no boolean
     /// verification type (JVMS 2.3.6), so this is the only evidence that a
@@ -1604,6 +1609,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         diagnostics: Vec::new(),
         method_id: None,
         class_name: None,
+        class_tail: None,
         return_is_boolean: false,
         declaring: None,
         candidates: BTreeMap::new(),
@@ -1727,6 +1733,7 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     // Members are projected under the class being declared, so a static call
     // can decide whether its owner is `this` class or another one.
     builder.class_name = Some(class.name.clone());
+    builder.class_tail = class.internal_name.rsplit('/').next().map(str::to_string);
     // The class signature carries the generic superclass and interface types, whose
     // package appears nowhere else once the erased descriptor is used (§8).
     builder.needs_signature(class.signature.as_ref());
@@ -2067,10 +2074,12 @@ fn build_field(
     // parses completely it is the declared type; otherwise the erased one is kept,
     // never a guessed generic (§4.6, JRX-M4-002 §5.5).
     builder.needs_signature(field.signature.as_ref());
-    let generic = field
-        .signature
-        .as_ref()
-        .and_then(|facts| super::model::signature_display(&facts.text));
+    let generic = field.signature.as_ref().and_then(|facts| {
+        super::model::signature_display_in(
+            &facts.text,
+            builder.class_tail.as_deref().unwrap_or_default(),
+        )
+    });
     let declared_type = match generic {
         Some(display) => build_type_ref(builder, &JavaTypeRef::raw_fallback(display)),
         None => build_type_ref(builder, &field.field_type),
@@ -2128,13 +2137,33 @@ fn build_method(
     // A generic method names its parameter, return and bound types only in the
     // signature; the erased descriptor reduces all of them to `Object` (§4.6).
     builder.needs_signature(method.signature.as_ref());
+    // The signature states the parameter and return types the source wrote; the
+    // erased descriptor reduces type variables to Object. It is only usable when
+    // its parameter count matches the descriptor's: javac prepends synthetic
+    // formals (enum name/ordinal, an inner class's enclosing instance) that no
+    // signature mentions, and aligning past them would name the wrong types.
+    let generic = method
+        .signature
+        .as_ref()
+        .and_then(|facts| {
+            super::model::method_signature_display_in(
+                &facts.text,
+                builder.class_tail.as_deref().unwrap_or_default(),
+            )
+        })
+        .filter(|(parameters, _)| parameters.len() == method.parameters.len());
     builder.return_is_boolean = method.return_type.display_name.as_deref() == Some("boolean");
     let is_enum_constructor = model.class.class_kind == JavaClassKind::Enum
         && method.method_kind == super::model::JavaMethodKind::Constructor;
     let return_type = if method.method_kind == super::model::JavaMethodKind::Constructor {
         None
     } else {
-        Some(build_type_ref(builder, &method.return_type))
+        Some(match &generic {
+            Some((_, returned)) => {
+                build_type_ref(builder, &JavaTypeRef::raw_fallback(returned.clone()))
+            }
+            None => build_type_ref(builder, &method.return_type),
+        })
     };
     let parameters: Vec<AstNodeId> = method
         .parameters
@@ -2147,8 +2176,14 @@ fn build_method(
         .filter(|(index, _parameter)| {
             !(is_enum_constructor && *index < 2 && enum_implicit_formals(&method.parameters))
         })
-        .map(|(_, parameter)| {
-            let ty = build_type_ref(builder, &parameter.parameter_type);
+        .map(|(index, parameter)| {
+            let ty = match &generic {
+                Some((parameters, _)) => build_type_ref(
+                    builder,
+                    &JavaTypeRef::raw_fallback(parameters[index].clone()),
+                ),
+                None => build_type_ref(builder, &parameter.parameter_type),
+            };
             builder.push(
                 AstNodeKind::Parameter(ParameterPayload {
                     name: parameter.name.clone(),
@@ -5208,6 +5243,7 @@ mod tests {
             diagnostics: Vec::new(),
             method_id: None,
             class_name: None,
+            class_tail: None,
             return_is_boolean: false,
             declaring: None,
             candidates: BTreeMap::new(),

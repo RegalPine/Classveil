@@ -2140,13 +2140,7 @@ pub fn reference_class(context: &str, internal_name: &str) -> JavaTypeKind {
         Some((_, last)) => last.split('.').next().unwrap_or(last),
         None => head.rsplit('.').next().unwrap_or(head),
     };
-    let in_scope = tail == own
-        || tail
-            .strip_prefix(own)
-            .is_some_and(|rest| rest.starts_with('$'))
-        || own
-            .strip_prefix(tail)
-            .is_some_and(|rest| rest.starts_with('$'));
+    let in_scope = super::model::member_type_in_scope(own, tail);
     let simple_name = if in_scope {
         innermost
     } else {

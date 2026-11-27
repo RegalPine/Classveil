@@ -100,6 +100,87 @@ pub fn signature_display(text: &str) -> Option<String> {
     }
 }
 
+/// `signature_display` inside the class being restored.
+///
+/// A member type of the same outermost class is in scope by its simple name
+/// (JLS 6.5.5), so the argument of `AtomicReference<LTruthTypeShapes$State;>`
+/// is written `State`, not `TruthTypeShapes.State`. `own_tail` is the binary
+/// tail of the class being projected (`TruthTypeShapes$Snapshot`); an empty
+/// one claims no scope and keeps every spelling qualified.
+pub fn signature_display_in(text: &str, own_tail: &str) -> Option<String> {
+    let mut cursor = SignatureCursor::with_own(text, own_tail);
+    let rendered = cursor.type_signature()?;
+    if cursor.exhausted() {
+        Some(rendered)
+    } else {
+        None
+    }
+}
+
+/// Renders a JVMS 4.7.9.1 method signature as the parameter and return types
+/// the source wrote, inside the class being restored.
+///
+/// The formal header is stepped over (it is spelled separately), the parameter
+/// list and the return type are parsed, and any throws signatures after them
+/// are left unread. A signature that does not parse completely yields `None`
+/// so the caller keeps the erased descriptor types (§4.6).
+pub fn method_signature_display_in(text: &str, own_tail: &str) -> Option<(Vec<String>, String)> {
+    let mut cursor = SignatureCursor::with_own(text, own_tail);
+    if cursor.peek() == Some('<') {
+        cursor.index += 1;
+        while cursor.peek().is_some_and(|ch| ch != '>') {
+            cursor.formal_parameter()?;
+        }
+        if cursor.take() != Some('>') {
+            return None;
+        }
+    }
+    if cursor.take() != Some('(') {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    while cursor.peek()? != ')' {
+        parameters.push(cursor.type_signature()?);
+    }
+    cursor.index += 1;
+    let returned = cursor.type_signature()?;
+    Some((parameters, returned))
+}
+
+/// Whether a member type can be written by its innermost simple name inside
+/// the class being restored (JLS 6.5.5).
+///
+/// Both tails are binary (`TruthTypeShapes$Snapshot`). A type is in scope when
+/// it is the class itself, one of its members, or a member of one of its
+/// enclosing classes - and, since the enclosing scope chain reaches every
+/// sibling under one outermost class, when both share that outermost segment.
+/// The sibling case only claims a spelling when the innermost segment is an
+/// identifier: javac's `Outer$1Local` encodes a class no source can name.
+pub fn member_type_in_scope(own_tail: &str, other_tail: &str) -> bool {
+    if other_tail == own_tail {
+        return true;
+    }
+    if other_tail
+        .strip_prefix(own_tail)
+        .is_some_and(|rest| rest.starts_with('$'))
+    {
+        return true;
+    }
+    if own_tail
+        .strip_prefix(other_tail)
+        .is_some_and(|rest| rest.starts_with('$'))
+    {
+        return true;
+    }
+    let own_outer = own_tail.split('$').next().unwrap_or(own_tail);
+    let other_outer = other_tail.split('$').next().unwrap_or(other_tail);
+    own_outer == other_outer
+        && other_tail
+            .rsplit('$')
+            .next()
+            .is_some_and(|inner| inner.starts_with(|ch: char| ch.is_alphabetic() || ch == '_'))
+}
+
 /// Renders the leading formal type parameter header of a JVMS 4.7.9.1 signature
 /// as the source spelling of each declared parameter, bounds included.
 ///
@@ -153,6 +234,9 @@ struct SignatureCursor {
     index: usize,
     /// Qualified names collected by the walks above.
     binaries: Vec<String>,
+    /// Binary tail of the class being projected, when a walk renders types
+    /// that class's source would write by simple name.
+    own: Option<String>,
 }
 
 impl SignatureCursor {
@@ -161,7 +245,16 @@ impl SignatureCursor {
             chars: text.chars().collect(),
             index: 0,
             binaries: Vec::new(),
+            own: None,
         }
+    }
+
+    fn with_own(text: &str, own_tail: &str) -> Self {
+        let mut cursor = Self::new(text);
+        if !own_tail.is_empty() {
+            cursor.own = Some(own_tail.to_string());
+        }
+        cursor
     }
 
     /// Walks a whole class, field or method signature, collecting names.
@@ -329,6 +422,9 @@ impl SignatureCursor {
     fn class_type(&mut self) -> Option<String> {
         let mut rendered = String::new();
         let mut package = String::new();
+        // The binary tail the scope rule reads: identifiers carry `$` for
+        // nesting, which `identifier` already turned into dots for rendering.
+        let mut tail = String::new();
         loop {
             let name = self.identifier()?;
             if self.peek() == Some('/') {
@@ -338,6 +434,7 @@ impl SignatureCursor {
                 package.push('.');
                 self.index += 1;
                 rendered.clear();
+                tail.clear();
                 continue;
             }
             if rendered.is_empty() && !package.is_empty() {
@@ -348,8 +445,10 @@ impl SignatureCursor {
             }
             if !rendered.is_empty() {
                 rendered.push('.');
+                tail.push('$');
             }
             rendered.push_str(&name);
+            tail.push_str(&name.replace('.', "$"));
             if self.peek() == Some('<') {
                 let args = self.type_arguments()?;
                 rendered.push('<');
@@ -359,6 +458,17 @@ impl SignatureCursor {
             match self.peek()? {
                 ';' => {
                     self.index += 1;
+                    // A member type in scope is written by its innermost name,
+                    // but only when no segment carries type arguments: those
+                    // belong to the qualified spelling and cannot move (§4.4).
+                    if !rendered.contains('<')
+                        && let Some(own) = self.own.as_deref()
+                        && member_type_in_scope(own, &tail)
+                        && let Some(inner) = tail.rsplit('$').next()
+                        && inner.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+                    {
+                        return Some(inner.to_string());
+                    }
                     return Some(rendered);
                 }
                 '.' => self.index += 1,
