@@ -2723,6 +2723,12 @@ fn truth_an_inner_class_keeps_neither_the_link_nor_the_argument_that_feeds_it() 
 /// The link rule reads one constructor at a time, so the guard belongs to the whole
 /// corpus: a synthetic field is never printed, therefore no recovered artifact may name
 /// one, whatever shape the constructor that carries it turned out to have.
+///
+/// One exemption, stated rather than quietly carried: a file read on its own cannot see the
+/// class hosting a bridge, so `access$000(this$0, value)` stays exactly as the compiler wrote
+/// it and takes the link along as its argument. Such a unit is left to
+/// [`truth_corpus_prints_no_compiler_text`], which uses the grouped request the delivery
+/// paths build; every other unit of the corpus has no excuse.
 #[test]
 fn truth_corpus_prints_no_compiler_link() {
     for path in class_files("truth") {
@@ -2732,6 +2738,9 @@ fn truth_corpus_prints_no_compiler_link() {
             .result
             .unwrap_or_else(|| panic!("{name}: truth fixture must publish a result"));
         for unit in &result.compilation_units {
+            if unit.source.contains("access$") {
+                continue;
+            }
             assert!(
                 !unit.source.contains("this$") && !unit.source.contains("val$"),
                 "{name}: a compiler link reached the source:\n{}",
@@ -2739,4 +2748,101 @@ fn truth_corpus_prints_no_compiler_link() {
             );
         }
     }
+}
+
+/// Both halves of the compiler's text, over the request shape the CLI and the desktop
+/// actually build: a directory's class files arrive as one program, which is what lets the
+/// host of a bridge be read alongside the call that names it. Recovered this way the corpus
+/// may not spell a synthetic accessor, the link field a call passes to one, or a captured
+/// local - none of them is declared anywhere in the output, so every one is a symbol javac
+/// cannot find.
+#[test]
+fn truth_corpus_prints_no_compiler_text() {
+    let inputs = class_files("truth")
+        .into_iter()
+        .map(|path| RecoveryInput::ClassBytes(std::fs::read(path).unwrap()))
+        .collect::<Vec<_>>();
+    let request = RecoveryRequest {
+        request_id: classveil_engine::recovery::orchestration::RecoveryRequestId(
+            "truth:program".to_string(),
+        ),
+        inputs,
+        scope: RecoveryScopeDescriptor::Class,
+        options: RecoveryOptions::default(),
+    };
+    let result = recover_with_cancellation(&request, CancellationToken::new())
+        .result
+        .expect("the whole truth corpus must publish a result");
+    for unit in &result.compilation_units {
+        assert!(
+            !unit.source.contains("access$")
+                && !unit.source.contains("this$")
+                && !unit.source.contains("val$"),
+            "compiler text reached a source that cannot declare it:\n{}",
+            unit.source
+        );
+    }
+}
+
+/// JLS 6.6.1 makes a private member reachable only from the class that declares it, so a
+/// nested class - a class file of its own - gets its reads and writes rewritten into calls
+/// to a static `access$NNN` bridge javac writes in the owner. The bridge is `ACC_SYNTHETIC`,
+/// which §5.4 never prints, so the call names a method the output does not declare. Worse,
+/// the receiver it passes is the `this$0` link, which JLS 8.5.1 says the author never named.
+/// Inlining has to restore both halves of the author's expression: the member, and the
+/// statement shape a write or a call was written as. A *static* member keeps its owner as
+/// qualifier, since a bare `stat` resolves to nothing in the nested class (JLS 8.5.2).
+///
+/// `readSecret`, `privOf` and `shoutOf` are the controls: the first needs no bridge at all,
+/// the other two carry a receiver the source spelled out, which must survive.
+#[test]
+fn truth_an_inner_class_reads_a_private_member_back_from_its_bridge() {
+    let bridge = truth_group_sources("TruthBridge", &["Inner", "Sister"]);
+    let inner = bridge
+        .split("public class Inner {")
+        .nth(1)
+        .unwrap_or_default();
+    for spelling in [
+        "return priv;",
+        "priv = value;",
+        "return TruthBridge.stat;",
+        "TruthBridge.stat = value;",
+        "return shout(tail);",
+        "return TruthBridge.twice(n);",
+        "return pkg;",
+        "return TruthBridge.Sister.marked;",
+    ] {
+        assert!(
+            inner.contains(spelling),
+            "the bridge for `{spelling}` was left standing in the source:\n{inner}"
+        );
+    }
+    assert!(
+        !inner.contains("access$"),
+        "a synthetic bridge is never declared, so it may not be named:\n{inner}"
+    );
+    assert!(
+        inner.contains("return other.priv;") && inner.contains("return other.shout(tail);"),
+        "the receiver the author named is not the link the compiler added:\n{inner}"
+    );
+    assert!(
+        inner.contains("return other.secret + secret;"),
+        "a private member of the same class was never bridged, so nothing may move:\n{inner}"
+    );
+    // The two namespaces stay separate (JLS 6.5.6.1): `Inner` declares a method spelled
+    // `priv` and a variable spelled `shout`, and neither of them wins the other's name, so
+    // both bridges still have to fold. Consult the method namespace when dropping a field
+    // receiver and the first of these two leaks the call the compiler wrote.
+    assert!(
+        inner.contains("public String priv() {") && inner.contains("return priv;"),
+        "a method of the same name does not obscure the enclosing field:\n{inner}"
+    );
+    assert!(
+        inner.contains("int shout = this.shout;") && inner.contains("return shout(tail + shout);"),
+        "a variable of the same name does not obscure the enclosing method:\n{inner}"
+    );
+    assert!(
+        bridge.contains("System.out.println(priv + stat + shout(\"l\") + twice(n));"),
+        "a lambda body desugars into the declaring class, which needs no bridge:\n{bridge}"
+    );
 }

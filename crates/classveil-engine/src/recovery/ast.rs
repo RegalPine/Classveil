@@ -8,7 +8,10 @@
 //! expression、control、exception、variable、scope 结构投影为语法节点；无法
 //! 表示的结构落 [`AstNodeKind::UnknownExpression`]/`UnknownStatement` 等
 //! Unknown 节点（ADR-076：Unknown 是正式模型，绝不静默丢弃）。构建过程不做
-//! 常量折叠/死代码删除/内联等转换（§17.4），转换独立于构建。
+//! 常量折叠/死代码删除/内联等转换（§17.4），转换独立于构建。唯一的例外是把
+//! 编译器自己写进 class 的文本换回作者写的文本：内部类构造器的链接形参、以及
+//! `access$NNN` 合成访问器的调用点（§12、JLS 6.6.1、8.5.1）。那些符号带
+//! `ACC_SYNTHETIC`，§5.4 从不输出其声明，留着它们等于引用未声明的成员。
 //!
 //! 遵循冻结决策 11：AST 为独立语言模型；节点引用用稳定 ID；确定性
 //! （集中式 [`NodeIdAllocator`]，无 HashMap 迭代进入输出）。
@@ -18,11 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::model::{
-    InvocationKind, InvocationSurface, JavaClassKind, JavaConstantSemantic, JavaExpressionId,
-    JavaExpressionKind, JavaExpressionSemantic, JavaInvocationSemantic, JavaMethodId,
-    JavaMethodSemantic, JavaModifier, JavaModifierSet, JavaOperator, JavaSemanticModel,
-    JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, JavaVariableId,
-    JavaVariableKind, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
+    InvocationKind, InvocationSurface, JavaClassKind, JavaClassSemantic, JavaConstantSemantic,
+    JavaExpressionId, JavaExpressionKind, JavaExpressionSemantic, JavaInvocationSemantic,
+    JavaMethodId, JavaMethodSemantic, JavaModifier, JavaModifierSet, JavaOperator,
+    JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef,
+    JavaVariableId, JavaVariableKind, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
 use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor};
 
@@ -1378,6 +1381,10 @@ struct Builder {
     /// (JLS 8.8.1, 8.1.3). A creation site has to drop as many arguments, or the
     /// call no longer matches the declaration the same reading produced (§5.2).
     inner_links: BTreeMap<String, u16>,
+    /// Per hosting class and bridge name, what a synthetic accessor does (§5.2, JLS
+    /// 6.6.1). A call of one prints a method the output never declares, so the reading
+    /// of every in-scope class is collected up front for the sites to rewrite.
+    accessors: BTreeMap<(String, String), Access>,
     /// Index of the unit currently being projected.
     unit: usize,
 }
@@ -1453,6 +1460,49 @@ impl Builder {
             return 0;
         };
         usize::from(self.inner_links.get(binary).copied().unwrap_or(0))
+    }
+
+    /// What a call of a synthetic accessor stood for, when the class hosting it came
+    /// with the request. Only the static bridge shape counts: a same-named instance
+    /// method the author wrote is not the compiler's (§5.2, JLS 6.6.1).
+    fn access_for(&self, invocation: &JavaInvocationSemantic) -> Option<&Access> {
+        if invocation.invocation_kind != InvocationKind::Static {
+            return None;
+        }
+        let name = invocation.method.name.as_str();
+        if !name.starts_with("access$") {
+            return None;
+        }
+        let binary = invocation.method.owner.as_ref()?.binary_name.as_deref()?;
+        self.accessors.get(&(binary.to_string(), name.to_string()))
+    }
+
+    /// The receiver spelling a bridge argument stands for. The argument of a bridge is
+    /// always how the source reached the instance: a link field read leaves the
+    /// receiver implicit (`priv`), another instance's link leaves that instance
+    /// (`other.priv`), and anything else is an expression of its own.
+    fn bridge_target(
+        &mut self,
+        id: &JavaExpressionId,
+        method_id: &JavaMethodId,
+        index: &BodyIndex<'_>,
+    ) -> Option<AstNodeId> {
+        match link_of(self, index, id, method_id) {
+            LinkTrace::NotALink => Some(build_expression(self, id, method_id, index)),
+            LinkTrace::This => None,
+            LinkTrace::Through(receiver) => Some(receiver),
+        }
+    }
+
+    /// A node spelling the class that hosts a static member, so the access resolves
+    /// (§8.5). `None` when the member sits in the class being printed.
+    fn owner_node(&mut self, owner: Option<&JavaTypeRef>) -> Option<AstNodeId> {
+        let name = self.foreign_owner(owner)?;
+        Some(self.push(
+            AstNodeKind::Name(NamePayload { name, symbol: None }),
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        ))
     }
 
     /// The owner spelling a member of *another* type has to keep, and the import
@@ -1638,6 +1688,14 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         retiring: BTreeSet::new(),
         delegation_links: 0,
         inner_links: nested_link_formals(&request.nested_models),
+        accessors: access_shapes(
+            &[
+                &[request.model][..],
+                &request.nested_models,
+                &request.extra_models,
+            ]
+            .concat(),
+        ),
         unit: 0,
     };
 
@@ -2629,6 +2687,399 @@ fn nested_link_formals(models: &[&JavaSemanticModel]) -> BTreeMap<String, u16> {
     table
 }
 
+/// What one of the compiler's synthetic accessors really does (JLS 6.6.1).
+///
+/// A private member reached from outside the class that declares it is not accessible at
+/// the instruction level either, so javac writes a static bridge into the owner and
+/// rewrites every use into a call of it. The bridge is `ACC_SYNTHETIC`, so §5.4 never
+/// prints it: a call left standing names a method the output does not declare, and its
+/// arguments arrive as reads of the link fields that are likewise never printed. Each
+/// shape records the author's expression the call was written for, naming its parts by
+/// the bridge parameter that carries them.
+#[derive(Clone)]
+enum Access {
+    /// A read of `field`, on the parameter `receiver` (`None`: a static field).
+    Read {
+        /// Which argument holds the instance, if the member is not static.
+        receiver: Option<usize>,
+        /// The field the source named.
+        field: String,
+    },
+    /// A write `field = <the parameter `value`>`.
+    Write {
+        /// Which argument holds the instance, if the member is not static.
+        receiver: Option<usize>,
+        /// The field the source assigned to.
+        field: String,
+        /// Which argument holds the value.
+        value: usize,
+    },
+    /// A call of `name` on the parameter `receiver`, forwarding `arguments`.
+    Call {
+        /// Which argument holds the receiver (`None`: a static method).
+        receiver: Option<usize>,
+        /// The method the source called.
+        name: String,
+        /// Which arguments the source passed on, in order.
+        arguments: Vec<usize>,
+    },
+}
+
+/// Whether a bridge states one operation on one member of the class that hosts it.
+///
+/// The shape is read out of a body the recovery stages rebuilt, so it is only trusted
+/// once the member it names really belongs to the class: a misread would rewrite a call
+/// into an access the output cannot resolve.
+fn describes(access: &Access, class: &JavaClassSemantic) -> bool {
+    match access {
+        Access::Read { field, .. } | Access::Write { field, .. } => {
+            class.fields.iter().any(|found| &found.name == field)
+        }
+        Access::Call { name, .. } => class.methods.iter().any(|found| &found.name == name),
+    }
+}
+
+/// The operation a bridge body states, or `None` when it states more than one.
+fn access_shape(
+    class: &JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+) -> Option<Access> {
+    let entry = method.body.as_ref()?.entry_block.as_ref()?;
+    let block = index.statements.get(entry)?;
+    if block.statement_kind != JavaStatementKind::Block {
+        return None;
+    }
+    // The body is the one operation the source wrote, plus - for a write - the
+    // hand-back of the value the caller was compiled to discard.
+    let mut core: Option<&JavaExpressionId> = None;
+    for child in &block.children {
+        let statement = index.statements.get(child)?;
+        if !matches!(
+            statement.statement_kind,
+            JavaStatementKind::Expression | JavaStatementKind::Return { .. }
+        ) {
+            return None;
+        }
+        let [only] = statement.expressions.as_slice() else {
+            // A bare `return;` says nothing the caller needs.
+            if statement.expressions.is_empty() && core.is_some() {
+                continue;
+            }
+            return None;
+        };
+        match core {
+            None => core = Some(only),
+            Some(_) if bridge_slot(class, method, index, only).is_some() => {}
+            Some(_) => return None,
+        }
+    }
+    let node = index.expressions.get(core?)?;
+    match &node.expression_kind {
+        JavaExpressionKind::FieldAccess {
+            target,
+            name,
+            is_super: false,
+            ..
+        } => Some(Access::Read {
+            receiver: link_slot(class, method, index, target.as_ref())?,
+            field: name.clone(),
+        }),
+        // The store reaches the model as an assignment whose operands are the
+        // target and the value, exactly the two the source named.
+        JavaExpressionKind::Assignment => {
+            let [target, value] = node.operands.as_slice() else {
+                return None;
+            };
+            let write = index.expressions.get(target)?;
+            let JavaExpressionKind::FieldAccess {
+                target: receiver,
+                name: field,
+                is_super: false,
+                ..
+            } = &write.expression_kind
+            else {
+                return None;
+            };
+            Some(Access::Write {
+                receiver: link_slot(class, method, index, receiver.as_ref())?,
+                field: field.clone(),
+                value: bridge_slot(class, method, index, value)?,
+            })
+        }
+        JavaExpressionKind::MethodInvocation(call) => Some(Access::Call {
+            receiver: link_slot(class, method, index, call.receiver.as_ref())?,
+            name: call.method.name.clone(),
+            arguments: call
+                .arguments
+                .iter()
+                .map(|argument| bridge_slot(class, method, index, argument))
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        _ => None,
+    }
+}
+
+/// Which bridge parameter an expression reads: javac names them `x0`, `x1` … and the
+/// `LocalVariableTable` carries those, so a read reaches the model by that name.
+fn bridge_slot(
+    class: &JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: &JavaExpressionId,
+) -> Option<usize> {
+    let node = index.expressions.get(id)?;
+    let name = match &node.expression_kind {
+        JavaExpressionKind::VariableReference { name, .. } => name.clone()?,
+        other => {
+            let JavaExpressionKind::FieldAccess {
+                target: None, name, ..
+            } = other
+            else {
+                return None;
+            };
+            name.clone()
+        }
+    };
+    let slot = name.strip_prefix('x')?.parse::<usize>().ok()?;
+    (slot < method.parameters.len() && !declared_field(class, &name)).then_some(slot)
+}
+
+/// The receiver a bridge reaches its member through: the parameter holding it, or
+/// `None` when the member is static and the body reads the class itself.
+fn link_slot(
+    class: &JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: Option<&JavaExpressionId>,
+) -> Option<Option<usize>> {
+    Some(match id {
+        None => None,
+        Some(id) => Some(bridge_slot(class, method, index, id)?),
+    })
+}
+
+/// Whether the class declares a field of that name.
+fn declared_field(class: &JavaClassSemantic, name: &str) -> bool {
+    class.fields.iter().any(|field| field.name == name)
+}
+
+/// Per class that hosts them, what each of its synthetic accessors does.
+///
+/// The bridge always sits in the class owning the private member, which for a use inside
+/// a nested class is a model the request delivers alongside (§5.2), so one table can say
+/// what a call written in one class stood for in another. Two bridges sharing one name
+/// are dropped rather than guessed at.
+fn access_shapes(models: &[&JavaSemanticModel]) -> BTreeMap<(String, String), Access> {
+    let mut table: BTreeMap<(String, String), Access> = BTreeMap::new();
+    let mut ambiguous: BTreeSet<(String, String)> = BTreeSet::new();
+    for model in models {
+        for method in &model.class.methods {
+            if !method.is_synthetic || !method.name.starts_with("access$") {
+                continue;
+            }
+            let key = (model.class.binary_name.clone(), method.name.clone());
+            if ambiguous.contains(&key) {
+                continue;
+            }
+            let index = body_index(model, &method.method_id);
+            let Some(access) = access_shape(&model.class, method, &index) else {
+                continue;
+            };
+            if !describes(&access, &model.class) {
+                continue;
+            }
+            if table.insert(key.clone(), access).is_some() {
+                table.remove(&key);
+                ambiguous.insert(key);
+            }
+        }
+    }
+    table
+}
+
+/// Where an expression that reads a compiler link leaves the receiver of the member
+/// access written on it (JLS 8.5.1, 8.1.3).
+enum LinkTrace {
+    /// Not an enclosing-instance read.
+    NotALink,
+    /// This class's own enclosing instance, which the source never names.
+    This,
+    /// Another instance's enclosing instance, which the source named by that instance.
+    Through(AstNodeId),
+}
+
+/// The receiver an access written on an enclosing-instance link is spelled with. The
+/// field is `ACC_SYNTHETIC` and §5.4 never prints it, so `this$0` leaves no receiver,
+/// `other.this$0` leaves `other`, and `this.this$0` leaves nothing to spell either.
+/// A captured-local link (`val$base`) is deliberately absent: its receiver is a local
+/// this class may not even be printed beside, so dropping it would lose a value.
+fn link_of(
+    builder: &mut Builder,
+    index: &BodyIndex<'_>,
+    id: &JavaExpressionId,
+    method_id: &JavaMethodId,
+) -> LinkTrace {
+    let Some(node) = index.expressions.get(id) else {
+        return LinkTrace::NotALink;
+    };
+    let is_link = |name: &str| {
+        name.starts_with("this$")
+            && index
+                .class
+                .fields
+                .iter()
+                .any(|field| field.is_synthetic && field.name == name)
+    };
+    let target = match &node.expression_kind {
+        JavaExpressionKind::VariableReference {
+            name: Some(read), ..
+        } if is_link(read) => {
+            return LinkTrace::This;
+        }
+        JavaExpressionKind::FieldAccess {
+            target,
+            name,
+            is_super: false,
+            ..
+        } if is_link(name) => target.as_ref(),
+        _ => return LinkTrace::NotALink,
+    };
+    let Some(target) = target else {
+        return LinkTrace::This;
+    };
+    match link_of(builder, index, target, method_id) {
+        // A link read through another link is still only that other instance.
+        found @ (LinkTrace::This | LinkTrace::Through(_)) => found,
+        // The receiver is an expression in its own right; rendering it is what the
+        // source wrote before the dot - and `this` is the one spelling that says
+        // nothing, because the enclosing instance is reached implicitly (JLS 8.5.1).
+        LinkTrace::NotALink => {
+            let base = build_expression(builder, target, method_id, index);
+            if matches!(
+                node_slot(builder, base).map(|slot| &slot.kind),
+                Some(AstNodeKind::This)
+            ) {
+                LinkTrace::This
+            } else {
+                LinkTrace::Through(base)
+            }
+        }
+    }
+}
+
+/// Whether a *field* named `name` is still reachable with no receiver once the link drops
+/// (JLS 6.5.2). A field declared here, or a variable in scope, answers to the bare spelling
+/// first, and the one spelling that would not be a guess - `Outer.this.name`, JLS 15.8.4 - is
+/// not a node this model can emit, so such an access is left exactly as it was read.
+/// Methods are not consulted: they sit in a namespace of their own, so a nested class may
+/// declare `priv()` and still read the enclosing `priv` through the bare name
+/// (JLS 6.5.6.1).
+fn outer_field_visible(index: &BodyIndex<'_>, name: &str) -> bool {
+    let taken = |declared: &Option<String>| declared.as_deref() == Some(name);
+    !(index.class.fields.iter().any(|field| field.name == name)
+        || index
+            .variables
+            .values()
+            .any(|variable| taken(&variable.name))
+        || index.materialized.values().any(|stored| stored == name))
+}
+
+/// The same question for a *method* (JLS 6.5.3). Only a method declared by the accessing
+/// class can win the bare name away - a field or a local of the same spelling is in the
+/// other namespace and never obscures a call.
+fn outer_method_visible(index: &BodyIndex<'_>, name: &str) -> bool {
+    !index.class.methods.iter().any(|method| method.name == name)
+}
+
+/// Renders the author's expression a bridge call was written for (§12, JLS 6.6.1), or
+/// `None` when the call site does not carry the arguments the reading assumed - the
+/// call is then left standing rather than rewritten into a guess.
+fn inline_access(
+    builder: &mut Builder,
+    access: Access,
+    owner: Option<&JavaTypeRef>,
+    actuals: &[JavaExpressionId],
+    method_id: &JavaMethodId,
+    index: &BodyIndex<'_>,
+) -> Option<AstNodeKind> {
+    match access {
+        Access::Read { receiver, field } => {
+            let target = match receiver {
+                // A static member of another class keeps its owner: bare `stat` would
+                // resolve to nothing here (§8.5).
+                None => builder.owner_node(owner),
+                Some(slot) => builder.bridge_target(actuals.get(slot)?, method_id, index),
+            };
+            // An implicit receiver is the bare name the source spelled, which has to
+            // still reach this member rather than one of the same name here (JLS 6.5).
+            if receiver.is_some() && target.is_none() && !outer_field_visible(index, &field) {
+                return None;
+            }
+            Some(AstNodeKind::FieldAccess {
+                receiver: target,
+                name: field,
+                is_super: false,
+            })
+        }
+        Access::Write {
+            receiver,
+            field,
+            value,
+        } => {
+            let left = match receiver {
+                None => builder.owner_node(owner),
+                Some(slot) => builder.bridge_target(actuals.get(slot)?, method_id, index),
+            };
+            let right = build_expression(builder, actuals.get(value)?, method_id, index);
+            if receiver.is_some() && left.is_none() && !outer_field_visible(index, &field) {
+                return None;
+            }
+            let target = builder.push(
+                AstNodeKind::FieldAccess {
+                    receiver: left,
+                    name: field,
+                    is_super: false,
+                },
+                AstNodeStatus::Complete,
+                AstProvenance::synthetic(),
+            );
+            Some(AstNodeKind::Assignment {
+                target,
+                operator: "=".to_string(),
+                value: right,
+            })
+        }
+        Access::Call {
+            receiver,
+            name,
+            arguments,
+        } => {
+            let mut forwarded: Vec<AstNodeId> = Vec::with_capacity(arguments.len());
+            for slot in &arguments {
+                let id = actuals.get(*slot)?;
+                forwarded.push(build_expression(builder, id, method_id, index));
+            }
+            let (recv, qualifier) = match receiver {
+                None => (None, builder.foreign_owner(owner)),
+                Some(slot) => (
+                    builder.bridge_target(actuals.get(slot)?, method_id, index),
+                    None,
+                ),
+            };
+            if receiver.is_some() && recv.is_none() && !outer_method_visible(index, &name) {
+                return None;
+            }
+            Some(AstNodeKind::MethodInvocation(MethodInvocationPayload {
+                receiver: recv,
+                qualifier,
+                name,
+                arguments: forwarded,
+            }))
+        }
+    }
+}
+
 /// Whether one statement sits in the constructor's prologue, the part the
 /// `LineNumberTable` reads at or after the constructor's own line: the delegation
 /// to `super`/`this`, and an inner class's stores of its captured names.
@@ -2972,6 +3423,10 @@ fn build_method(
 
 /// 方法体索引：statements/expressions/variables 按 id 建映射。
 struct BodyIndex<'m> {
+    /// The class the body belongs to, so a read can be checked against the members it
+    /// declares: which names are the compiler's links, and which are still reachable
+    /// once a link receiver drops (§5.4, JLS 6.5).
+    class: &'m JavaClassSemantic,
     statements: BTreeMap<JavaStatementId, &'m JavaStatementSemantic>,
     expressions: BTreeMap<JavaExpressionId, &'m JavaExpressionSemantic>,
     /// M4-F's recovered variables, so a declaration can be spelled with the
@@ -3022,6 +3477,7 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
         }
     }
     let mut index = BodyIndex {
+        class: &model.class,
         statements,
         expressions,
         variables,
@@ -5419,6 +5875,28 @@ fn build_expression(
             owner,
             field: _,
         } => {
+            // JLS 8.5.1, 8.1.3: a member reached through the enclosing instance's link is
+            // one the source wrote without naming that instance. The link field is
+            // `ACC_SYNTHETIC` and §5.4 never prints it, so the receiver leaves with it -
+            // but only while the bare name still reaches the member.
+            let link = match target {
+                Some(target) => link_of(builder, index, target, method_id),
+                None => LinkTrace::NotALink,
+            };
+            if !matches!(link, LinkTrace::NotALink) && outer_field_visible(index, name) {
+                return builder.push(
+                    AstNodeKind::FieldAccess {
+                        receiver: match link {
+                            LinkTrace::Through(receiver) => Some(receiver),
+                            _ => None,
+                        },
+                        name: name.clone(),
+                        is_super: false,
+                    },
+                    status,
+                    AstProvenance::synthetic(),
+                );
+            }
             // A read of another type's static field has to keep its owner: bare
             // `UTF_8` resolves to nothing, while the constant pool named
             // `java/nio/charset/StandardCharsets`. An inherited instance field is
@@ -5453,6 +5931,23 @@ fn build_expression(
             _ => AstNodeKind::UnknownExpression("malformed array access".to_string()),
         },
         JavaExpressionKind::MethodInvocation(invocation) => {
+            // JLS 6.6.1: every use of a private member made from outside the class that
+            // declares it goes through a static bridge the compiler wrote in the owner.
+            // The bridge is `ACC_SYNTHETIC`, so §5.4 never prints it and the call names a
+            // method this output does not declare; the hosting class came with the
+            // request, so the author's own expression is what belongs here.
+            if let Some(access) = builder.access_for(invocation).cloned()
+                && let Some(inlined) = inline_access(
+                    builder,
+                    access,
+                    invocation.method.owner.as_ref(),
+                    &invocation.arguments,
+                    method_id,
+                    index,
+                )
+            {
+                return builder.push(inlined, status, AstProvenance::synthetic());
+            }
             // `super.m(...)` keeps no receiver expression of its own, so the
             // qualifier is rebuilt here; every other call renders its receiver.
             let receiver = match invocation.surface {
@@ -6143,6 +6638,7 @@ mod tests {
             retiring: BTreeSet::new(),
             delegation_links: 0,
             inner_links: BTreeMap::new(),
+            accessors: BTreeMap::new(),
             unit: 0,
         }
     }
