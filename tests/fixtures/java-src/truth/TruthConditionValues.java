@@ -1,4 +1,6 @@
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -15,6 +17,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * no {@code -parameters}).
  */
 public class TruthConditionValues {
+    /** A cache the source consults once per call, so a fold may not repeat it. */
+    static Map<String, String> LOOKUP = new HashMap<>();
+
     /** Single comparison as a value: `ifnonnull` diamond over `iconst_0/1`. */
     public static boolean isNull(String text) {
         return text == null;
@@ -163,6 +168,39 @@ public class TruthConditionValues {
     }
 
     /**
+     * The same test, but <em>stored</em> instead of returned. javac branches on
+     * it and materialises {@code iconst_1}/{@code iconst_0} on the two edges, so
+     * the merge of the pair lands in a {@code boolean} local. The merge is the
+     * JVM's spelling of the test, not a choice the author made: reading it back
+     * as {@code a > b} is the source, while a ternary here prints
+     * {@code a <= b ? 0 : 1} - an int where Java has a {@code boolean}.
+     */
+    public static boolean evict(long now, long created, long timeout) {
+        boolean stale = now - created > timeout;
+        if (stale) {
+            record(new String[0]);
+        }
+        return stale;
+    }
+
+    /**
+     * The same {@code iconst_0}/{@code iconst_1} merge received by an {@code int}
+     * local: here the author <em>did</em> write a ternary, and the declared type
+     * is the only thing that tells the two apart. Collapsing this one to the test
+     * would hand a {@code boolean} to an {@code int}.
+     */
+    public static int mark(List<String> items) {
+        int flag = items.isEmpty() ? 0 : 1;
+        return flag + 2;
+    }
+
+    /** A {@code ? 1 : 0} handed straight to a call, with no local to name it. */
+    public static int penalty(boolean hot) {
+        record(new String[hot ? 1 : 0]);
+        return 0;
+    }
+
+    /**
      * Two three-way comparisons in <em>statement</em> position: nothing merges an
      * {@code iconst_0}/{@code iconst_1} pair here, so no ternary fold exists to
      * spell them. The comparison result is published as nothing on purpose - the
@@ -225,6 +263,32 @@ public class TruthConditionValues {
 
     static String[] split(String csv) {
         return csv.split(",");
+    }
+
+    /**
+     * A ternary whose arm is the value a named local holds. The call is stored,
+     * the test reads the local and so does the arm, so copy-propagation leaves the
+     * merge carrying the definition the store wrote instead of the read the arm
+     * block made. Spelled from the definition the fold repeats the cache lookup -
+     * source that compiles and asks the map twice - while spelled from the read it
+     * is the name the author wrote.
+     */
+    public static String cachedOrSnapshot(String key) {
+        String cached = LOOKUP.get(key);
+        return cached != null ? cached : load(key);
+    }
+
+    /** The same arm one level down, where the diamond sits inside a branch. */
+    public static String cachedInside(String key, boolean missing) {
+        String cached = LOOKUP.get(key);
+        if (missing) {
+            return cached != null ? cached : load(key);
+        }
+        return cached;
+    }
+
+    static String load(String key) {
+        return LOOKUP.get("fallback:" + key);
     }
 
     static void record(String[] parts) {

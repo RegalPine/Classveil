@@ -700,9 +700,25 @@ fn truth_boolean_values_are_spelled_as_booleans() {
         source.contains("return text != null;"),
         "isPresent must collapse to the comparison the source wrote:\n{source}"
     );
+    // The promise belongs to the `boolean` methods, and the fixture now also
+    // holds a ternary an `int` context asked for, so the absence cannot be read
+    // off the whole file: it is one check per method that returns a `boolean`.
+    let mut checked = 0usize;
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find("public static boolean ") {
+        let body = &rest[at..];
+        let end = body.find("\n    }").unwrap_or(body.len());
+        let slice = &body[..end];
+        checked += 1;
+        assert!(
+            !slice.contains("? 0 : 1") && !slice.contains("? 1 : 0"),
+            "an int-shaped boolean survived:\n{slice}"
+        );
+        rest = &body[end..];
+    }
     assert!(
-        !source.contains("? 0 : 1") && !source.contains("? 1 : 0"),
-        "an int-shaped boolean survived:\n{source}"
+        checked >= 5,
+        "the fixture stopped exercising boolean-returning methods: {checked}"
     );
     let shapes = truth_sources("TruthTypeShapes");
     assert!(
@@ -1533,5 +1549,129 @@ fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
         !body.contains("metadata.entrySet().iterator().hasNext()")
             && !body.contains("metadata.entrySet().iterator().next()"),
         "the loop test and body must read the declared iterator by name:\n{body}"
+    );
+}
+
+/// A comparison the source <em>stored</em> instead of returned reaches the
+/// decompiler as a branch diamond over `iconst_1`/`iconst_0`. That merge is how
+/// the JVM materialises a test used as a value, so the declaration has to read
+/// back as the test: `now - created <= timeout ? 0 : 1` is not a conversion Java
+/// writes at a `boolean` local, and javac says so - the shape cost
+/// DefaultHmmpConfigService's chunk-assembly eviction a
+/// `int cannot be converted to boolean`.
+#[test]
+fn truth_a_stored_comparison_spells_the_test_and_not_a_ternary() {
+    let source = truth_sources("TruthConditionValues");
+    let body = source
+        .split("boolean evict(")
+        .nth(1)
+        .and_then(|rest| rest.split("int mark(").next())
+        .unwrap_or_default();
+
+    assert!(
+        body.contains("boolean stale = now - created > timeout;"),
+        "the stored test must read as the comparison the source wrote:\n{body}"
+    );
+    assert!(
+        !body.contains("? 0 : 1") && !body.contains("? 1 : 0"),
+        "a merge of the two boolean constants is the test, not a ternary:\n{body}"
+    );
+    assert!(
+        body.contains("if (stale) {") && body.contains("return stale;"),
+        "the reads of the stored test must keep its name:\n{body}"
+    );
+}
+
+/// The premise the collapse above needs is the type of the local that receives
+/// the merge, because `iconst_1` is how both `true` and `1` reach the stack (JVMS
+/// 2.3.6). An `int` local carries no such promise, and neither does a value
+/// handed straight to a call: there the author did write `? 1 : 0`, and printing
+/// the bare test hands a `boolean` to a place Java wants an `int` - which is what
+/// `new AdminDeleteTenantRequest(tenant, force ? 1 : 0)` in
+/// DefaultHmmpAdminService would have lost.
+#[test]
+fn truth_a_ternary_an_int_context_asked_for_keeps_its_arms() {
+    let source = truth_sources("TruthConditionValues");
+    let marked = source
+        .split("int mark(")
+        .nth(1)
+        .and_then(|rest| rest.split("int penalty(").next())
+        .unwrap_or_default();
+    let penalty = source
+        .split("int penalty(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean trip(").next())
+        .unwrap_or_default();
+
+    assert!(
+        marked.contains("int flag = ") && marked.contains("? 1 : 0"),
+        "an int local must keep the ternary the source wrote:\n{marked}"
+    );
+    assert!(
+        penalty.contains("new String[") && penalty.contains("? 0 : 1"),
+        "a merge no boolean local receives must keep its ternary:\n{penalty}"
+    );
+}
+
+/// The arm of a diamond is read back the same way its guard is: copy-propagation
+/// hands the merge the definition a store wrote, and the arm block holds the
+/// `aload` the source actually made. Spelling the arm from the definition repeats
+/// the call the statement already ran - `LOOKUP.get(key)` twice asks the map
+/// twice - and leaves the merge unspelled, which is the
+/// `if (cached != null) { } else { load(key); } return /* unknown */;` shape
+/// DefaultHmmpConfigService's three `return cached != null ? cached :
+/// loadFromSnapshot(key);` sites cost.
+#[test]
+fn truth_a_merge_arm_named_by_its_local_read_folds_into_one_ternary() {
+    let source = truth_sources("TruthConditionValues");
+    let body = source
+        .split("String cachedOrSnapshot(")
+        .nth(1)
+        .and_then(|rest| rest.split("String cachedInside(").next())
+        .unwrap_or_default();
+
+    assert!(
+        body.contains("? load(key) : cached") || body.contains("? cached : load(key)"),
+        "the diamond has to fold into the ternary the source wrote:\n{body}"
+    );
+    assert!(
+        !body.contains("classveil:"),
+        "a folded diamond leaves no placeholder behind:\n{body}"
+    );
+    assert!(
+        !body.contains("if (cached"),
+        "the absorbed branch must not survive as an empty header:\n{body}"
+    );
+    assert_eq!(
+        body.matches("LOOKUP.get(").count(),
+        1,
+        "the stored call belongs to the declaration, not to both it and the arm:\n{body}"
+    );
+}
+
+/// The same arm inside a branch, where the diamond is not the whole method body.
+/// Nothing about the fold changes with the depth, and a premise that only rescues
+/// the top-level shape would leave the nested one unspelled.
+#[test]
+fn truth_a_nested_diamond_arm_also_reads_the_local_the_source_named() {
+    let source = truth_sources("TruthConditionValues");
+    let body = source
+        .split("String cachedInside(")
+        .nth(1)
+        .and_then(|rest| rest.split("String load(").next())
+        .unwrap_or_default();
+
+    assert!(
+        body.contains("? load(key) : cached") || body.contains("? cached : load(key)"),
+        "the ternary inside the branch must fold as the top-level one does:\n{body}"
+    );
+    assert!(
+        !body.contains("classveil:"),
+        "a folded diamond leaves no placeholder behind:\n{body}"
+    );
+    assert_eq!(
+        body.matches("LOOKUP.get(").count(),
+        1,
+        "one lookup in the source is one lookup in the recovered method:\n{body}"
     );
 }

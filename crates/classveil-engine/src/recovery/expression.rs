@@ -39,7 +39,7 @@ use super::adapter::{
     ArrayOpKind, BasicBlockId, BlockParamSource, DefUseInfo, DynamicArgumentFact, DynamicSiteFact,
     FieldAccess, FieldAccessKind, InvokeKind, IrConstant, IrOperation, IrTerminator, IrValue,
     MethodInvocation, MethodSemanticInput, ReferenceClassType, SsaBlock, SsaFunction, SsaKey,
-    ValueId, VerificationType, method_descriptor_text, register_class_or_array_ref,
+    UseSite, ValueId, VerificationType, method_descriptor_text, register_class_or_array_ref,
     register_descriptor_ref, register_internal_name, register_kind, type_ref_from_state,
     verification_type_ref,
 };
@@ -2153,6 +2153,20 @@ impl Ternaries {
                 let (Some(then_value), Some(else_value)) = (true_arm, false_arm) else {
                     continue;
                 };
+                // §12.1 premise 3 asked of the arms rather than the guard: the
+                // merge carries the definition the SSA pass resolved the arm's
+                // read to, and a definition made in a dominating block is a
+                // value the fold would copy instead of moving - the statement
+                // that produced it stays published and the call is written
+                // twice. Where the arm block reads a local back and that read
+                // is what the merge carries, the read is the arm the source
+                // wrote (§9.3).
+                let then_read = arm_local_read(ssa, target, then_value);
+                let else_read = arm_local_read(ssa, fall_through, else_value);
+                let (then_value, else_value) = (
+                    then_read.unwrap_or(then_value),
+                    else_read.unwrap_or(else_value),
+                );
                 // Premise 2: the guard dominates both paths already, so
                 // it only has to be free of effects; premise 3: an arm may
                 // carry an effect only when the fold moves it instead of
@@ -2203,6 +2217,12 @@ impl Ternaries {
                     (then_value, else_value)
                 };
                 found.guard_reads.extend(guard.values());
+                // A read the fold took over from the definition is consumed by
+                // nothing in the SSA graph any more, and §5.3 would drop the
+                // node before the ternary could name it.
+                for read in then_read.into_iter().chain(else_read) {
+                    found.guard_reads.insert(read);
+                }
                 found.recovered.insert(
                     phi_id.0,
                     TernaryFact {
@@ -2696,6 +2716,18 @@ fn condition_local_read(ssa: &SsaFunction, block: &SsaBlock, value: u32) -> Opti
             })
         })
         .then_some(read.0)
+}
+
+/// [`condition_local_read`] for one ternary arm: the read of the named local the
+/// arm stands for, which the SSA pass stepped over the same way it stepped over
+/// a guard's (§12.1 premise 3 read with §9.3).
+///
+/// The arm block is where the read has to sit: an `aload` ahead of the branch is
+/// a value both arms share, and naming the arm after it would move a read out of
+/// the block that made it.
+fn arm_local_read(ssa: &SsaFunction, arm: BasicBlockId, value: u32) -> Option<u32> {
+    let block = ssa.blocks.iter().find(|candidate| candidate.id == arm)?;
+    condition_local_read(ssa, block, value)
 }
 
 /// Whether a diamond's guard and both arms may be gathered into one ternary
@@ -5261,6 +5293,110 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    /// §12.2 read backwards: the plan for a merge whose two arms are the
+    /// boolean constants, which is a branch test used as a value.
+    ///
+    /// javac compiles `boolean stale = a > b;` into a branch on the test with
+    /// `iconst_1` on one edge and `iconst_0` on the other, so the merge of the
+    /// two constants carries no choice the source made: the `?:` is the JVM's
+    /// way of materialising a condition, not Java's way of picking a value.
+    /// `then_value` says what the guard yields where it holds, so `true` there
+    /// makes the value the test itself and `false` makes it the test read on the
+    /// other edge, which §8.3 already knows how to re-spell with the opposite
+    /// operator. Printing the ternary instead leaves `a <= b ? 0 : 1` at a
+    /// `boolean` declaration: unfaithful, and not a conversion Java writes.
+    fn boolean_test_of(&mut self, fact: &TernaryFact) -> Option<Plan> {
+        if !self.merge_receives_boolean(fact.phi) {
+            return None;
+        }
+        let then = self.bool_constant_value(fact.then_value)?;
+        let other = self.bool_constant_value(fact.else_value)?;
+        if then == other {
+            return None;
+        }
+        let guard = if then {
+            fact.guard
+        } else {
+            invert_guard_relation(fact.guard)
+        };
+        Some(match guard {
+            // The tested value is already the boolean, so the merge explains no
+            // node of its own (§6.3).
+            GuardCondition::Truth {
+                value,
+                negated: false,
+            } => Plan::alias(value),
+            GuardCondition::Truth { value, .. } => Plan::node(Spec::Unary {
+                operator: JavaOperator::LogicalNot,
+                operand: Child::Ssa(value),
+            }),
+            GuardCondition::Relation {
+                operator,
+                left,
+                right,
+            } => Plan::node(Spec::Binary {
+                operator,
+                left: Child::Ssa(left),
+                right: Child::Ssa(right),
+            }),
+            // What the opcode compares against lives in the jump and not in the
+            // IR, so it enters as the literal Java writes (§8.3).
+            GuardCondition::AgainstZero { operator, value } => Plan::node(Spec::Binary {
+                operator,
+                left: Child::Ssa(value),
+                right: Child::Added(AddedSpec::NumberSegment {
+                    ordinal: self.next_ordinal(value),
+                    value: 0,
+                }),
+            }),
+            GuardCondition::AgainstNull { operator, value } => Plan::node(Spec::Binary {
+                operator,
+                left: Child::Ssa(value),
+                right: Child::Added(AddedSpec::NullLiteral {
+                    ordinal: self.next_ordinal(value),
+                }),
+            }),
+        })
+    }
+
+    /// Whether a merge of the two boolean constants is the JVM's spelling of a
+    /// test rather than a `?:` the source wrote.
+    ///
+    /// The arms cannot tell the two apart: `iconst_1` is how both `true` and `1`
+    /// reach the stack, because only the verification type collapses `boolean`
+    /// into `int` while the source's own type survives in the debug row (JVMS
+    /// While the source's own type survives in the debug row (JVMS 2.3.6,
+    /// 4.7.13). So the question goes to where the value lands: a `boolean` local
+    /// means the source wrote the test and let the JVM materialise it, while
+    /// `cond ? 1 : 0` handed to an `int` parameter has no such local and keeps
+    /// its ternary (§8.3). Reads of that same local belong to the same lifetime;
+    /// a merge that flows anywhere else - into another merge, into a call - stays
+    /// a ternary, because the rule only collapses what the metadata proves.
+    fn merge_receives_boolean(&self, phi: u32) -> bool {
+        let Some(def_use) = self.input.def_use.as_ref() else {
+            return false;
+        };
+        let uses = def_use.uses_of(ValueId(phi));
+        let slot_of = |access: &UseSite| match self.ssa.value(access.user) {
+            Some(producer) => match &producer.operation {
+                IrOperation::LocalStore { index, .. } | IrOperation::LocalLoad { index } => {
+                    Some(*index)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        !uses.is_empty()
+            && uses.iter().all(|access| {
+                slot_of(access).is_some_and(|slot| {
+                    matches!(
+                        slot_boolean_evidence(self.input, slot),
+                        BooleanEvidence::Boolean
+                    )
+                })
+            })
+    }
+
     /// Plans one SSA value (§7.2 step 2, §8).
     ///
     /// The order of the three pre-checks is load-bearing: a folded value
@@ -5303,6 +5439,11 @@ impl<'a> Resolver<'a> {
             });
         }
         if let Some(fact) = self.ternaries.recovered.get(&value).cloned() {
+            // A merge of `true`/`false` is a condition used as a value, which is
+            // the test and not a ternary (§12.2 read backwards).
+            if let Some(test) = self.boolean_test_of(&fact) {
+                return test;
+            }
             // §8.3: the guard is the one operand the IR cannot hand over
             // as a value, so it enters as an added node and gets its
             // relation back from the branch opcode.
