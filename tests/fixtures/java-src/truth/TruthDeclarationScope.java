@@ -1,5 +1,6 @@
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -189,5 +190,32 @@ public class TruthDeclarationScope {
             return "";
         }
         return copy.get(0);
+    }
+
+    /**
+     * A raw {@code Iterator} states no element type, so the erased
+     * {@code Object} that {@code next()} hands back only becomes a
+     * {@code String} through the cast: it is the source's own text here
+     * and has to survive recovery.
+     */
+    @SuppressWarnings("rawtypes")
+    public static String rawFirst(Iterator it) {
+        return (String) it.next();
+    }
+
+    /**
+     * Two enhanced {@code for}s whose element types differ share the iterator
+     * slot: one declaration cannot answer to both lifetimes, so the recovered
+     * iterator stays raw and both element casts are the source's own text.
+     */
+    public static int mixed(List<String> names, List<Integer> codes) {
+        int total = 0;
+        for (String name : names) {
+            total += name.length();
+        }
+        for (Integer code : codes) {
+            total += code;
+        }
+        return total;
     }
 }

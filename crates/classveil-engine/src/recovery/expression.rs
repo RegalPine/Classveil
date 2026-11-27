@@ -820,6 +820,11 @@ pub struct ExpressionNode {
     pub expression_kind: JavaExpressionKind,
     /// Result type.
     pub expression_type: JavaTypeRef,
+    /// The synthesized signature a collection view's result type was spelled
+    /// from (`Iterator<E>` off `List<E>.iterator()`), when one was proven: the
+    /// synthetic iterator's declaration reads it to type the slot the source
+    /// never named, and the import plan reads the names it mentions (§4.6).
+    pub generic_signature: Option<String>,
     /// Operand expressions in source order (§11.1).
     pub operands: Vec<JavaExpressionId>,
     /// Value semantics.
@@ -4184,6 +4189,7 @@ impl<'a> Resolver<'a> {
                 id: node_id.clone(),
                 expression_kind: kind,
                 expression_type: self.primitive_ref(PrimitiveType::Boolean),
+                generic_signature: None,
                 operands,
                 properties,
                 provenance,
@@ -4505,6 +4511,7 @@ impl<'a> Resolver<'a> {
             id: id.clone(),
             expression_kind: kind.clone(),
             expression_type,
+            generic_signature: self.view_signature(value),
             operands: operands.clone(),
             properties: properties_of(&kind, &effects),
             provenance,
@@ -4598,6 +4605,7 @@ impl<'a> Resolver<'a> {
                 id: id.clone(),
                 expression_kind: kind,
                 expression_type: self.primitive_ref(PrimitiveType::Boolean),
+                generic_signature: None,
                 operands,
                 properties,
                 provenance,
@@ -4701,6 +4709,7 @@ impl<'a> Resolver<'a> {
                 id: id.clone(),
                 expression_kind: kind,
                 expression_type: self.string_ref(),
+                generic_signature: None,
                 operands,
                 properties,
                 provenance,
@@ -5030,6 +5039,7 @@ impl<'a> Resolver<'a> {
             id: id.clone(),
             expression_kind: kind,
             expression_type,
+            generic_signature: None,
             operands,
             properties,
             provenance,
@@ -5263,10 +5273,33 @@ impl<'a> Resolver<'a> {
         else {
             return false;
         };
-        let Some(signature) = inputs
-            .first()
-            .and_then(|receiver| self.receiver_signature(receiver.0, call_offset))
-        else {
+        let Some(receiver) = inputs.first() else {
+            return false;
+        };
+        // A view-call receiver (the synthetic iterator) is typed by the same
+        // synthesized signature its declaration answers to - agreement across
+        // the slot's stores included. Asking anything else here could drop a
+        // cast the raw declaration still needs (JLS 6.4, §9.4). A read of the
+        // slot is forwarded to the value it stores, so the question follows
+        // the store when SSA kept the load spelling.
+        let asked = match self
+            .ssa
+            .value(ValueId(receiver.0))
+            .map(|producer| &producer.operation)
+        {
+            Some(IrOperation::LocalLoad { index }) => self
+                .stored_value_of(*index, call_offset)
+                .unwrap_or(receiver.0),
+            _ => receiver.0,
+        };
+        let Some(signature) = (match self
+            .ssa
+            .value(ValueId(asked))
+            .map(|producer| &producer.operation)
+        {
+            Some(IrOperation::Call { .. }) => self.view_signature(asked),
+            _ => self.receiver_signature(receiver.0, call_offset, 0),
+        }) else {
             return false;
         };
         let Some(arguments) = super::model::signature_type_arguments(&signature) else {
@@ -5278,17 +5311,110 @@ impl<'a> Resolver<'a> {
             == Some(target)
     }
 
+    /// The value the latest store into a slot before one read wrote: the
+    /// declaration the read answers to. A later store owns the slot from its
+    /// offset on (JLS 6.4); the agreement across *all* the slot's stores is
+    /// asked separately, of the value found here.
+    fn stored_value_of(&self, slot: u16, offset: u32) -> Option<u32> {
+        let mut found: Option<(u32, u32)> = None;
+        for block in &self.ssa.blocks {
+            for operation in &block.operations {
+                let Some(stored) = self.ssa.value(*operation) else {
+                    continue;
+                };
+                let IrOperation::LocalStore {
+                    index,
+                    value: stored_value,
+                } = &stored.operation
+                else {
+                    continue;
+                };
+                if *index != slot {
+                    continue;
+                }
+                let Some(start) = self.value_offset(operation.0) else {
+                    continue;
+                };
+                if start > offset {
+                    continue;
+                }
+                if found.is_none_or(|(at, _)| start >= at) {
+                    found = Some((start, stored_value.0));
+                }
+            }
+        }
+        found.map(|(_, value)| value)
+    }
+
+    /// Whether every store into the slots this view value was stored into
+    /// synthesizes the same view signature. javac hands one slot to
+    /// consecutive loops, so the declaration answers to *all* the values the
+    /// slot ever held: two lifetimes over differently-typed collections prove
+    /// no single declaration type, and the cast stays (§9.4).
+    fn view_stores_agree(&self, value: u32) -> bool {
+        let mut slots: Vec<u16> = Vec::new();
+        for block in &self.ssa.blocks {
+            for operation in &block.operations {
+                let Some(stored) = self.ssa.value(*operation) else {
+                    continue;
+                };
+                let IrOperation::LocalStore {
+                    index,
+                    value: stored_value,
+                } = &stored.operation
+                else {
+                    continue;
+                };
+                if stored_value.0 == value && !slots.contains(index) {
+                    slots.push(*index);
+                }
+            }
+        }
+        let mut signature: Option<String> = None;
+        for block in &self.ssa.blocks {
+            for operation in &block.operations {
+                let Some(stored) = self.ssa.value(*operation) else {
+                    continue;
+                };
+                let IrOperation::LocalStore {
+                    index,
+                    value: stored_value,
+                } = &stored.operation
+                else {
+                    continue;
+                };
+                if !slots.contains(index) {
+                    continue;
+                }
+                // Only a view store speaks to the view declaration's type; a
+                // later lifetime that stores something else reads it through
+                // its own calls, never through the view's `next()`.
+                let Some(live) = self.view_signature_unchecked(stored_value.0) else {
+                    continue;
+                };
+                if signature.is_some() && signature.as_ref() != Some(&live) {
+                    return false;
+                }
+                signature = Some(live);
+            }
+        }
+        true
+    }
+
     /// The generic signature of a call receiver, when the receiver's declared
     /// type is stated exactly: a local's `LocalVariableTypeTable` row or an
-    /// own-class field's `Signature` attribute. Any other producer (a call
-    /// result, a cast, a merge) has no such statement to read.
+    /// own-class field's `Signature` attribute. A receiver that is itself a
+    /// view call (`metadata.entrySet().iterator()`) is read one link further:
+    /// the view carries the collection's arguments on, so its signature is
+    /// synthesized from the receiver's own (`collection_view_signature`).
+    /// Any other producer (a cast, a merge) has no such statement to read.
     ///
     /// SSA hands a read the very value the store wrote, so the receiver of
     /// `copy.get(0)` is the allocation the declaration stored, not a load of
     /// the slot. The source still reads it through the local, and the slot
     /// that store wrote - live at the call - states the type the call site
     /// sees; two stores into differently-typed slots prove nothing.
-    fn receiver_signature(&self, value: u32, call_offset: u32) -> Option<String> {
+    fn receiver_signature(&self, value: u32, call_offset: u32, depth: usize) -> Option<String> {
         let producer = self.ssa.value(ValueId(value))?;
         let offset = self.value_offset(value)?;
         match &producer.operation {
@@ -5303,6 +5429,15 @@ impl<'a> Resolver<'a> {
                 ..
             } if access.owner == self.input.owner_class => {
                 self.input.field_signatures.get(&access.name).cloned()
+            }
+            IrOperation::Call { kind, site, inputs } if depth < 3 => {
+                if !matches!(kind, InvokeKind::Virtual | InvokeKind::Interface) {
+                    return None;
+                }
+                let owner = site.owner.as_deref()?;
+                let receiver = inputs.first()?;
+                let base = self.receiver_signature(receiver.0, call_offset, depth + 1)?;
+                super::model::collection_view_signature(owner, &site.name, &base)
             }
             _ => {
                 let mut signature = None;
@@ -5335,6 +5470,35 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The synthesized signature of a collection view result, when the value
+    /// is a view call (`iterator`, `entrySet`, ...) whose receiver's own
+    /// signature is provable - and every store into the slots the value was
+    /// stored into agrees on it. The view carries the receiver's arguments on
+    /// (`collection_view_signature`); a raw or unprovable receiver yields
+    /// `None` and the erased result type stands (§9.4).
+    fn view_signature(&self, value: u32) -> Option<String> {
+        self.view_signature_unchecked(value)
+            .filter(|_| self.view_stores_agree(value))
+    }
+
+    /// The view signature one value proves on its own, before the slot
+    /// agreement is asked; the agreement walk reads this of every store so it
+    /// does not recurse into itself.
+    fn view_signature_unchecked(&self, value: u32) -> Option<String> {
+        let producer = self.ssa.value(ValueId(value))?;
+        let IrOperation::Call { kind, site, inputs } = &producer.operation else {
+            return None;
+        };
+        if !matches!(kind, InvokeKind::Virtual | InvokeKind::Interface) {
+            return None;
+        }
+        let owner = site.owner.as_deref()?;
+        let offset = self.value_offset(value)?;
+        let receiver = inputs.first()?;
+        let base = self.receiver_signature(receiver.0, offset, 0)?;
+        super::model::collection_view_signature(owner, &site.name, &base)
+    }
+
     /// The `LocalVariableTypeTable` row live at one read of a slot; the
     /// `LocalVariableTable` row beside it carries the erased descriptor and
     /// proves no type argument (JVMS 4.7.13/4.7.14).
@@ -5355,6 +5519,22 @@ impl<'a> Resolver<'a> {
     /// one and from the lifted result type otherwise (§9.1).
     fn type_of_value(&mut self, value: u32) -> JavaTypeRef {
         let context = self.context;
+        // A collection view carries its receiver's type arguments on
+        // (`List<E>.iterator()` is `Iterator<E>`), and the synthetic iterator
+        // of an enhanced `for` has no debug row of its own: the view's
+        // synthesized signature is the only statement of its type, more
+        // precise than the erased call result the lifting recorded (§4.6).
+        if let Some(signature) = self.view_signature(value) {
+            let own_tail = self
+                .input
+                .owner_class
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            if let Some(display) = super::model::signature_display_in(&signature, own_tail) {
+                return JavaTypeRef::raw_fallback(display);
+            }
+        }
         // A field read carries the descriptor the constant pool recorded, and a
         // local read carries the one the `LocalVariableTable` recorded, and
         // either is more precise than anything the type analysis can give back:

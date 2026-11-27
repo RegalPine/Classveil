@@ -33,10 +33,11 @@ pub use declarations::{
     JavaAnnotationElement, JavaAnnotationSemantic, JavaClassKind, JavaClassSemantic,
     JavaDeclaration, JavaDeclarationTable, JavaFieldSemantic, JavaMethodKind, JavaMethodSemantic,
     JavaModifier, JavaModifierSet, JavaParameterSemantic, SignatureFacts, Visibility,
-    binary_name_of, classify_class, formal_type_parameter_display, generic_return_argument,
-    member_type_in_scope, method_signature_display_in, parse_formal_type_parameters,
-    primitive_from_descriptor_char, signature_binary_names, signature_display,
-    signature_display_in, signature_type_arguments, source_type_name, split_binary_name,
+    binary_name_of, classify_class, collection_view_signature, formal_type_parameter_display,
+    generic_return_argument, member_type_in_scope, method_signature_display_in,
+    parse_formal_type_parameters, primitive_from_descriptor_char, signature_binary_names,
+    signature_display, signature_display_in, signature_raw_type_arguments,
+    signature_type_arguments, source_type_name, split_binary_name,
 };
 pub use identity::{
     JavaControlId, JavaDeclarationId, JavaExpressionId, JavaFieldId, JavaMethodId, JavaScopeId,

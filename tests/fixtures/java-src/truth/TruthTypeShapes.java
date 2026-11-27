@@ -61,6 +61,11 @@ public class TruthTypeShapes<T extends Comparable<T>> {
         return state.get();
     }
 
+    /** {@code getAndSet} hands back the previous value: same {@code V}. */
+    public State swap(State next) {
+        return state.getAndSet(next);
+    }
+
     /** Class literal on a member type. */
     public static String kind() {
         return TruthTypeShapes.State.class.getName();

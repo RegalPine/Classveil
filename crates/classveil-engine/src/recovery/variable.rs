@@ -1131,18 +1131,36 @@ fn mint_anonymous_slots(
         };
         // The candidate's own conclusion first, the stored value's type second;
         // both are evidence and neither is a guess (§11.1).
-        let variable_type = if candidate.variable_type.resolution == TypeResolutionStatus::Unknown {
-            candidate
-                .initializer
-                .as_ref()
-                .and_then(|value| graph.node(value))
-                .map(|node| node.expression_type.clone())
-                .unwrap_or_else(JavaTypeRef::unknown)
-        } else {
-            candidate.variable_type.clone()
-        };
+        let stored_node = candidate
+            .initializer
+            .as_ref()
+            .and_then(|value| graph.node(value));
+        let mut variable_type =
+            if candidate.variable_type.resolution == TypeResolutionStatus::Unknown {
+                stored_node
+                    .map(|node| node.expression_type.clone())
+                    .unwrap_or_else(JavaTypeRef::unknown)
+            } else {
+                candidate.variable_type.clone()
+            };
         if variable_type.resolution == TypeResolutionStatus::Unknown {
             continue;
+        }
+        // A collection view's synthesized signature is the only statement of
+        // the synthetic iterator's type - the source never named the slot, so
+        // no debug row exists. The expression layer already spelled the type
+        // from it; the signature text rides along for the import plan, which
+        // cannot read qualified names off the rendered display (§4.6, §8.3).
+        //
+        // The expression layer only spells a view signature when every store
+        // into the slot agrees on it (JLS 6.4), so a disagreed slot arrives
+        // here with the erased type and nothing to ride along.
+        let view_signature = stored_node.and_then(|node| node.generic_signature.clone());
+        if let Some(signature) = &view_signature {
+            let own_tail = input.owner_class.rsplit('/').next().unwrap_or_default();
+            if let Some(display) = super::model::signature_display_in(signature, own_tail) {
+                variable_type = JavaTypeRef::raw_fallback(display);
+            }
         }
         let wide = variable_type
             .display_name
@@ -1170,8 +1188,8 @@ fn mint_anonymous_slots(
             }],
             metadata: VariableMetadata {
                 name_origin: NameOrigin::Synthetic,
-                has_generic_signature: false,
-                generic_signature: None,
+                has_generic_signature: view_signature.is_some(),
+                generic_signature: view_signature,
             },
             confidence: SemanticConfidence::Low,
             status: VariableRecoveryStatus::Partial,

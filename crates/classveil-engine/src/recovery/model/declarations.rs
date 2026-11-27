@@ -282,6 +282,100 @@ fn class_argument_erasure(bytes: &[u8], start: usize, end: usize) -> Option<Stri
     }
 }
 
+/// The raw type-argument texts of a field-form class type signature.
+///
+/// Unlike [`signature_type_arguments`], which answers erasures, this keeps
+/// each argument's full signature text: a view signature carries its
+/// arguments on intact, so the nested `Map.Entry<K,V>` of an `entrySet`
+/// view must not lose its own arguments to erasure. A wildcard or a type
+/// variable proves no class type and yields `None` for the whole read;
+/// a raw type answers an empty list (§4.6).
+pub fn signature_raw_type_arguments(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    if bytes.first()? != &b'L' {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() && !matches!(bytes[index], b'<' | b';' | b'.') {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'<') {
+        return Some(Vec::new());
+    }
+    index += 1;
+    let mut arguments = Vec::new();
+    loop {
+        match bytes.get(index)? {
+            b'>' => {
+                if bytes.get(index + 1) == Some(&b'.') {
+                    return None;
+                }
+                return Some(arguments);
+            }
+            b'*' | b'+' | b'-' | b'T' => return None,
+            _ => {
+                let start = index;
+                skip_type_signature(bytes, &mut index)?;
+                arguments.push(std::str::from_utf8(&bytes[start..index]).ok()?.to_string());
+            }
+        }
+    }
+}
+
+/// The signature of the view a standard-library collection method returns.
+///
+/// `Set<E>.iterator()` hands back `Iterator<E>`, `Map<K,V>.entrySet()` hands
+/// back `Set<Map.Entry<K,V>>` (Javadoc contracts, the JDK's class files not
+/// being recovery input). The view carries the receiver's arguments on, so
+/// the synthetic iterator of an enhanced `for` - a slot the source never
+/// named and no `LocalVariableTypeTable` row states - is typed from the
+/// collection it walks. A raw receiver, a wildcard or a type-variable
+/// argument proves nothing and yields `None` (§9.4).
+pub fn collection_view_signature(owner: &str, name: &str, receiver: &str) -> Option<String> {
+    let arguments = signature_raw_type_arguments(receiver)?;
+    let element = arguments.first()?.clone();
+    match (owner, name) {
+        (
+            "java/util/Collection"
+            | "java/util/List"
+            | "java/util/Set"
+            | "java/util/SortedSet"
+            | "java/util/NavigableSet"
+            | "java/util/concurrent/CopyOnWriteArrayList"
+            | "java/util/concurrent/CopyOnWriteArraySet",
+            "iterator" | "listIterator",
+        ) => Some(format!("Ljava/util/Iterator<{element}>;")),
+        (
+            "java/util/Map"
+            | "java/util/concurrent/ConcurrentMap"
+            | "java/util/concurrent/ConcurrentNavigableMap",
+            "entrySet",
+        ) => {
+            let value = arguments.get(1)?.clone();
+            // Each argument's raw text already closes with its own `;`.
+            Some(format!(
+                "Ljava/util/Set<Ljava/util/Map$Entry<{element}{value}>;>;"
+            ))
+        }
+        (
+            "java/util/Map"
+            | "java/util/concurrent/ConcurrentMap"
+            | "java/util/concurrent/ConcurrentNavigableMap",
+            "keySet",
+        ) => Some(format!("Ljava/util/Set<{element}>;")),
+        (
+            "java/util/Map"
+            | "java/util/concurrent/ConcurrentMap"
+            | "java/util/concurrent/ConcurrentNavigableMap",
+            "values",
+        ) => {
+            let value = arguments.get(1)?.clone();
+            Some(format!("Ljava/util/Collection<{value}>;"))
+        }
+        _ => None,
+    }
+}
+
 /// Which type argument of the receiver a standard-library generic method
 /// hands back, when its erased return is `Object`.
 ///
@@ -306,7 +400,7 @@ pub fn generic_return_argument(owner: &str, name: &str, descriptor: &str) -> Opt
         ("java/util/Iterator", "next") => Some(0),
         ("java/util/Map$Entry", "getKey") => Some(0),
         ("java/util/Map$Entry", "getValue") => Some(1),
-        ("java/util/concurrent/atomic/AtomicReference", "get") => Some(0),
+        ("java/util/concurrent/atomic/AtomicReference", "get" | "getAndSet") => Some(0),
         ("java/util/Optional", "get") => Some(0),
         _ => None,
     }

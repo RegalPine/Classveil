@@ -1635,7 +1635,7 @@ fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
         .unwrap_or_default();
 
     assert!(
-        body.contains("Iterator local") && body.contains("= metadata.entrySet().iterator();"),
+        body.contains("local2 = metadata.entrySet().iterator();"),
         "the enhanced for's iterator was never declared:\n{body}"
     );
     assert_eq!(
@@ -2336,6 +2336,80 @@ fn truth_a_cast_a_raw_receiver_needs_stays_spelled() {
     assert!(
         body.contains("(String) raw.get(key)"),
         "the cast a raw receiver needs was dropped:\n{body}"
+    );
+}
+
+/// The iterator of an enhanced `for` is a slot the source never named, so it
+/// has no `LocalVariableTypeTable` row of its own. Its producer is
+/// `coll.iterator()`, and the collection's signature states the element type
+/// the view carries (JLS 4.5.1, `Iterable<E>.iterator()` returns
+/// `Iterator<E>`): the `checkcast` after `next()` is the compiler's text
+/// exactly when that element's erasure is the target. The chain
+/// `metadata.entrySet().iterator()` reads one view further - `Map<K,V>`'
+/// `entrySet()` is `Set<Map.Entry<K,V>>`.
+#[test]
+fn truth_a_cast_the_iterator_view_proves_is_not_spelled() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let twice = scope
+        .split("int twice(")
+        .nth(1)
+        .and_then(|rest| rest.split("String firstOrEmpty(").next())
+        .unwrap_or_default();
+    assert!(
+        !twice.contains("(String)"),
+        "the List<String> parameters prove what next() hands back:\n{twice}"
+    );
+
+    let copy = scope
+        .split("int copyEntries(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean chainLocal(").next())
+        .unwrap_or_default();
+    assert!(
+        !copy.contains("(Map.Entry)"),
+        "the field's Map<String, String> proves the entrySet element:\n{copy}"
+    );
+
+    let shapes = truth_sources("TruthTypeShapes");
+    assert!(
+        shapes.contains("return state.getAndSet(next);"),
+        "AtomicReference<State> proves what getAndSet hands back:\n{shapes}"
+    );
+}
+
+/// A raw `Iterator` parameter states no element type: the erased `Object`
+/// only becomes a `String` through the cast the author wrote, and recovery
+/// must keep it (§9.4: omission needs proof).
+#[test]
+fn truth_a_cast_a_raw_iterator_needs_stays_spelled() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let body = scope.split("String rawFirst(").nth(1).unwrap_or_default();
+    assert!(
+        body.contains("(String)"),
+        "the cast a raw iterator needs was dropped:\n{body}"
+    );
+}
+
+/// javac hands the iterator slot of the first enhanced `for` to the second
+/// (JLS 6.4). When the two lifetimes walk differently-typed collections, one
+/// declaration cannot answer to both: the iterator stays raw and both element
+/// casts are the source's own text. Typing the declaration from the first
+/// lifetime alone would print an assignment the second store cannot take.
+#[test]
+fn truth_a_slot_two_element_types_keeps_the_iterator_raw() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let body = scope
+        .split("int mixed(")
+        .nth(1)
+        .and_then(|rest| rest.split("String rawFirst(").next())
+        .unwrap_or_default();
+    assert!(
+        body.contains("(String)") && body.contains("(Integer)"),
+        "a disagreed slot lost the casts its raw declaration needs:\n{body}"
+    );
+    assert!(
+        !body.contains("Iterator<"),
+        "one lifetime's element type was claimed for the shared slot:\n{body}"
     );
 }
 

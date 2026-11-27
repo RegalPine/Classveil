@@ -5478,6 +5478,7 @@ mod tests {
             id: JavaExpressionId("expr:Test.m:()I:v1".to_string()),
             expression_kind: JavaExpressionKind::Unknown,
             expression_type: JavaTypeRef::unknown(),
+            generic_signature: None,
             operands: Vec::new(),
             properties: JavaExpressionProperties {
                 has_side_effect: Some(true),
