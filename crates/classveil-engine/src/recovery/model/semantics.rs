@@ -911,6 +911,11 @@ pub struct JavaVariableSemantic {
     /// one parsed: the import plan reads the qualified names it mentions, which
     /// the rendered display has already dropped (§4.6, §8.3).
     pub signature: Option<String>,
+    /// Whether `name` is one the recovery minted because the debug metadata
+    /// stated none. A desugared construct is only recognisable as the
+    /// compiler's text through this: the same bytecode carries an iterator loop
+    /// the author spelled and the one JLS 14.14.2 writes (§11.7).
+    pub name_is_synthetic: bool,
     /// Classification.
     pub variable_kind: JavaVariableKind,
     /// Scope the variable belongs to.
@@ -936,6 +941,7 @@ impl JavaVariableSemantic {
             name: None,
             variable_type,
             signature: None,
+            name_is_synthetic: false,
             variable_kind,
             scope_id: None,
             origin,

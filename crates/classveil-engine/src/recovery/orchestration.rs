@@ -1264,6 +1264,10 @@ fn variable_node_of(variable: &JavaVariable) -> JavaVariableSemantic {
     node.name = variable.name.clone();
     node.scope_id = variable.scope.clone();
     node.signature = variable.metadata.generic_signature.clone();
+    // Only the variable stage knows whether a debug row named this slot; the
+    // AST reads that to tell the compiler's iterator from the author's (§11.7).
+    node.name_is_synthetic =
+        variable.metadata.name_origin == super::variable::NameOrigin::Synthetic;
     node
 }
 

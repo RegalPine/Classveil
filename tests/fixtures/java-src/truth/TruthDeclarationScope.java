@@ -218,4 +218,20 @@ public class TruthDeclarationScope {
         }
         return total;
     }
+
+    /**
+     * The shape the compiler writes, spelled out by the author instead. The
+     * bytecode is identical to {@link #twice}'s first loop, but {@code it} is a
+     * name the {@code LocalVariableTable} states, so it is source text: folding
+     * it back into an enhanced {@code for} would report a loop nobody wrote.
+     */
+    public static int spelledLoop(List<String> values) {
+        int total = 0;
+        Iterator<String> it = values.iterator();
+        while (it.hasNext()) {
+            String value = it.next();
+            total += value.length();
+        }
+        return total;
+    }
 }

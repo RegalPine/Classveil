@@ -1625,6 +1625,10 @@ fn truth_an_array_length_test_against_zero_keeps_its_comparison() {
 ///
 /// Asked of the *value* the store defines, every use sits in a block the store
 /// dominates, and the declaration lands where the source had it.
+///
+/// Once the fold retires the iterator the reading moves one level earlier: the
+/// loop header has to carry the collection the source walked, stated once, with
+/// nothing left of the traversal the compiler spelled out.
 #[test]
 fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
     let source = truth_sources("TruthDeclarationScope");
@@ -1635,18 +1639,17 @@ fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
         .unwrap_or_default();
 
     assert!(
-        body.contains("local2 = metadata.entrySet().iterator();"),
-        "the enhanced for's iterator was never declared:\n{body}"
+        body.contains("for (Map.Entry<String, String> entry : metadata.entrySet())"),
+        "the value the loop header reads was never carried into it:\n{body}"
     );
     assert_eq!(
-        body.matches("entrySet().iterator(").count(),
+        body.matches("entrySet()").count(),
         1,
-        "the iterator was re-evaluated at every read instead of named:\n{body}"
+        "the collection was re-evaluated at every read instead of named:\n{body}"
     );
     assert!(
-        !body.contains("metadata.entrySet().iterator().hasNext()")
-            && !body.contains("metadata.entrySet().iterator().next()"),
-        "the loop test and body must read the declared iterator by name:\n{body}"
+        !body.contains(".iterator(") && !body.contains("hasNext("),
+        "the compiler's iterator outlived the fold:\n{body}"
     );
 }
 
@@ -2401,7 +2404,7 @@ fn truth_a_slot_two_element_types_keeps_the_iterator_raw() {
     let body = scope
         .split("int mixed(")
         .nth(1)
-        .and_then(|rest| rest.split("String rawFirst(").next())
+        .and_then(|rest| rest.split("int spelledLoop(").next())
         .unwrap_or_default();
     assert!(
         body.contains("(String)") && body.contains("(Integer)"),
@@ -2410,6 +2413,67 @@ fn truth_a_slot_two_element_types_keeps_the_iterator_raw() {
     assert!(
         !body.contains("Iterator<"),
         "one lifetime's element type was claimed for the shared slot:\n{body}"
+    );
+    // And the loop has to stay spelled out. The cast is this recovery's own
+    // statement that it cannot prove what the iterator yields, and folding on
+    // that evidence gap would assert an enhanced `for` it has no ground for -
+    // which is what JRX-M4-005 §11.7 forbids.
+    assert_eq!(
+        body.matches("hasNext(").count(),
+        2,
+        "an iterator loop whose element type is unproven was folded away:\n{body}"
+    );
+}
+
+/// javac lowers `for (String value : first)` into the iterator loop of JLS
+/// 14.14.2 over a slot the author never declared, so no debug row names it. Once
+/// the collection view types that slot - `Iterator<String>` from
+/// `List<String>.iterator()` - the element arrives with no cast, and the two
+/// statements are the compiler's text: they fold back onto the collection the
+/// source walked (JLS 14.14.2, §11.7).
+#[test]
+fn truth_an_iterable_loop_the_source_never_named_reads_as_an_enhanced_for() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let entries = scope
+        .split("int copyEntries(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean chainLocal(").next())
+        .unwrap_or_default();
+    assert!(
+        entries.contains("for (Map.Entry<String, String> entry : metadata.entrySet())"),
+        "the view of a map's entries stayed a spelled iterator loop:\n{entries}"
+    );
+    let twice = scope
+        .split("int twice(")
+        .nth(1)
+        .and_then(|rest| rest.split("String firstOrEmpty(").next())
+        .unwrap_or_default();
+    assert!(
+        twice.contains("for (String value : first)")
+            && twice.contains("for (String other : second)"),
+        "two loops sharing one iterator slot did not fold onto their collections:\n{twice}"
+    );
+    assert!(
+        !twice.contains("hasNext(") && !twice.contains(".iterator("),
+        "the compiler's iterator survived the fold:\n{twice}"
+    );
+}
+
+/// JRX-M4-005 §11.7: an arbitrary iterator loop must not be simplified. An author
+/// can spell the very shape javac writes, and then the bytecode says the same
+/// thing while the source does not - what tells them apart is that the debug
+/// metadata names this iterator. Folding it would publish a loop nobody wrote.
+#[test]
+fn truth_an_iterator_loop_the_author_named_stays_a_while() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let body = scope.split("int spelledLoop(").nth(1).unwrap_or_default();
+    assert!(
+        body.contains("while (it.hasNext())") && body.contains("String value = it.next();"),
+        "a loop the author spelled was folded away:\n{body}"
+    );
+    assert!(
+        !body.contains("for ("),
+        "the fold read a name the LocalVariableTable states as the compiler's:\n{body}"
     );
 }
 

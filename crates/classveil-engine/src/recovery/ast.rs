@@ -2205,15 +2205,15 @@ fn build_method(
     // A8/A9：方法体。
     let body = method.body.as_ref().and_then(|body| {
         body.entry_block.as_ref().map(|entry| {
-            let node = build_statement(
-                builder,
-                entry,
-                &method.method_id,
-                &body_index(model, &body.method_id),
-            );
+            let index = body_index(model, &body.method_id);
+            // Which names this body minted is the only surviving record of which
+            // locals the source never declared, and JLS 14.14.2 folds on nothing
+            // less (§11.7).
+            let minted = index.minted_names();
+            let node = build_statement(builder, entry, &method.method_id, &index);
             hoist_escapes(builder, node);
             fold_array_seeds(builder, node);
-            fold_enhanced_for(builder, node);
+            fold_enhanced_for(builder, node, &minted);
             drop_redundant_this(builder, node, &parameters);
             node
         })
@@ -2455,6 +2455,20 @@ impl BodyIndex<'_> {
             return;
         }
         self.materialized.insert(value.clone(), name);
+    }
+
+    /// The names this body minted for slots no debug row named.
+    ///
+    /// `synthetic_local_name` only answers when the `LocalVariableTable` states
+    /// nothing for the slot, so a name in here is one the author never wrote -
+    /// which is the difference between the iterator loop JLS 14.14.2 compiles an
+    /// enhanced `for` into and the one a programmer spells out (§11.7).
+    fn minted_names(&self) -> BTreeSet<String> {
+        self.variables
+            .values()
+            .filter(|variable| variable.name_is_synthetic)
+            .filter_map(|variable| variable.name.clone())
+            .collect()
     }
 }
 
@@ -3344,7 +3358,7 @@ fn fold_scope(builder: &mut Builder, node: AstNodeId, visited: &mut BTreeSet<Ast
     }
 }
 
-/// Retires the array loops javac wrote, deepest level first.
+/// Retires the loops javac wrote for an enhanced `for`, deepest level first.
 ///
 /// JLS 14.14.2 compiles `for (byte[] row : tables)` into an iteration the author
 /// never spelled, and the recovery's region stage publishes what the bytecode
@@ -3354,15 +3368,20 @@ fn fold_scope(builder: &mut Builder, node: AstNodeId, visited: &mut BTreeSet<Ast
 /// against the length - and the loop retires all four once its body is known to
 /// open on the element and close on the step.
 ///
+/// The same section spells the loop over an `Iterable` in two statements instead
+/// of four - `#it = coll.iterator(); while (#it.hasNext()) { T value = #it.next();
+/// ... }` - and this pass retires those as well, on evidence the shape alone
+/// cannot carry (§11.7).
+///
 /// This is a pass of its own rather than a stage of `fold_scope` because the loop
 /// it reads is not finished until the level *below* it has been folded: javac
 /// reaches its counter with an `iinc` sitting on the branch that falls through,
 /// so the step lands in an `else` the source never wrote, and it is that arm's
 /// retirement which puts it last in the body. Walking top-down looked at a body
 /// still holding an `if` instead.
-fn fold_enhanced_for(builder: &mut Builder, node: AstNodeId) {
+fn fold_enhanced_for(builder: &mut Builder, node: AstNodeId, minted: &BTreeSet<String>) {
     let mut visited: BTreeSet<AstNodeId> = BTreeSet::new();
-    fold_enhanced_for_scope(builder, node, &mut visited);
+    fold_enhanced_for_scope(builder, node, &mut visited, minted);
 }
 
 /// Folds everything one node nests, then the level it states.
@@ -3370,41 +3389,46 @@ fn fold_enhanced_for_scope(
     builder: &mut Builder,
     node: AstNodeId,
     visited: &mut BTreeSet<AstNodeId>,
+    minted: &BTreeSet<String>,
 ) {
     if !visited.insert(node) {
         return;
     }
     let members = level_members(builder, node).unwrap_or_default();
     for child in members {
-        fold_enhanced_for_scope(builder, child, visited);
+        fold_enhanced_for_scope(builder, child, visited, minted);
     }
     let scopes = node_slot(builder, node)
         .map(|slot| nested_scopes(builder, &slot.kind))
         .unwrap_or_default();
     for scope in scopes {
-        fold_enhanced_for_scope(builder, scope, visited);
+        fold_enhanced_for_scope(builder, scope, visited, minted);
     }
     for body in lambda_bodies(builder, node) {
-        fold_enhanced_for_scope(builder, body, visited);
+        fold_enhanced_for_scope(builder, body, visited, minted);
     }
     // Read the level again: folding what it nests can retire a statement of its own.
     let Some(children) = level_members(builder, node) else {
         return;
     };
-    let folded = fold_enhanced_for_level(builder, &children);
+    let folded = fold_enhanced_for_level(builder, &children, minted);
     if folded != children {
         rewrite_level(builder, node, &folded);
     }
 }
 
-/// One enhanced `for` over an array, which the compiler spells in four statements.
+/// One enhanced `for`, in the statements the compiler wrote for it.
 struct EnhancedForRun {
-    /// Where the seed starts in the level; the loop follows its three statements.
+    /// Where the seed starts in the level.
     seed: usize,
+    /// How many statements the seed holds: three for the array form, one for the
+    /// iterator form. The loop head follows them.
+    span: usize,
     /// The `while` the loop head becomes.
     head: AstNodeId,
-    /// The temporaries the source never named: the array, its length, the counter.
-    temps: [String; 3],
+    /// The temporaries the source never named: the array, its length and the
+    /// counter, or the iterator on its own.
+    temps: Vec<String>,
     /// What the source iterated over, which the seed copied out.
     iterable: AstNodeId,
     /// The element declaration lifted into the loop header.
@@ -3415,18 +3439,29 @@ struct EnhancedForRun {
     rest: Vec<AstNodeId>,
 }
 
-/// Folds the array loops sitting in one statement level.
+/// Folds the loops sitting in one statement level.
 ///
-/// Nothing else may still be holding one of the three temporaries, and each of
+/// Nothing else may still be holding one of the temporaries, and each of
 /// them is a declaration or a plain store, because javac hands one slot to
 /// consecutive loops: the second loop overwrites the first array, whose own
 /// declaration this fold has already retired.
 ///
-/// The iterator form of JLS 14.14.2 is deliberately not matched. The collapsed
-/// signature hands it a raw `Iterator`, so the element arrives through a cast the
-/// source never spelled, and `for (Map.Entry entry : metadata.entrySet())` does not
-/// compile: `Object cannot be converted to Entry`.
-fn fold_enhanced_for_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+/// The iterator form has to clear a bar the array form does not. Its two
+/// statements are exactly what an author writes on reaching for the traversal by
+/// hand, and JRX-M4-005 §11.7 forbids simplifying an arbitrary iterator loop:
+/// `while (it.hasNext()) { String value = it.next(); total += value.length(); }
+/// has to come back as the loop that was spelled. The shape cannot separate the
+/// two readings, so the name does - an iterator this recovery minted answers to
+/// no `LocalVariableTable` row, and a row is the only record the class keeps of
+/// a local the source declared. The element then has to arrive with no cast,
+/// because an `Iterator` does carry its element type: `T value = #it.next()`
+/// compiles under the declared `T`, while a cast left standing proves the view
+/// could not be typed and the enhanced `for` could not have been written.
+fn fold_enhanced_for_level(
+    builder: &mut Builder,
+    children: &[AstNodeId],
+    minted: &BTreeSet<String>,
+) -> Vec<AstNodeId> {
     // One level can hold two loops over the same slots - javac hands them to the
     // second once the first dies - and each of them then names one in a seed the
     // other retires. So the runs are collected first and judged together: a
@@ -3434,19 +3469,23 @@ fn fold_enhanced_for_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec
     // stop, while one surviving outside of it is.
     let mut runs: Vec<EnhancedForRun> = Vec::new();
     let mut index = 0usize;
-    while index + 3 < children.len() {
-        match array_loop_run(builder, children, index) {
+    while index + 1 < children.len() {
+        let run = array_loop_run(builder, children, index)
+            .or_else(|| iterator_loop_run(builder, children, index, minted));
+        match run {
             Some(run) => {
-                // A seed feeds one loop, and the next run starts after its four.
+                // A seed feeds one loop, and the next run starts after its span
+                // and the head the seed drives.
+                let step = run.span + 1;
                 runs.push(run);
-                index += 4;
+                index += step;
             }
             None => index += 1,
         }
     }
     let retired: BTreeSet<AstNodeId> = runs
         .iter()
-        .flat_map(|run| [0, 1, 2, 3].map(|offset| children[run.seed + offset]))
+        .flat_map(|run| (0..=run.span).map(|offset| children[run.seed + offset]))
         .collect();
     let survivors: Vec<AstNodeId> = children
         .iter()
@@ -3474,11 +3513,11 @@ fn fold_enhanced_for_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec
         .collect();
     let folded: BTreeMap<AstNodeId, &EnhancedForRun> = applied_runs
         .iter()
-        .map(|run| (children[run.seed + 3], *run))
+        .map(|run| (children[run.seed + run.span], *run))
         .collect();
     let seeds: BTreeSet<AstNodeId> = applied_runs
         .iter()
-        .flat_map(|run| [0, 1, 2].map(|offset| children[run.seed + offset]))
+        .flat_map(|run| (0..run.span).map(|offset| children[run.seed + offset]))
         .collect();
     let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
     for child in children {
@@ -3514,7 +3553,7 @@ fn array_loop_run(
 ) -> Option<EnhancedForRun> {
     // The copy of the array, its length read off that copy, and a counter at zero,
     // in the order the bytecode runs them.
-    let (array, iterable) = temp_write(builder, children[seed])?;
+    let (array, iterable) = temp_write(builder, *children.get(seed)?)?;
     // A temporary holding a value the source already named is transparent: every
     // read of it comes back under that name, so the length is written
     // `chunks.length` as readily as `#arr.length`. Both spell the loop's array.
@@ -3522,25 +3561,130 @@ fn array_loop_run(
     if let Some(spelled) = name_text(builder, iterable) {
         names.push(spelled);
     }
-    let (length, sized) = temp_write(builder, children[seed + 1])?;
+    let (length, sized) = temp_write(builder, *children.get(seed + 1)?)?;
     if !length_of(builder, sized, &names) {
         return None;
     }
-    let (counter, start) = temp_write(builder, children[seed + 2])?;
+    let (counter, start) = temp_write(builder, *children.get(seed + 2)?)?;
     if literal_index(builder, start)? != 0 {
         return None;
     }
-    let head = children[seed + 3];
+    let head = *children.get(seed + 3)?;
     let (element, body, rest) = array_loop(builder, head, &names, &length, &counter)?;
     Some(EnhancedForRun {
         seed,
+        span: 3,
         head,
-        temps: [array, length, counter],
+        temps: vec![array, length, counter],
         iterable,
         element,
         body,
         rest,
     })
+}
+
+/// The iterator loop one level states at `seed`: one temporary, then the `while`.
+///
+/// The name carries the decision (§11.7). Two statements over an iterator this
+/// recovery minted are the compiler's own text; the same two statements under a
+/// name the `LocalVariableTable` states are a traversal the author spelled out.
+fn iterator_loop_run(
+    builder: &Builder,
+    children: &[AstNodeId],
+    seed: usize,
+    minted: &BTreeSet<String>,
+) -> Option<EnhancedForRun> {
+    // Either the declaration opening the lifetime or the plain store that reuses
+    // the freed slot - `twice` walks two collections on one iterator.
+    let (iterator, call) = temp_write(builder, *children.get(seed)?)?;
+    if !minted.contains(&iterator) {
+        return None;
+    }
+    // `#it = coll.iterator()`: the receiver is the expression the source put
+    // after the colon, and only the bare `iterator()` JLS 14.14.2 calls counts.
+    let iterable = bare_receiver(builder, call, "iterator")?;
+    let head = *children.get(seed + 1)?;
+    let (element, body, rest) = iterator_loop(builder, head, &iterator)?;
+    Some(EnhancedForRun {
+        seed,
+        span: 1,
+        head,
+        temps: vec![iterator],
+        iterable,
+        element,
+        body,
+        rest,
+    })
+}
+
+/// The receiver of a call answering to `method`, when the node is exactly one.
+///
+/// The compiler's `iterator()`, `hasNext()` and `next()` take no argument and
+/// carry no type qualifier; a call that does is the author reaching for some
+/// other method, which this fold knows nothing about.
+fn bare_receiver(builder: &Builder, node: AstNodeId, method: &str) -> Option<AstNodeId> {
+    let AstNodeKind::MethodInvocation(call) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    if call.name != method || !call.arguments.is_empty() || call.qualifier.is_some() {
+        return None;
+    }
+    call.receiver
+}
+
+/// The loop an iterator drives: the element it binds and what is left of the body
+/// once that element moves into the loop header. The iterator form has no step to
+/// lift out, since advancing the iterator *is* reading the element.
+fn iterator_loop(
+    builder: &Builder,
+    node: AstNodeId,
+    iterator: &str,
+) -> Option<(AstNodeId, AstNodeId, Vec<AstNodeId>)> {
+    let AstNodeKind::Loop(payload) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    if !matches!(payload.shape, LoopShape::While) {
+        return None;
+    }
+    // The test is `#it.hasNext()` and nothing beside it: `while (it.hasNext() &&
+    // ready)` was written, not compiled.
+    let names = [iterator.to_string()];
+    match bare_receiver(builder, payload.condition?, "hasNext") {
+        Some(receiver) if reads_any(builder, receiver, &names) => {}
+        _ => return None,
+    }
+    let AstNodeKind::Block(statements) = &node_slot(builder, payload.body)?.kind else {
+        return None;
+    };
+    let [element, rest @ ..] = statements.as_slice() else {
+        return None;
+    };
+    if !element_binds_next(builder, *element, iterator) {
+        return None;
+    }
+    Some((*element, payload.body, rest.to_vec()))
+}
+
+/// Whether one statement is the `T value = #it.next();` the compiler binds.
+fn element_binds_next(builder: &Builder, node: AstNodeId, iterator: &str) -> bool {
+    let Some(AstNodeKind::LocalVariableDeclaration(local)) =
+        node_slot(builder, node).map(|slot| &slot.kind)
+    else {
+        return false;
+    };
+    let [declarator] = local.declarators.as_slice() else {
+        return false;
+    };
+    if declarator.name.is_empty() {
+        return false;
+    }
+    let Some(initializer) = declarator.initializer else {
+        return false;
+    };
+    match bare_receiver(builder, initializer, "next") {
+        Some(receiver) => reads_any(builder, receiver, &[iterator.to_string()]),
+        None => false,
+    }
 }
 
 /// The single name one statement writes, and the value it writes into it.
