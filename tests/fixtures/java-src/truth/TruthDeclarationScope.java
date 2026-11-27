@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -174,5 +175,19 @@ public class TruthDeclarationScope {
             total += other.length();
         }
         return total;
+    }
+
+    /**
+     * A local whose type arguments only the {@code LocalVariableTypeTable}
+     * states: the {@code LocalVariableTable} descriptor of {@code copy} is the
+     * erased {@code Ljava/util/List;}, so reading it alone declares a raw
+     * {@code List} and every {@code get} off it hands back {@code Object}.
+     */
+    public static String firstOrEmpty(List<String> values) {
+        List<String> copy = new ArrayList<String>(values);
+        if (copy.isEmpty()) {
+            return "";
+        }
+        return copy.get(0);
     }
 }

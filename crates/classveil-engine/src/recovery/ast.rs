@@ -2567,6 +2567,16 @@ fn build_statement(
                 .iter()
                 .map(|var| index.variables.get(var).copied())
                 .collect::<Vec<Option<&JavaVariableSemantic>>>();
+            // A generic local's type was spelled from its `LocalVariableTypeTable`
+            // signature; the qualified names that signature mentions are the import
+            // evidence the rendered display dropped (§8.3).
+            for variable in resolved.iter().flatten() {
+                let facts = variable
+                    .signature
+                    .as_deref()
+                    .map(super::model::SignatureFacts::parse);
+                builder.needs_signature(facts.as_ref());
+            }
             let declared_type = resolved
                 .iter()
                 .flatten()

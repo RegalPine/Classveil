@@ -1263,6 +1263,7 @@ fn variable_node_of(variable: &JavaVariable) -> JavaVariableSemantic {
     );
     node.name = variable.name.clone();
     node.scope_id = variable.scope.clone();
+    node.signature = variable.metadata.generic_signature.clone();
     node
 }
 

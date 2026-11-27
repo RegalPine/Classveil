@@ -290,6 +290,8 @@ pub struct VariableMetadata {
     pub name_origin: NameOrigin,
     /// 是否带泛型 `Signature`。
     pub has_generic_signature: bool,
+    /// 定型所用的 `LocalVariableTypeTable` 签名文本（§4.6）。
+    pub generic_signature: Option<String>,
 }
 
 /// 一个 Java 变量（§6.1）。
@@ -849,6 +851,7 @@ impl<'a> VariableRun<'a> {
                     metadata: VariableMetadata {
                         name_origin: NameOrigin::Synthetic,
                         has_generic_signature: false,
+                        generic_signature: None,
                     },
                     confidence: SemanticConfidence::High,
                     status: VariableRecoveryStatus::Complete,
@@ -921,6 +924,7 @@ impl<'a> VariableRun<'a> {
                         NameOrigin::Synthetic
                     },
                     has_generic_signature: false,
+                    generic_signature: None,
                 },
                 confidence: SemanticConfidence::Certain,
                 status: VariableRecoveryStatus::Complete,
@@ -984,8 +988,26 @@ impl<'a> VariableRun<'a> {
                 continue;
             }
             let descriptor = facts.first().map(|f| f.descriptor.as_str()).unwrap_or("");
-            let variable_type = type_ref_from_field_descriptor(descriptor);
-            let has_generic = facts.iter().any(|f| f.from_type_table);
+            // The `LocalVariableTypeTable` row states the type the source
+            // declared; the `LocalVariableTable` descriptor erases its arguments
+            // (`List<String>` is `Ljava/util/List;`, JVMS 4.7.13/4.7.14). A
+            // signature that parses completely is the declared type, spelled in
+            // the scope of the declaring class; otherwise the erased one is kept,
+            // never a guessed generic (§4.6).
+            let own_tail = self
+                .input
+                .owner_class
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            let generic_fact = facts.iter().find(|fact| fact.from_type_table);
+            let generic = generic_fact
+                .and_then(|fact| super::model::signature_display_in(&fact.descriptor, own_tail));
+            let variable_type = match &generic {
+                Some(display) => JavaTypeRef::raw_fallback(display.clone()),
+                None => type_ref_from_field_descriptor(descriptor),
+            };
+            let has_generic = generic_fact.is_some();
             let provenance = SemanticOrigin::from_analysis(vec![SourceOrigin::metadata(format!(
                 "lvt:{slot}:{name}"
             ))]);
@@ -1005,6 +1027,9 @@ impl<'a> VariableRun<'a> {
                 metadata: VariableMetadata {
                     name_origin: NameOrigin::DebugMetadata,
                     has_generic_signature: has_generic,
+                    generic_signature: generic
+                        .as_ref()
+                        .and_then(|_| generic_fact.map(|fact| fact.descriptor.clone())),
                 },
                 confidence: if has_generic {
                     SemanticConfidence::High
@@ -1146,6 +1171,7 @@ fn mint_anonymous_slots(
             metadata: VariableMetadata {
                 name_origin: NameOrigin::Synthetic,
                 has_generic_signature: false,
+                generic_signature: None,
             },
             confidence: SemanticConfidence::Low,
             status: VariableRecoveryStatus::Partial,

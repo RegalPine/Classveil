@@ -907,6 +907,10 @@ pub struct JavaVariableSemantic {
     pub name: Option<String>,
     /// Variable type; never guessed (§10.5).
     pub variable_type: JavaTypeRef,
+    /// The `LocalVariableTypeTable` signature the type was spelled from, when
+    /// one parsed: the import plan reads the qualified names it mentions, which
+    /// the rendered display has already dropped (§4.6, §8.3).
+    pub signature: Option<String>,
     /// Classification.
     pub variable_kind: JavaVariableKind,
     /// Scope the variable belongs to.
@@ -931,6 +935,7 @@ impl JavaVariableSemantic {
             declaration_id: None,
             name: None,
             variable_type,
+            signature: None,
             variable_kind,
             scope_id: None,
             origin,

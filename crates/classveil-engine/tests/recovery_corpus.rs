@@ -1568,6 +1568,7 @@ fn truth_a_local_opened_by_a_printable_merge_keeps_its_declaration() {
     let chain = source
         .split("boolean chainLocal(")
         .nth(1)
+        .and_then(|rest| rest.split("int assemble()").next())
         .unwrap_or_default();
     assert!(
         chain.contains("boolean present = "),
@@ -2269,6 +2270,24 @@ fn truth_a_constructor_that_names_no_delegate_leaves_the_inserted_call_out() {
             "`{name}` states no explicit constructor call anywhere:\n{source}"
         );
     }
+}
+
+/// A local's type arguments live only in the `LocalVariableTypeTable`: the
+/// `LocalVariableTable` descriptor of `copy` is the erased `Ljava/util/List;`.
+/// Reading the descriptor alone declares a raw `List`, and the source's
+/// `List<String> copy` is a different type to javac - every `get` off the raw
+/// one hands back `Object` (JVMS 4.7.14, §4.6).
+#[test]
+fn truth_a_local_declaration_keeps_the_type_the_lvt_erased() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let body = scope
+        .split("String firstOrEmpty(")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        body.contains("List<String> copy ="),
+        "the local was declared with its erased descriptor type:\n{body}"
+    );
 }
 
 /// A second write into a local names its value with the variable the method
