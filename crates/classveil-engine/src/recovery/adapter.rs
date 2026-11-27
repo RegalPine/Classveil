@@ -1318,6 +1318,26 @@ fn local_variable_tables(code: &CodeAttribute) -> Vec<Table<'_>> {
     tables
 }
 
+/// The `LineNumberTable` of one code attribute, `(offset, line)` in offset order.
+///
+/// JVMS 4.7.12 states the entries in ascending `start_pc`, but the order is what
+/// the lookup relies on and a hand-written or re-packed class file is not owed
+/// trust, so the table is sorted rather than assumed. An absent table - every
+/// method of a `-g:none` class file - yields nothing, and the folds that read it
+/// decline.
+fn line_numbers(code: &CodeAttribute) -> Vec<(u32, u16)> {
+    let mut entries = known_attributes(&code.attributes)
+        .filter_map(|known| match known {
+            KnownAttribute::LineNumberTable(table) => Some(&table.entries),
+            _ => None,
+        })
+        .flatten()
+        .map(|entry| (u32::from(entry.start_pc), entry.line_number))
+        .collect::<Vec<_>>();
+    entries.sort_unstable();
+    entries
+}
+
 /// Findings produced while assembling declarations from M1 metadata.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DeclarationFacts {
@@ -1618,6 +1638,11 @@ fn method_semantic(
     // has no source declaration, so it must survive into the model or projection
     // has nothing to filter a compiler-generated member against.
     semantic.is_synthetic = flags & method_flags::SYNTHETIC != 0;
+    // Which source line a store belongs to is the only record of whether the
+    // statement sat on a field declaration or in the constructor body (JLS 8.7),
+    // so the table rides with the method rather than staying in the class file.
+    semantic.line_table =
+        crate::semantic::input::code_attribute(method).map_or_else(Vec::new, line_numbers);
     semantic.thrown_types =
         exceptions_attribute(&method.attributes).map_or_else(Vec::new, |list| {
             resolved_names(class_file, &list.exception_index_table)

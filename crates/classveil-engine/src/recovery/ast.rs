@@ -22,7 +22,7 @@ use super::model::{
     JavaExpressionKind, JavaExpressionSemantic, JavaInvocationSemantic, JavaMethodId,
     JavaMethodSemantic, JavaModifier, JavaModifierSet, JavaOperator, JavaSemanticModel,
     JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef, JavaVariableId,
-    JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
+    JavaVariableKind, JavaVariableSemantic, SemanticConfidence, SemanticNodeStatus,
 };
 use crate::classfile::descriptor::{BaseType, FieldType, parse_method_descriptor};
 
@@ -1368,6 +1368,9 @@ struct Builder {
     /// generic text (`List<Map.Entry<K,V>>`) or inside a formal type parameter
     /// (`<V extends Foo>`), and only the place that wrote it knows.
     spelled: BTreeMap<usize, BTreeSet<String>>,
+    /// Statements the constructor holds only because the compiler copied them
+    /// from a field declaration; the block renderer drops them (§17, JLS 8.7).
+    retiring: BTreeSet<JavaStatementId>,
     /// Index of the unit currently being projected.
     unit: usize,
 }
@@ -1615,6 +1618,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         candidates: BTreeMap::new(),
         signature_names: BTreeMap::new(),
         spelled: BTreeMap::new(),
+        retiring: BTreeSet::new(),
         unit: 0,
     };
 
@@ -1778,6 +1782,9 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
     let static_initializers = static_initializer_index
         .as_ref()
         .and_then(|index| foldable_static_initializers(class, index));
+    // JLS 8.7's other half: the instance variable initializers, which javac
+    // copies into every constructor instead of collecting into one method.
+    let instance_folds = instance_initializer_folds(class, model);
     for field in &class.fields {
         if field.is_enum_constant {
             enum_constants.push(field.name.clone());
@@ -1786,7 +1793,7 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         if field.is_synthetic {
             continue;
         }
-        let initializer = static_initializers
+        let static_side = static_initializers
             .as_ref()
             .and_then(|initializers| initializers.get(&field.name))
             .zip(
@@ -1795,7 +1802,16 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
                     .zip(static_initializer_index.as_ref()),
             )
             .map(|(value, (method_id, index))| (value, method_id, index));
-        members.push(build_field(builder, field, initializer));
+        let instance_side = instance_folds
+            .source
+            .as_ref()
+            .and_then(|(method_id, index)| {
+                instance_folds
+                    .by_field
+                    .get(&field.name)
+                    .map(|value| (value, method_id, index))
+            });
+        members.push(build_field(builder, field, static_side.or(instance_side)));
     }
     for method in &class.methods {
         if method.is_synthetic
@@ -1811,7 +1827,12 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
             // Every statement moved onto a field declaration above.
             continue;
         }
-        let node = build_method(builder, method, model);
+        let node = build_method(
+            builder,
+            method,
+            model,
+            instance_folds.retired.get(&method.method_id),
+        );
         if method.method_kind == super::model::JavaMethodKind::StaticInitializer {
             // Only reached when the fold above declined: the statements are
             // kept, as the static block they then are.
@@ -2063,6 +2084,346 @@ fn foldable_static_initializers(
     Some(by_field)
 }
 
+/// One declaration initializer a constructor restates: the field it writes, the
+/// statement writing it, and the value the source put on the declaration.
+struct CopiedField {
+    name: String,
+    statement: JavaStatementId,
+    value: JavaExpressionId,
+}
+
+/// One constructor read for the copies its body holds.
+struct ConstructorCopies<'m> {
+    method_id: JavaMethodId,
+    index: BodyIndex<'m>,
+    copied: Vec<CopiedField>,
+}
+
+impl ConstructorCopies<'_> {
+    /// Whether this constructor restates one field's initializer.
+    fn holds(&self, name: &str) -> bool {
+        self.copied.iter().any(|field| field.name == name)
+    }
+}
+
+/// The result of reading a class's constructors for JLS 8.7's copies.
+struct InstanceFolds<'m> {
+    /// The initializers that reached their field declarations.
+    by_field: BTreeMap<String, JavaExpressionId>,
+    /// The body those initializers are rendered out of.
+    source: Option<(JavaMethodId, BodyIndex<'m>)>,
+    /// Per constructor, the statements that are no longer its own text.
+    retired: BTreeMap<JavaMethodId, BTreeSet<JavaStatementId>>,
+}
+
+/// The instance variable initializers javac copied into the constructors, and
+/// the statements that therefore are not the constructor's own text.
+///
+/// JLS 8.7 runs an instance variable initializer as part of every constructor,
+/// after the delegation to `Object` and before the body, and JVMS 2.9.2 shows
+/// the result: `<init>` holds `this.tags = new HashMap();` for a field the source
+/// declared as `Map<String, String> tags = new HashMap<>()`. The class therefore
+/// arrives with a bare field and a constructor stating an assignment nobody wrote
+/// there.
+///
+/// Shape separates nothing - `TruthCallSite` opens its only constructor with
+/// `this.createdAt = System.currentTimeMillis();` as author text, and the two are
+/// the same four instructions. The `LineNumberTable` separates them: javac
+/// attributes a copied store to the line of the declaration, which precedes the
+/// line the constructor's first instruction carries, while a store written in the
+/// body carries its own line, at or after it (JRX-M4-011 §6.5: 字段声明与初始化表达式
+/// 的对应必须有明确证据). A class file with no table - `-g:none` - states nothing
+/// and the fold stays out.
+///
+/// The copies are a prefix: the scan stops at the first statement that is not
+/// one, and everything after that first body statement is body.
+///
+/// A field folds only when every constructor that copied anything copied it.
+/// JVMS 2.9.2 puts each instance initializer into *every* constructor that does
+/// not delegate, and they are the same generated text; a constructor that lacks
+/// the copy therefore says the declaration never had an initializer, and moving
+/// it would give that constructor a field write its own source never made.
+/// Constructors holding no copy at all are exempt - those are the ones delegating
+/// to a sibling with `this(...)`, which runs the copies on their behalf.
+fn instance_initializer_folds<'m>(
+    class: &super::model::JavaClassSemantic,
+    model: &'m JavaSemanticModel,
+) -> InstanceFolds<'m> {
+    let mut copies: Vec<ConstructorCopies<'m>> = Vec::new();
+    for method in class.methods.iter().filter(|method| {
+        method.method_kind == super::model::JavaMethodKind::Constructor && !method.is_synthetic
+    }) {
+        let Some(entry) = method
+            .body
+            .as_ref()
+            .and_then(|body| body.entry_block.as_ref())
+        else {
+            continue;
+        };
+        let index = body_index(model, &method.method_id);
+        let Some(block) = index.statements.get(entry) else {
+            continue;
+        };
+        if block.statement_kind != JavaStatementKind::Block {
+            continue;
+        }
+        // The constructor's own line is what the table records for its first
+        // instruction, which is where the delegation (or an inner class's capture
+        // stores) sits: the body's text and the copied declarations divide there.
+        let Some(header) = method.line_at(0) else {
+            continue;
+        };
+        let mut copied: Vec<CopiedField> = Vec::new();
+        for child in &block.children {
+            // What the table reads at or after the constructor's own line opens
+            // the method: the delegation, and for an inner class the stores of its
+            // captures. The copies follow them, so a body statement can only be
+            // recognised once one copy has been read (JRX-M4-011 §6.5).
+            if copied.is_empty() && is_prologue(method, &index, child, header) {
+                continue;
+            }
+            let Some((name, value)) = copied_initializer(class, method, &index, child, header)
+            else {
+                break;
+            };
+            if copied.iter().any(|field| field.name == name) {
+                // A second write to one field: the first is not provably the
+                // declaration's, so nothing here is.
+                break;
+            }
+            copied.push(CopiedField {
+                name,
+                statement: child.clone(),
+                value,
+            });
+        }
+        if copied.is_empty() {
+            continue;
+        }
+        copies.push(ConstructorCopies {
+            method_id: method.method_id.clone(),
+            index,
+            copied,
+        });
+    }
+    let mut folds = InstanceFolds {
+        by_field: BTreeMap::new(),
+        source: None,
+        retired: BTreeMap::new(),
+    };
+    let Some(first) = copies.first() else {
+        return folds;
+    };
+    for field in &first.copied {
+        if copies[1..].iter().all(|other| other.holds(&field.name)) {
+            folds
+                .by_field
+                .insert(field.name.clone(), field.value.clone());
+        }
+    }
+    if folds.by_field.is_empty() {
+        return folds;
+    }
+    for read in &copies {
+        for field in &read.copied {
+            if folds.by_field.contains_key(&field.name) {
+                folds
+                    .retired
+                    .entry(read.method_id.clone())
+                    .or_default()
+                    .insert(field.statement.clone());
+            }
+        }
+    }
+    // The text is rendered out of one body's index; ids of another body's
+    // identical copy are not in it.
+    let first = copies.remove(0);
+    folds.source = Some((first.method_id, first.index));
+    folds
+}
+
+/// One constructor statement that is the copy of a declaration initializer: a
+/// plain `this.field = value;` the `LineNumberTable` attributes to a line before
+/// the constructor's own.
+fn copied_initializer(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: &JavaStatementId,
+    header: u16,
+) -> Option<(String, JavaExpressionId)> {
+    let statement = index.statements.get(id)?;
+    if statement.statement_kind != JavaStatementKind::Expression {
+        return None;
+    }
+    // A store the table places at or after the constructor's own first line is
+    // the body's; only one before it can be a declaration's copy.
+    if statement_line(method, statement)? >= header {
+        return None;
+    }
+    let [assignment_id] = statement.expressions.as_slice() else {
+        return None;
+    };
+    let assignment = index.expressions.get(assignment_id)?;
+    if assignment.expression_kind != JavaExpressionKind::Assignment {
+        return None;
+    }
+    let [target_id, value_id] = assignment.operands.as_slice() else {
+        return None;
+    };
+    let target = index.expressions.get(target_id)?;
+    let JavaExpressionKind::FieldAccess {
+        target: receiver,
+        name,
+        is_super: false,
+        ..
+    } = &target.expression_kind
+    else {
+        return None;
+    };
+    // `this.field`, spelled or implicit: a write through anything else is the
+    // body's own work on another object.
+    if !matches!(
+        receiver
+            .as_ref()
+            .and_then(|id| index.expressions.get(id))
+            .map(|node| &node.expression_kind),
+        None | Some(JavaExpressionKind::ThisReference)
+    ) {
+        return None;
+    }
+    let field = class.fields.iter().find(|field| field.name == *name)?;
+    if field.modifiers.contains(JavaModifier::Static)
+        || field.is_synthetic
+        || field.constant_value.is_some()
+    {
+        return None;
+    }
+    if !initializer_value_is_declared(class, method, index, value_id) {
+        return None;
+    }
+    Some((name.clone(), value_id.clone()))
+}
+
+/// Whether one statement sits in the constructor's prologue, the part the
+/// `LineNumberTable` reads at or after the constructor's own line: the delegation
+/// to `super`/`this`, and an inner class's stores of its captured names.
+fn is_prologue(
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: &JavaStatementId,
+    header: u16,
+) -> bool {
+    index
+        .statements
+        .get(id)
+        .and_then(|statement| statement_line(method, statement))
+        .is_some_and(|line| line >= header)
+}
+
+/// The source line a statement begins on, read off the method's
+/// `LineNumberTable` at the earliest offset its evidence names (JVMS 4.7.12).
+fn statement_line(method: &JavaMethodSemantic, statement: &JavaStatementSemantic) -> Option<u16> {
+    let offset = statement
+        .origin
+        .sources
+        .iter()
+        .filter_map(|source| source.bytecode_offset())
+        .min()?;
+    method.line_at(offset)
+}
+
+/// Whether the value of a copied initializer states nothing but what a field
+/// declaration is allowed to state.
+///
+/// JLS 8.3.3 keeps a constructor's parameters and locals out of its class's
+/// variable initializers, so a value reading one is the body's own work whatever
+/// the line table claims. A `val$` capture of an enclosing method's local is the
+/// same value wearing a field's name, and a lambda is not hoistable either: its
+/// text lives in a synthetic method this graph cannot see into, so moving it onto
+/// a declaration could print a name only that method knows.
+fn initializer_value_is_declared(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    root: &JavaExpressionId,
+) -> bool {
+    let mut pending = vec![root.clone()];
+    let mut seen: BTreeSet<JavaExpressionId> = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(node) = index.expressions.get(&id) else {
+            return false;
+        };
+        match &node.expression_kind {
+            JavaExpressionKind::Unknown | JavaExpressionKind::Lambda { .. } => return false,
+            JavaExpressionKind::MethodInvocation(call)
+                if call.invocation_kind == InvocationKind::Dynamic =>
+            {
+                return false;
+            }
+            JavaExpressionKind::VariableReference { variable, name } => {
+                if name.as_deref().is_some_and(|written| {
+                    method
+                        .parameters
+                        .iter()
+                        .any(|parameter| parameter.name.as_deref() == Some(written))
+                }) {
+                    return false;
+                }
+                let reads_field = variable
+                    .as_ref()
+                    .and_then(|id| index.variables.get(id))
+                    .is_some_and(|found| found.variable_kind == JavaVariableKind::Field);
+                if !reads_field {
+                    return false;
+                }
+            }
+            JavaExpressionKind::FieldAccess { name, .. }
+                if class
+                    .fields
+                    .iter()
+                    .any(|field| field.name == *name && field.is_synthetic) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        pending.extend(expression_children(node).into_iter().cloned());
+    }
+    true
+}
+
+/// Every expression one node nests, whether or not `operands` already lists it.
+///
+/// `operands` is the source-order list the renderer walks (JRX-M4-002 §7.1); an
+/// invocation keeps its receiver and arguments in its own struct and an array
+/// creation its dimensions, so a walk looking for a name has to ask both places.
+fn expression_children(node: &JavaExpressionSemantic) -> Vec<&JavaExpressionId> {
+    let mut ids: Vec<&JavaExpressionId> = node.operands.iter().collect();
+    match &node.expression_kind {
+        JavaExpressionKind::MethodInvocation(call)
+        | JavaExpressionKind::ConstructorInvocation(call) => {
+            ids.extend(call.receiver.iter());
+            ids.extend(call.arguments.iter());
+        }
+        JavaExpressionKind::NewObject { arguments, .. } => ids.extend(arguments.iter()),
+        JavaExpressionKind::NewArray {
+            dimensions,
+            initializer,
+            ..
+        } => {
+            ids.extend(dimensions.iter());
+            ids.extend(initializer.iter());
+        }
+        JavaExpressionKind::Lambda { captures, .. } => ids.extend(captures.iter()),
+        _ => {}
+    }
+    ids
+}
+
 fn build_field(
     builder: &mut Builder,
     field: &super::model::JavaFieldSemantic,
@@ -2132,6 +2493,7 @@ fn build_method(
     builder: &mut Builder,
     method: &super::model::JavaMethodSemantic,
     model: &JavaSemanticModel,
+    retired: Option<&BTreeSet<JavaStatementId>>,
 ) -> AstNodeId {
     builder.method_id = Some(method.method_id.clone());
     // A generic method names its parameter, return and bound types only in the
@@ -2210,7 +2572,13 @@ fn build_method(
             // locals the source never declared, and JLS 14.14.2 folds on nothing
             // less (§11.7).
             let minted = index.minted_names();
+            // The copies this constructor made of its class's declaration
+            // initializers now live on the fields, so they are dropped here.
+            if let Some(retired) = retired {
+                builder.retiring.clone_from(retired);
+            }
             let node = build_statement(builder, entry, &method.method_id, &index);
+            builder.retiring.clear();
             hoist_escapes(builder, node);
             fold_array_seeds(builder, node);
             fold_enhanced_for(builder, node, &minted);
@@ -2521,9 +2889,17 @@ fn build_statement(
     let provenance = AstProvenance::from_statement(statement, method_id);
     let kind = match &statement.statement_kind {
         JavaStatementKind::Block => {
-            let children = statement
-                .children
-                .iter()
+            let keeping: Vec<&JavaStatementId> = if builder.retiring.is_empty() {
+                statement.children.iter().collect()
+            } else {
+                statement
+                    .children
+                    .iter()
+                    .filter(|child| !builder.retiring.contains(*child))
+                    .collect()
+            };
+            let children = keeping
+                .into_iter()
                 .map(|child| build_statement(builder, child, method_id, index))
                 .collect();
             AstNodeKind::Block(children)
@@ -5403,6 +5779,7 @@ mod tests {
             candidates: BTreeMap::new(),
             signature_names: BTreeMap::new(),
             spelled: BTreeMap::new(),
+            retiring: BTreeSet::new(),
             unit: 0,
         }
     }

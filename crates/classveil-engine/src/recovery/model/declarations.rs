@@ -1432,6 +1432,13 @@ pub struct JavaMethodSemantic {
     /// an enum's `values()` is recognised by its exact descriptor instead
     /// (JLS 8.9.3).
     pub is_synthetic: bool,
+    /// `LineNumberTable`: the first bytecode offset of each source line this
+    /// method's code attributes to it, in offset order (JVMS 4.7.12).
+    ///
+    /// Empty when the class file carries no table, which is the state of every
+    /// method compiled with `-g:none`; a fold that needs line evidence then has
+    /// none and must not happen.
+    pub line_table: Vec<(u32, u16)>,
     /// Evidence.
     pub origin: SemanticOrigin,
     /// Node status.
@@ -1475,9 +1482,23 @@ impl JavaMethodSemantic {
             signature: None,
             is_varargs: false,
             is_synthetic: false,
+            line_table: Vec::new(),
             origin,
             status,
         }
+    }
+
+    /// The source line one bytecode offset belongs to (JVMS 4.7.12: the last
+    /// entry whose offset does not exceed it).
+    pub fn line_at(&self, offset: u32) -> Option<u16> {
+        let mut line = None;
+        for (start, candidate) in &self.line_table {
+            if *start > offset {
+                break;
+            }
+            line = Some(*candidate);
+        }
+        line
     }
 
     /// JVM descriptor parameter count (excludes a synthetic receiver).

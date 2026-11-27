@@ -1442,6 +1442,87 @@ fn truth_static_initializers_fold_back_onto_their_fields() {
     );
 }
 
+/// javac copies every instance variable initializer into each constructor that
+/// does not delegate to another, ahead of that constructor's own statements
+/// (JLS 8.7, JVMS 2.9.2). The recovered class therefore states a bare field and
+/// shows the assignment in the body - `this.tags = new HashMap();` where the
+/// source wrote it onto the declaration.
+///
+/// The copy has the same shape as a statement the author spelled, so the shape
+/// decides nothing. The `LineNumberTable` does: javac attributes a copied store
+/// to the line of the declaration, which precedes the constructor's first
+/// statement, while a store written in the body carries its own line (JRX-M4-011
+/// §6.5: 字段声明与初始化表达式的对应必须有明确证据).
+#[test]
+fn truth_an_instance_initializer_the_compiler_copied_returns_to_its_declaration() {
+    let source = truth_sources("TruthFieldInit");
+    let init = source
+        .split("TruthFieldInit(String name)")
+        .nth(1)
+        .and_then(|rest| rest.split("TruthFieldInit(boolean").next())
+        .unwrap_or_default();
+
+    assert!(
+        source.contains("private final Map<String, String> tags = new HashMap"),
+        "the copy of an initializer never reached its declaration:\n{source}"
+    );
+    assert!(
+        source.contains("private int retries = 3;"),
+        "a copied initializer sharing its field with a later body write did not reach the declaration:\n{source}"
+    );
+    assert!(
+        init.contains("this.retries = 9;"),
+        "the statement the constructor does state folded away with the copy:\n{init}"
+    );
+    assert!(
+        !init.contains("this.tags") && !init.contains("this.retries = 3"),
+        "the constructor still states what its declaration now does:\n{init}"
+    );
+    assert!(
+        !source.contains("this.retries = 3;"),
+        "a copied initializer was left in the body as well as the declaration:\n{source}"
+    );
+}
+
+/// `this.quiet = true` opens its constructor exactly as a copied initializer
+/// opens the others - same shape, same position, no parameter in it - and both
+/// of the class's copying constructors state it, so nothing but the line says
+/// which it was. The `LineNumberTable` does: this store carries the body's own
+/// line, a copied one carries the declaration's, which precedes the constructor.
+/// Reading the twin as a copy would publish a field initializer no source
+/// contains, and one value for a field the two constructors fill differently
+/// (JLS 8.7, JRX-M4-011 §6.5).
+#[test]
+fn truth_an_assignment_the_author_spelled_stays_in_the_constructor() {
+    let source = truth_sources("TruthFieldInit");
+    let spelled = source
+        .split("TruthFieldInit(boolean quiet)")
+        .nth(1)
+        .and_then(|rest| rest.split("TruthFieldInit()").next())
+        .unwrap_or_default();
+
+    assert!(
+        spelled.contains("this.quiet = true;"),
+        "a statement the constructor states was read as a copied initializer:\n{spelled}"
+    );
+    assert!(
+        source.contains("private boolean quiet;"),
+        "a write both constructors state was folded into one declaration:\n{source}"
+    );
+    assert!(
+        !source.contains("boolean quiet = "),
+        "an author's assignment became a declaration nobody wrote:\n{source}"
+    );
+    // `TruthCallSite` states the same shape as its only constructor's body, and
+    // an earlier round's finding stays the guard: the store carries line 22 of a
+    // constructor opening on line 21.
+    let call = truth_sources("TruthCallSite");
+    assert!(
+        !call.contains("long createdAt = "),
+        "a constructor's own statement was hoisted onto the field:\n{call}"
+    );
+}
+
 /// A `lookupswitch` over a parameter (JLS 14.11). The structure stage found the
 /// switch but the orchestration never published its case groups, so every arm
 /// rendered as `default: break;` and the selector as unknown - three real
