@@ -1371,6 +1371,13 @@ struct Builder {
     /// Statements the constructor holds only because the compiler copied them
     /// from a field declaration; the block renderer drops them (§17, JLS 8.7).
     retiring: BTreeSet<JavaStatementId>,
+    /// Leading arguments the delegation of the constructor being built passes on the
+    /// compiler's behalf, which the rendered `this(...)`/`super(...)` drops with them.
+    delegation_links: usize,
+    /// Per nested type, the leading constructor formals the compiler gives it
+    /// (JLS 8.8.1, 8.1.3). A creation site has to drop as many arguments, or the
+    /// call no longer matches the declaration the same reading produced (§5.2).
+    inner_links: BTreeMap<String, u16>,
     /// Index of the unit currently being projected.
     unit: usize,
 }
@@ -1436,6 +1443,16 @@ impl Builder {
         for binary in super::model::signature_binary_names(&facts.text) {
             harvested.insert(binary);
         }
+    }
+
+    /// The leading arguments a `new T(...)` states only because the type it creates
+    /// is an inner class: as many as the nested model's constructors dropped formals
+    /// (JLS 8.5.1, 8.8.1). A type no such model covered keeps all of them.
+    fn inner_actuals(&self, created: Option<&JavaTypeRef>) -> usize {
+        let Some(binary) = created.and_then(|ty| ty.binary_name.as_deref()) else {
+            return 0;
+        };
+        usize::from(self.inner_links.get(binary).copied().unwrap_or(0))
     }
 
     /// The owner spelling a member of *another* type has to keep, and the import
@@ -1619,6 +1636,8 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         signature_names: BTreeMap::new(),
         spelled: BTreeMap::new(),
         retiring: BTreeSet::new(),
+        delegation_links: 0,
+        inner_links: nested_link_formals(&request.nested_models),
         unit: 0,
     };
 
@@ -2271,6 +2290,29 @@ fn copied_initializer(
     let [target_id, value_id] = assignment.operands.as_slice() else {
         return None;
     };
+    let name = this_field_write(class, index, target_id)?;
+    let field = class.fields.iter().find(|field| field.name == name)?;
+    if field.modifiers.contains(JavaModifier::Static)
+        || field.is_synthetic
+        || field.constant_value.is_some()
+    {
+        return None;
+    }
+    if !initializer_value_is_declared(class, method, index, value_id) {
+        return None;
+    }
+    Some((name, value_id.clone()))
+}
+
+/// The field a statement writes on the current object: the name of a field this
+/// class declares, reached through `this.` spelled or implicit. `None` for a
+/// write through another receiver, through `super`, or to a name the class does
+/// not declare.
+fn this_field_write(
+    class: &super::model::JavaClassSemantic,
+    index: &BodyIndex<'_>,
+    target_id: &JavaExpressionId,
+) -> Option<String> {
     let target = index.expressions.get(target_id)?;
     let JavaExpressionKind::FieldAccess {
         target: receiver,
@@ -2292,17 +2334,299 @@ fn copied_initializer(
     ) {
         return None;
     }
-    let field = class.fields.iter().find(|field| field.name == *name)?;
-    if field.modifiers.contains(JavaModifier::Static)
-        || field.is_synthetic
-        || field.constant_value.is_some()
+    if !class.fields.iter().any(|field| field.name == *name) {
+        return None;
+    }
+    Some(name.clone())
+}
+
+/// The compiler's own links a constructor opens with: the stores, the delegation
+/// arguments, and the formals that fed them.
+struct CaptureLinks {
+    statements: Vec<JavaStatementId>,
+    /// Leading arguments of the delegation that are links rather than values the author
+    /// passed; the rendered call has to drop as many as the declaration does formals.
+    delegation: u16,
+    formals: u16,
+}
+
+/// JLS 8.8.1 gives the constructor of an inner class a first parameter naming the
+/// immediately enclosing instance, and JLS 8.1.3 adds one per captured local for a
+/// local or anonymous class. None of them is source text.
+///
+/// Three facts fix where they sit. The `this$0`/`val$x` fields carrying them later are
+/// `ACC_SYNTHETIC` and never printed (§5.4), so a store into one names a symbol the
+/// output does not declare and can only be the compiler's. JLS 8.8.7.1 makes the
+/// delegation the first statement of a constructor body, so anything placed above it is
+/// machine detail rather than text the author wrote. And a constructor that delegates
+/// instead of initializing hands those same arguments to the other constructor, which
+/// puts the links at the front of the delegation's argument list. Together they decide
+/// what leaves the front of the declared parameter list (JRX-M4-011 §6.5).
+fn capture_links(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+) -> CaptureLinks {
+    let none = CaptureLinks {
+        statements: Vec::new(),
+        delegation: 0,
+        formals: 0,
+    };
+    if !class.fields.iter().any(|field| field.is_synthetic) {
+        return none;
+    }
+    let Some(entry) = method
+        .body
+        .as_ref()
+        .and_then(|body| body.entry_block.as_ref())
+    else {
+        return none;
+    };
+    let Some(block) = index.statements.get(entry) else {
+        return none;
+    };
+    if block.statement_kind != JavaStatementKind::Block {
+        return none;
+    }
+    // Without the delegation there is nothing to read the run of stores against.
+    let Some(delegation) = block
+        .children
+        .iter()
+        .position(|child| is_delegation(index, child))
+    else {
+        return none;
+    };
+    if delegation > method.parameters.len() {
+        return none;
+    }
+    let mut links = CaptureLinks {
+        statements: Vec::new(),
+        delegation: 0,
+        formals: 0,
+    };
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for child in block.children.iter().take(delegation) {
+        let Some(name) = capture_store(class, method, index, child, links.formals, &names) else {
+            // A statement above the delegation that is not a link store: the run is
+            // not the compiler's, so none of it is.
+            return none;
+        };
+        links.statements.push(child.clone());
+        links.formals += 1;
+        names.insert(name);
+    }
+    // A constructor that delegates to another constructor of its own class stores no
+    // link, because the constructor below it does; the value travels through the front
+    // of the delegation's argument list instead.
+    if let Some(child) = block.children.get(delegation) {
+        while let Some(name) = delegation_link(class, method, index, child, links.formals, &names) {
+            links.delegation += 1;
+            links.formals += 1;
+            names.insert(name);
+        }
+    }
+    links
+}
+
+/// The delegation JLS 8.8.7.1 opens a constructor body with, whether the author spelled
+/// `super(...)`/`this(...)` or the compiler inserted the bare form.
+fn is_delegation(index: &BodyIndex<'_>, id: &JavaStatementId) -> bool {
+    let Some(statement) = index.statements.get(id) else {
+        return false;
+    };
+    if statement.statement_kind != JavaStatementKind::Expression {
+        return false;
+    }
+    let [only] = statement.expressions.as_slice() else {
+        return false;
+    };
+    index.expressions.get(only).is_some_and(|node| {
+        // The delegation reaches the model as an `<init>` whose surface says it
+        // was written on `super`/`this` rather than on an object (§7.1).
+        let JavaExpressionKind::ConstructorInvocation(call) = &node.expression_kind else {
+            return false;
+        };
+        call.method.name == "<init>"
+            && matches!(
+                call.surface,
+                InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer
+            )
+    })
+}
+
+/// One opening store of a compiler link: `this.<synthetic field> = <one value>`, where
+/// the field carries one of the two names javac reserves for the links, no earlier store
+/// already wrote it, and the formal beneath the ones already read declares the type the
+/// field carries.
+fn capture_store(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: &JavaStatementId,
+    position: u16,
+    taken: &BTreeSet<String>,
+) -> Option<String> {
+    let statement = index.statements.get(id)?;
+    if statement.statement_kind != JavaStatementKind::Expression {
+        return None;
+    }
+    let [assignment_id] = statement.expressions.as_slice() else {
+        return None;
+    };
+    let assignment = index.expressions.get(assignment_id)?;
+    if assignment.expression_kind != JavaExpressionKind::Assignment {
+        return None;
+    }
+    let [target_id, value_id] = assignment.operands.as_slice() else {
+        return None;
+    };
+    let name = this_field_write(class, index, target_id)?;
+    if taken.contains(&name) || !is_link_field(&name) {
+        return None;
+    }
+    let field = class
+        .fields
+        .iter()
+        .find(|field| field.name == name && field.is_synthetic)?;
+    // A store of one value, and of the value this link carries.
+    let value = index.expressions.get(value_id)?;
+    if !link_is_formal(method, index, field, value, position) {
+        return None;
+    }
+    Some(name)
+}
+
+/// One leading argument of the delegation that is a compiler link rather than a value
+/// the author passed: the argument reads a synthetic link field by its own name, and the
+/// formal beneath the ones already counted carries the type that field declares. A
+/// constructor that delegates stores nothing, so this is the only place its enclosing
+/// instance shows up (JLS 8.8.1).
+fn delegation_link(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    id: &JavaStatementId,
+    position: u16,
+    taken: &BTreeSet<String>,
+) -> Option<String> {
+    let statement = index.statements.get(id)?;
+    if statement.statement_kind != JavaStatementKind::Expression {
+        return None;
+    }
+    let [only] = statement.expressions.as_slice() else {
+        return None;
+    };
+    let node = index.expressions.get(only)?;
+    let JavaExpressionKind::ConstructorInvocation(call) = &node.expression_kind else {
+        return None;
+    };
+    // Only the delegation counts, and only the implicit-this form of it.
+    if !matches!(
+        call.surface,
+        InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer
+    ) {
+        return None;
+    };
+    let argument = call.arguments.get(usize::from(position))?;
+    let value = index.expressions.get(argument)?;
+    // Unlike a store, the argument names the link instead of writing it, so the name is
+    // the only thing tying it to a field the class does not print.
+    let JavaExpressionKind::VariableReference { name: written, .. } = &value.expression_kind else {
+        return None;
+    };
+    let read = written.as_deref()?;
+    let field = class.fields.iter().find(|field| {
+        field.is_synthetic && is_link_field(&field.name) && field.name.ends_with(read)
+    })?;
+    if taken.contains(&field.name) || !link_is_formal(method, index, field, value, position) {
+        return None;
+    }
+    Some(field.name.clone())
+}
+
+/// Whether a value is the formal the compiler added at `position` for one link: a read
+/// naming that field (the `LocalVariableTable` spells the formal `this$0`/`val$base`
+/// beside the field it fills) of a variable that is a parameter, carrying the type the
+/// field declares. Anything else is the body's own work with its own values.
+fn link_is_formal(
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    field: &super::model::JavaFieldSemantic,
+    value: &JavaExpressionSemantic,
+    position: u16,
+) -> bool {
+    let JavaExpressionKind::VariableReference {
+        variable,
+        name: written,
+    } = &value.expression_kind
+    else {
+        return false;
+    };
+    if written
+        .as_deref()
+        .is_some_and(|read| !field.name.ends_with(read))
     {
-        return None;
+        return false;
     }
-    if !initializer_value_is_declared(class, method, index, value_id) {
-        return None;
+    if variable
+        .as_ref()
+        .and_then(|id| index.variables.get(id))
+        .is_some_and(|found| found.variable_kind != JavaVariableKind::Parameter)
+    {
+        return false;
     }
-    Some((name.clone(), value_id.clone()))
+    let Some(parameter) = method
+        .parameters
+        .iter()
+        .find(|parameter| parameter.position == position)
+    else {
+        return false;
+    };
+    parameter.parameter_type.display_name == field.field_type.display_name
+}
+
+/// Whether a field name is one of the two links javac gives a nested class: the
+/// enclosing instance (`this$0`) or a captured local (`val$x`). `ACC_SYNTHETIC`
+/// alone is not enough - an enum's `$VALUES` is synthetic too and no constructor
+/// stores a parameter into it.
+fn is_link_field(name: &str) -> bool {
+    name.starts_with("this$") || name.starts_with("val$")
+}
+
+/// Per nested type, the leading constructor formals the compiler added, when every
+/// constructor of that type states the same count.
+///
+/// The enclosing-instance parameters of an inner class (JLS 8.8.1) are a property of
+/// the type rather than of one constructor, so a disagreement says the reading is not
+/// the compiler's and the sites stay as they are (JRX-M4-011 §6.5).
+fn nested_link_formals(models: &[&JavaSemanticModel]) -> BTreeMap<String, u16> {
+    let mut table: BTreeMap<String, u16> = BTreeMap::new();
+    for model in models {
+        let mut agreed: Option<u16> = None;
+        let mut uniform = true;
+        for method in &model.class.methods {
+            if method.method_kind != super::model::JavaMethodKind::Constructor
+                || method.is_synthetic
+            {
+                continue;
+            }
+            let found =
+                capture_links(&model.class, method, &body_index(model, &method.method_id)).formals;
+            if agreed.is_some_and(|seen| seen != found) {
+                uniform = false;
+                break;
+            }
+            agreed = Some(found);
+        }
+        if let Some(formals) = uniform
+            .then_some(agreed)
+            .flatten()
+            .filter(|count| *count > 0)
+        {
+            table.insert(model.class.binary_name.clone(), formals);
+        }
+    }
+    table
 }
 
 /// Whether one statement sits in the constructor's prologue, the part the
@@ -2517,6 +2841,19 @@ fn build_method(
     builder.return_is_boolean = method.return_type.display_name.as_deref() == Some("boolean");
     let is_enum_constructor = model.class.class_kind == JavaClassKind::Enum
         && method.method_kind == super::model::JavaMethodKind::Constructor;
+    let is_constructor = method.method_kind == super::model::JavaMethodKind::Constructor;
+    // The links an inner, local or anonymous class's constructor takes on the
+    // compiler's behalf, read once because they decide both the formal list and
+    // the statements opening the body.
+    let links = if is_constructor {
+        capture_links(&model.class, method, &body_index(model, &method.method_id))
+    } else {
+        CaptureLinks {
+            statements: Vec::new(),
+            delegation: 0,
+            formals: 0,
+        }
+    };
     let return_type = if method.method_kind == super::model::JavaMethodKind::Constructor {
         None
     } else {
@@ -2538,6 +2875,9 @@ fn build_method(
         .filter(|(index, _parameter)| {
             !(is_enum_constructor && *index < 2 && enum_implicit_formals(&method.parameters))
         })
+        // JLS 8.8.1, 8.1.3: the enclosing-instance and captured-local formals go
+        // with the stores retired below, so the declared list starts after them.
+        .filter(|(index, _parameter)| *index >= usize::from(links.formals))
         .map(|(index, parameter)| {
             let ty = match &generic {
                 Some((parameters, _)) => build_type_ref(
@@ -2577,8 +2917,13 @@ fn build_method(
             if let Some(retired) = retired {
                 builder.retiring.clone_from(retired);
             }
+            for statement in &links.statements {
+                builder.retiring.insert(statement.clone());
+            }
+            builder.delegation_links = usize::from(links.delegation);
             let node = build_statement(builder, entry, &method.method_id, &index);
             builder.retiring.clear();
+            builder.delegation_links = 0;
             hoist_escapes(builder, node);
             fold_array_seeds(builder, node);
             fold_enhanced_for(builder, node, &minted);
@@ -2586,7 +2931,6 @@ fn build_method(
             node
         })
     });
-    let is_constructor = method.method_kind == super::model::JavaMethodKind::Constructor;
     // A constructor is the only member that can hold a delegation call, so this
     // is where an inserted `super()` has to be retired - and an enum constructor
     // retires its argument list along with it.
@@ -5142,9 +5486,25 @@ fn build_expression(
         // `new T(...)` becomes a NewInstance; a chained `super(...)` / `this(...)`
         // renders as a nameless invocation on the `super` / `this` receiver.
         JavaExpressionKind::ConstructorInvocation(invocation) => {
+            // JLS 8.5.1: an inner class's constructor takes its enclosing instance,
+            // so javac hands one over at every site that creates one. The nested
+            // model that removed the formal says how many leading arguments go with
+            // it, and the site has to drop the same number to keep matching.
+            let skip = match invocation.surface {
+                InvocationSurface::NewInstance => {
+                    builder.inner_actuals(invocation.method.owner.as_ref())
+                }
+                // The links this constructor read at the front of the body belong to the
+                // call below them for the same reason they left the declaration.
+                InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer => {
+                    builder.delegation_links
+                }
+                _ => 0,
+            };
             let arguments: Vec<AstNodeId> = invocation
                 .arguments
                 .iter()
+                .skip(skip)
                 .map(|argument| build_expression(builder, argument, method_id, index))
                 .collect();
             match invocation.surface {
@@ -5198,6 +5558,7 @@ fn build_expression(
             created: build_type_ref(builder, created),
             arguments: arguments
                 .iter()
+                .skip(builder.inner_actuals(Some(created)))
                 .map(|argument| build_expression(builder, argument, method_id, index))
                 .collect(),
         },
@@ -5780,6 +6141,8 @@ mod tests {
             signature_names: BTreeMap::new(),
             spelled: BTreeMap::new(),
             retiring: BTreeSet::new(),
+            delegation_links: 0,
+            inner_links: BTreeMap::new(),
             unit: 0,
         }
     }

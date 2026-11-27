@@ -348,6 +348,39 @@ fn truth_units(class: &str) -> Vec<String> {
         .collect()
 }
 
+/// Recovers a member type together with the class that declares it, which is how
+/// the two reach the generator as one program: read in isolation, `TruthInner$Link`
+/// becomes a file of its own and the outer class loses the declaration the calls in
+/// it refer to (§5.2, JLS 7.6).
+fn truth_group_sources(class: &str, members: &[&str]) -> String {
+    let dir = corpus_root().join("truth");
+    let mut inputs = vec![RecoveryInput::ClassBytes(
+        std::fs::read(dir.join(format!("{class}.class"))).unwrap(),
+    )];
+    for member in members {
+        inputs.push(RecoveryInput::ClassBytes(
+            std::fs::read(dir.join(format!("{class}${member}.class"))).unwrap(),
+        ));
+    }
+    let request = RecoveryRequest {
+        request_id: classveil_engine::recovery::orchestration::RecoveryRequestId(
+            "group".to_string(),
+        ),
+        inputs,
+        scope: RecoveryScopeDescriptor::Class,
+        options: RecoveryOptions::default(),
+    };
+    let result = recover_with_cancellation(&request, CancellationToken::new())
+        .result
+        .expect("a grouped recovery must publish a result");
+    result
+        .compilation_units
+        .iter()
+        .map(|unit| unit.source.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Removes string/char literal bodies and block comments, so a brace tally
 /// measures code structure only. A rendered `toString` may legitimately contain
 /// `{` inside its literal, which is content rather than structure.
@@ -2630,4 +2663,80 @@ fn truth_an_array_loop_the_source_never_wrote_reads_as_an_enhanced_for() {
         into.contains("for (byte[] row : chunks)"),
         "the header names the array the source iterated:\n{into}"
     );
+}
+
+/// JLS 8.8.1 gives every constructor of an inner class a leading parameter naming the
+/// immediately enclosing instance, and JLS 8.1.3 adds one per captured local. javac keeps
+/// those values in `ACC_SYNTHETIC` fields (`this$0`, `val$x`) that §5.4 never prints, so
+/// each half is the compiler's text rather than the author's: the declared formal, the
+/// store filling the field, the argument a delegating constructor passes on instead of
+/// storing, and the instance a creation site hands over. Printing the declaration but not
+/// the field - or dropping the formal and keeping the argument - names a symbol the output
+/// does not declare, which is code javac rejects. `Link` states both body shapes; `Box` is
+/// the control a static nested class supplies (JLS 8.5.1, JRX-M4-011 §6.5).
+#[test]
+fn truth_an_inner_class_keeps_neither_the_link_nor_the_argument_that_feeds_it() {
+    let inner = truth_group_sources("TruthInner", &["Link", "Box"]);
+    let link = inner
+        .split("public class Link {")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        link.contains("public Link(int span) {"),
+        "the enclosing instance is not a parameter the source wrote:\n{link}"
+    );
+    assert!(
+        link.contains("public Link() {"),
+        "a constructor that delegates takes the link the same way:\n{link}"
+    );
+    assert!(
+        link.contains("this(7);"),
+        "the delegation survives, minus the argument the compiler added:\n{link}"
+    );
+    assert!(
+        !inner.contains("this$") && !inner.contains("val$"),
+        "a synthetic link field leaked into a class that never declares one:\n{inner}"
+    );
+    assert!(
+        !inner.contains("arg0"),
+        "a link formal the recovery counted is still being declared:\n{inner}"
+    );
+    assert!(
+        inner.contains("new TruthInner.Link(1)"),
+        "the creation site has to drop the instance the declaration dropped:\n{inner}"
+    );
+
+    let box_class = inner
+        .split("public static class Box {")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        box_class.contains("public Box(int size) {"),
+        "a static nested class takes no enclosing instance, so nothing may go:\n{box_class}"
+    );
+    assert!(
+        inner.contains("new TruthInner.Box(2)"),
+        "and its creation site keeps every argument the author wrote:\n{inner}"
+    );
+}
+
+/// The link rule reads one constructor at a time, so the guard belongs to the whole
+/// corpus: a synthetic field is never printed, therefore no recovered artifact may name
+/// one, whatever shape the constructor that carries it turned out to have.
+#[test]
+fn truth_corpus_prints_no_compiler_link() {
+    for path in class_files("truth") {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        let result = recover_bytes(bytes)
+            .result
+            .unwrap_or_else(|| panic!("{name}: truth fixture must publish a result"));
+        for unit in &result.compilation_units {
+            assert!(
+                !unit.source.contains("this$") && !unit.source.contains("val$"),
+                "{name}: a compiler link reached the source:\n{}",
+                unit.source
+            );
+        }
+    }
 }
