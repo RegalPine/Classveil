@@ -2552,7 +2552,7 @@ fn chain_operands(
         if !edge
             .condition
             .iter()
-            .all(|value| chain_is_positionable(ssa, def_use, *value))
+            .all(|value| chain_is_positionable(input, ssa, def_use, *value))
         {
             return None;
         }
@@ -2595,7 +2595,12 @@ fn chain_operands(
 /// value - the fold's own included - is spelled by the variable name, and no copy
 /// of the call text appears anywhere. `body != null && body.length == 2` reads
 /// `body` twice and `frame.getBody()` never again.
-fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) -> bool {
+fn chain_is_positionable(
+    input: &MethodSemanticInput,
+    ssa: &SsaFunction,
+    def_use: &DefUseInfo,
+    start: u32,
+) -> bool {
     let mut stack = vec![start];
     let mut seen: BTreeSet<u32> = BTreeSet::new();
     while let Some(id) = stack.pop() {
@@ -2630,12 +2635,21 @@ fn chain_is_positionable(ssa: &SsaFunction, def_use: &DefUseInfo, start: u32) ->
             // stay in the statement that defined the local, so the walk stops
             // here instead of re-proving them (a slot the catch parameter
             // reuses later is still a final local for this read).
-            IrOperation::Call { .. } if stored_to_final_local(ssa, id) => {}
+            IrOperation::Call { .. } if stored_to_final_local(input, ssa, id) => {}
             // A merge keyed by a local slot reads as the slot's name (§7.4):
             // every write stays a statement of its own, so the guard copies
             // nothing (`return failures >= threshold;` tests the merge of the
             // conditional assignments to `threshold`).
             IrOperation::Phi { .. } if is_local_merge(ssa, id) => {}
+            // A cast bound to a named local is read back by that name, exactly
+            // like a call so bound: `SharedConfig sc = (SharedConfig) it.next()`
+            // keeps the cast in sc's own declaration, so a guard of `sc.getTag()`
+            // copies no cast text and the walk stops at the name instead of
+            // re-proving the iterator chain that produced it (§7.5).
+            IrOperation::Algebraic {
+                opcode: 0xc0 | 0xc1,
+                ..
+            } if stored_to_final_local(input, ssa, id) => {}
             // `checkcast`/`instanceof` observe a type and allocate nothing; the
             // only hazard a repeat carries is a trap on a value the chain is
             // already reading (JVMS 6.5), so the walk steps through the node
@@ -2763,9 +2777,9 @@ fn arms_and_guard_fold(
         && block_carries_only(ssa, def_use, fall_through, &[else_value]);
     condition.iter().all(|value| {
         chain_is_pure(ssa, *value)
-            || (arms_carry_only_themselves && chain_is_positionable(ssa, def_use, *value))
-    }) && arm_is_positionable(ssa, def_use, then_value, target)
-        && arm_is_positionable(ssa, def_use, else_value, fall_through)
+            || (arms_carry_only_themselves && chain_is_positionable(input, ssa, def_use, *value))
+    }) && arm_is_positionable(input, ssa, def_use, then_value, target)
+        && arm_is_positionable(input, ssa, def_use, else_value, fall_through)
 }
 
 /// Whether one ternary arm may be moved into the folded expression (§12.1
@@ -2778,6 +2792,7 @@ fn arms_and_guard_fold(
 /// anchored. A store, an allocation or a merge stays out, because the ternary
 /// cannot express one.
 fn arm_is_positionable(
+    input: &MethodSemanticInput,
     ssa: &SsaFunction,
     def_use: &DefUseInfo,
     arm: u32,
@@ -2793,7 +2808,7 @@ fn arm_is_positionable(
     // reaches (§7.5): the store stays a statement and the ternary reads the
     // local, so several readers of the call copy no call text.
     if matches!(&producer.operation, IrOperation::Call { .. })
-        && stored_to_final_local(ssa, arm)
+        && stored_to_final_local(input, ssa, arm)
         && block_carries_only(ssa, def_use, from, &[arm])
     {
         return true;
@@ -3063,9 +3078,17 @@ fn reads_zero(operator: JavaOperator, value: i32) -> bool {
 /// after - the statements that read this value. Counting it would reject the
 /// chain of `try { r = split(csv); return r != null && r.length > 1; }`, where
 /// javac hands slot 1 to both `r` and `e`.
-fn stored_to_final_local(ssa: &SsaFunction, value: u32) -> bool {
-    let mut writes: BTreeMap<u16, u32> = BTreeMap::new();
-    let mut named: Option<u16> = None;
+///
+/// The count is likewise scoped to the variable this store defines, not to the
+/// whole method. javac reuses one slot for disjoint variables - a `for` element
+/// in one loop and the iterator of the next both land in slot 11 - so a
+/// method-wide count of two writes still leaves the name denoting this value
+/// wherever *its* debug range reaches. Only a write inside that range renames
+/// the value the guard reads (§8.10, read with JLS 6.4). A store no debug row
+/// names keeps the method-wide reading.
+fn stored_to_final_local(input: &MethodSemanticInput, ssa: &SsaFunction, value: u32) -> bool {
+    let mut writes: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+    let mut named: Option<(u16, u32)> = None;
     for producer in ssa
         .blocks
         .iter()
@@ -3095,15 +3118,35 @@ fn stored_to_final_local(ssa: &SsaFunction, value: u32) -> bool {
         {
             continue;
         }
-        *writes.entry(slot).or_insert(0) += 1;
+        writes
+            .entry(slot)
+            .or_default()
+            .push(producer.source.bytecode_offset);
         if of_value {
             if named.is_some() {
                 return false;
             }
-            named = Some(slot);
+            named = Some((slot, producer.source.bytecode_offset));
         }
     }
-    named.is_some_and(|slot| writes.get(&slot).copied() == Some(1))
+    let Some((slot, offset)) = named else {
+        return false;
+    };
+    let slot_writes = writes.get(&slot).map_or(&[][..], Vec::as_slice);
+    match input.debug_name_for_store(slot, offset) {
+        Some(fact) => {
+            let end = fact.start_offset.saturating_add(fact.length);
+            slot_writes
+                .iter()
+                .filter(|write| {
+                    let write = **write;
+                    write == offset || (write >= fact.start_offset && write < end)
+                })
+                .count()
+                == 1
+        }
+        None => slot_writes.len() == 1,
+    }
 }
 
 /// The operands of a three-way comparison result, when this value is one

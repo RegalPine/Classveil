@@ -299,6 +299,14 @@ fn normalize(text: &str) -> String {
         .join("\n")
 }
 
+/// Collapse every run of whitespace to a single space, so an assertion can pin
+/// the recovered tokens without depending on how the layout renderer broke the
+/// lines. A nested block now expands over indented lines (JRX-CORE-011 §9.3)
+/// instead of one inline `{ ... }`; the statements it carries are unchanged.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 // ---------------------------------------------------------------------------
 // Ground-truth fixtures (decompile quality roadmap, phase 0)
 //
@@ -2020,11 +2028,13 @@ fn truth_a_nested_diamond_arm_also_reads_the_local_the_source_named() {
 #[test]
 fn truth_a_branch_that_returns_on_one_path_keeps_its_continuation() {
     let source = truth_sources("TruthConditionValues");
-    let drop = source
-        .split("boolean drop(")
-        .nth(1)
-        .and_then(|rest| rest.split("boolean acquired(").next())
-        .unwrap_or_default();
+    let drop = squash(
+        source
+            .split("boolean drop(")
+            .nth(1)
+            .and_then(|rest| rest.split("boolean acquired(").next())
+            .unwrap_or_default(),
+    );
 
     assert!(
         !drop.contains("else"),
@@ -2037,11 +2047,13 @@ fn truth_a_branch_that_returns_on_one_path_keeps_its_continuation() {
         "the guarded `if` has to close before the continuation it falls through to:\n{drop}"
     );
 
-    let skip = source
-        .split("boolean skip(")
-        .nth(1)
-        .and_then(|rest| rest.split("int drain(").next())
-        .unwrap_or_default();
+    let skip = squash(
+        source
+            .split("boolean skip(")
+            .nth(1)
+            .and_then(|rest| rest.split("int drain(").next())
+            .unwrap_or_default(),
+    );
     assert!(
         skip.contains("if (text == null || length <= 0) { return true; }"),
         "a chain head's body may not be swapped with the path its own guard takes:\n{skip}"
@@ -2116,11 +2128,13 @@ fn truth_a_widening_the_operands_owe_stays_a_cast() {
 #[test]
 fn truth_a_guarded_region_is_projected_as_try_catch() {
     let source = truth_sources("TruthConditionValues");
-    let guarded = source
-        .split("boolean guarded(")
-        .nth(1)
-        .and_then(|rest| rest.split("    }").next())
-        .unwrap_or_default();
+    let guarded = squash(
+        source
+            .split("boolean guarded(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }").next())
+            .unwrap_or_default(),
+    );
 
     assert!(
         guarded.contains("try { String[] result = split(csv);"),
@@ -2140,11 +2154,13 @@ fn truth_a_guarded_region_is_projected_as_try_catch() {
 #[test]
 fn truth_a_chain_inside_a_guarded_region_folds_and_stays_guarded() {
     let source = truth_sources("TruthConditionValues");
-    let guarded = source
-        .split("boolean guarded(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n    }").next())
-        .unwrap_or_default();
+    let guarded = squash(
+        source
+            .split("boolean guarded(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }").next())
+            .unwrap_or_default(),
+    );
 
     assert!(
         guarded.contains("return result != null && result.length > 1;"),
@@ -2308,11 +2324,13 @@ fn truth_a_field_the_method_cannot_obscure_loses_its_qualifier() {
 #[test]
 fn truth_an_else_behind_an_arm_that_never_falls_through_is_spliced_out() {
     let values = truth_sources("TruthConditionValues");
-    let keyed = values
-        .split("String keyed(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n    }").next())
-        .unwrap_or_default();
+    let keyed = squash(
+        values
+            .split("String keyed(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }").next())
+            .unwrap_or_default(),
+    );
     assert!(
         keyed.contains(
             "if (tenant != null && !tenant.isEmpty()) { return tenant + \"/\" + dataId; }"
@@ -2631,11 +2649,13 @@ fn truth_a_local_written_twice_keeps_its_name_for_the_second_value() {
 #[test]
 fn truth_an_array_loop_the_source_never_wrote_reads_as_an_enhanced_for() {
     let scope = truth_sources("TruthDeclarationScope");
-    let assemble = scope
-        .split("int assemble() {")
-        .nth(1)
-        .and_then(|rest| rest.split("int assembleInto(").next())
-        .unwrap_or_default();
+    let assemble = squash(
+        scope
+            .split("int assemble() {")
+            .nth(1)
+            .and_then(|rest| rest.split("int assembleInto(").next())
+            .unwrap_or_default(),
+    );
     assert!(
         assemble.contains("for (byte[] row : tables) { if (row == null) { return -1; } }"),
         "the loop has to read as the loop the source wrote:\n{assemble}"

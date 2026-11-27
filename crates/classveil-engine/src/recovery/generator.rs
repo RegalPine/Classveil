@@ -742,26 +742,8 @@ impl<'a> Generator<'a> {
     fn statement_text(&mut self, id: AstNodeId, node: &AstNode) -> (String, GeneratedUnitStatus) {
         let mut warn = GeneratedUnitStatus::Generated;
         let text = match &node.kind {
-            AstNodeKind::Block(children) => {
-                let mut body = Generator {
-                    ast: self.ast,
-                    writer: SourceWriter::new(&self.options.formatting),
-                    mappings: Vec::new(),
-                    status: GeneratedUnitStatus::Generated,
-                    options: self.options,
-                    enclosing: Vec::new(),
-                };
-                body.writer.indentation = 1;
-                for child in children {
-                    body.render_statement(*child);
-                }
-                let inner = std::mem::take(&mut body.writer.output);
-                self.degrade(body.status);
-                if body.status != GeneratedUnitStatus::Generated {
-                    warn = GeneratedUnitStatus::Partial;
-                }
-                format!("{{\n{inner}}}")
-            }
+            // 块体语句统一走 block_of 的多行缩进渲染，避免嵌套层级写死。
+            AstNodeKind::Block(_) => self.block_of(id),
             AstNodeKind::ExpressionStatement(expr) => {
                 format!("{};", self.render_expression(*expr))
             }
@@ -1022,9 +1004,14 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// 把一个块节点渲染成 `{ ... }` 文本。
+    /// 把一个块节点渲染成多行 `{ ... }` 文本。
+    ///
+    /// 起始 `{` 由调用方拼在持有它的语句头之后（`while (c) {`、`try {`、
+    /// `} catch (E e) {`），块体每条语句独占一行、缩进到持有者层级 +1，闭合
+    /// `}` 回到持有者层级——统一 Nest Context，缩进由渲染器管理而非写死
+    /// （JRX-CORE-011 §9.3）。`finally` 包装节点先解包再渲染其内部块
+    /// （M4-008 §13）。
     fn block_of(&mut self, id: AstNodeId) -> String {
-        // `finally` 包装节点渲染其内部块（M4-008 §13）。
         if let Some(inner) = self.ast.node(id).and_then(|n| match &n.kind {
             AstNodeKind::Finally(block) => Some(*block),
             _ => None,
@@ -1034,23 +1021,38 @@ impl<'a> Generator<'a> {
         let Some(node) = self.ast.node(id) else {
             return "{ }".to_string();
         };
-        if let AstNodeKind::Block(children) = &node.kind {
-            let children = children.clone();
-            let mut parts = Vec::new();
-            for child in &children {
-                let Some(cnode) = self.ast.node(*child) else {
-                    parts.push("/* classveil: unresolved */".to_string());
-                    self.degrade(GeneratedUnitStatus::Partial);
-                    continue;
-                };
-                let (text, _) = self.statement_text(*child, cnode);
-                parts.push(text);
-            }
-            format!("{{ {} }}", parts.join(" "))
-        } else {
-            let (text, _) = self.statement_text(id, node);
-            format!("{{ {text} }}")
+        // 先把子节点拷出：`node` 借用 self，随后 braced_block 需要 &mut self。
+        let children: Vec<AstNodeId> = match &node.kind {
+            AstNodeKind::Block(children) => children.clone(),
+            _ => vec![id],
+        };
+        self.braced_block(&children)
+    }
+
+    /// 把一组语句渲染成大括号块体：每条语句独占一行、缩进到当前语句层级 +1，
+    /// 闭合 `}` 回到当前层级；空体折成内联 `{ }`。子生成器的 Source Map 落在
+    /// 临时缓冲区、与最终产物偏移不一致，故与原实现一样不并入映射表。
+    fn braced_block(&mut self, children: &[AstNodeId]) -> String {
+        let base = self.writer.indentation;
+        let mut body = Generator {
+            ast: self.ast,
+            writer: SourceWriter::new(&self.options.formatting),
+            mappings: Vec::new(),
+            status: GeneratedUnitStatus::Generated,
+            options: self.options,
+            enclosing: self.enclosing.clone(),
+        };
+        body.writer.indentation = base + 1;
+        for child in children {
+            body.render_statement(*child);
         }
+        let inner = std::mem::take(&mut body.writer.output);
+        self.degrade(body.status);
+        if inner.trim().is_empty() {
+            return "{ }".to_string();
+        }
+        let pad = " ".repeat(base * self.writer.indent_width);
+        format!("{{\n{inner}{pad}}}")
     }
 
     /// 注解逐行前缀输出（M4-008 §7）：已建模的注解不得静默丢弃（ADR-087）。
@@ -2360,7 +2362,10 @@ mod tests {
             "break outer;",
             "continue outer;",
             "while (flag)",
-            "do { continue outer; break; } while (flag);",
+            // 块体现在多行展开，do-while 拆成头 / 体语句 / 尾三段断言。
+            "do {",
+            "break;",
+            "} while (flag);",
             "for (count = 1; count + 1; count++)",
             "for (rows : matrix)",
             "outer: for (",
