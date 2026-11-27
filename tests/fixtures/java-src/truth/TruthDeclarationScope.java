@@ -1,0 +1,84 @@
+import java.util.Map;
+
+/**
+ * Ground-truth fixture for where a local declaration belongs (JRX-M4-004 §9.3,
+ * §9.5, JRX-M4-007 §7).
+ * <p>
+ * Two shapes make the statement stage give up a declaration it should have
+ * written. Both come from reading the slot instead of the value.
+ *
+ * <ul>
+ *   <li>A named local whose initializer is a condition-shaped value: the store
+ *       opens a {@code LocalVariableTable} range, and the value it stores is an
+ *       SSA merge, which §9.5 forbids spelling - although the expression stage
+ *       had already turned that merge into a {@code ?:} the source really wrote.
+ *       The result was a bare {@code value = ready ? 1 : 2;} assignment to a
+ *       name no statement ever declared.</li>
+ *   <li>A local whose slot javac hands to another variable when its scope ends:
+ *       the later lifetime is read in a block the first write does not dominate,
+ *       so §9.3 concluded the declaration belonged in a wider scope and published
+ *       none. Asked of the <em>value</em> the write defines, every access sits
+ *       inside the block that wrote it.</li>
+ * </ul>
+ * <p>
+ * Two other shapes this fixture renders are known gaps that belong to different
+ * rules and are deliberately left unasserted: the {@code encoded.length == 0}
+ * test comes back as {@code if (encoded.length)} (a comparison whose operands
+ * reach the generator as a bare int), and the {@code new Object[] { ... }}
+ * initializer reaches the source as element stores that run ahead of the
+ * declaration it should have been written with.
+ * <p>
+ * Compiled with {@code javac -g} and without {@code -parameters}, like every
+ * other truth fixture.
+ */
+public class TruthDeclarationScope {
+    /**
+     * A named local opened by a merge store. The declaration is what the author
+     * wrote, and the read below it must name the variable rather than repeat the
+     * branch.
+     */
+    public static int ternaryLocal(boolean ready) {
+        int value = ready ? 1 : 2;
+        return value * 3;
+    }
+
+    /**
+     * The same shape on a reference type, where the two arms are an allocation
+     * and a call: repeating the initializer at each read would run both.
+     */
+    public static byte[] ternaryArrayLocal(String content) {
+        byte[] encoded = content == null ? new byte[0] : content.getBytes();
+        if (encoded.length == 0) {
+            return new byte[] {0};
+        }
+        return encoded;
+    }
+
+    /**
+     * A slot that outlives its first variable. The enhanced {@code for} binds an
+     * anonymous iterator in a slot javac reuses for {@code replay} once the loop
+     * ends, and {@code replay} is read in a block the iterator's store does not
+     * dominate. The iterator is still declared where it is written; {@code replay}
+     * is declared too, only after the stores that fill it (see the class note).
+     */
+    public static int copyEntries(Map<String, String> metadata) {
+        int copied = 0;
+        if (metadata != null) {
+            for (Map.Entry<String, String> entry : metadata.entrySet()) {
+                copied += entry.getKey().length();
+            }
+        }
+        Object[] replay = new Object[] {metadata, copied};
+        return copied + replay.length;
+    }
+
+    /**
+     * A boolean local fed by a short-circuit chain: the merge is the value of
+     * {@code &&}, which the expression stage recovers as an operator, so the
+     * store is again the declaration the source wrote.
+     */
+    public static boolean chainLocal(String text) {
+        boolean present = text != null && !text.isEmpty();
+        return present;
+    }
+}

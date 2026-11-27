@@ -1427,3 +1427,111 @@ fn truth_folded_operations_open_one_statement() {
         "a duplicate publication dropped the whole method body:\n{source}"
     );
 }
+
+/// §9.5's boundary read against the source it describes: a named local whose
+/// initializer is a merge still gets its declaration, because the merge is a `?:`
+/// the author wrote.
+///
+/// `int value = ready ? 1 : 2;` stores an SSA phi - the two branch arms join at
+/// that store - and the rule that forbids spelling a phi as a declaration pushed
+/// the statement onto the `Deferred` path, which renders the bare assignment
+/// `value = ...;` for a name no statement ever declared. The rule is about a
+/// *bare* phi: once the expression stage has recovered a printable ternary, the
+/// store opens the scope exactly as the source did.
+///
+/// `ternaryArrayLocal` shows what the repeat cost. A merge with no declaration
+/// re-inlines its initializer at every read, so the recovered source called
+/// `content.getBytes()` three times where the author called it once.
+#[test]
+fn truth_a_local_opened_by_a_printable_merge_keeps_its_declaration() {
+    let source = truth_sources("TruthDeclarationScope");
+
+    let ternary = source
+        .split("int ternaryLocal(")
+        .nth(1)
+        .and_then(|rest| rest.split("byte[] ternaryArrayLocal(").next())
+        .unwrap_or_default();
+    assert!(
+        ternary.contains("int value = "),
+        "the store that opened a named local rendered as a bare assignment:\n{source}"
+    );
+    assert!(
+        ternary.contains("return value * 3;"),
+        "the read repeated the merge instead of naming the local:\n{ternary}"
+    );
+
+    let array = source
+        .split("byte[] ternaryArrayLocal(")
+        .nth(1)
+        .and_then(|rest| rest.split("int copyEntries(").next())
+        .unwrap_or_default();
+    assert!(
+        array.contains("byte[] encoded = "),
+        "the store that opened a named local rendered as a bare assignment:\n{source}"
+    );
+    assert!(
+        array.contains("return encoded;"),
+        "the read repeated the merge instead of naming the local:\n{array}"
+    );
+    assert_eq!(
+        array.matches("getBytes(").count(),
+        1,
+        "a stored call was re-inlined at every read:\n{array}"
+    );
+
+    let chain = source
+        .split("boolean chainLocal(")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        chain.contains("boolean present = "),
+        "the `&&` chain that opened a named local rendered as a bare assignment:\n{source}"
+    );
+    assert!(
+        chain.contains("return present;"),
+        "the read repeated the chain instead of naming the local:\n{chain}"
+    );
+    assert_eq!(
+        chain.matches("isEmpty(").count(),
+        1,
+        "a stored short-circuit test was re-inlined at every read:\n{chain}"
+    );
+}
+
+/// §9.3 was asking about the wrong subject: it collected the accesses of a
+/// *slot*, but javac hands a slot to the next local as soon as the first one's
+/// scope ends (JLS 6.4), so the later lifetime's blocks were never the first
+/// write's to dominate.
+///
+/// `copyEntries` binds the enhanced `for`'s iterator in a slot the array below it
+/// reuses. Read as slot accesses, the store at the loop header failed dominance,
+/// the plan answered "the declaration belongs in a wider scope" and published no
+/// declaration at all - leaving `local2 = ...iterator();` plus a loop test and a
+/// `next()` that each re-evaluated `metadata.entrySet().iterator()`.
+///
+/// Asked of the *value* the store defines, every use sits in a block the store
+/// dominates, and the declaration lands where the source had it.
+#[test]
+fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
+    let source = truth_sources("TruthDeclarationScope");
+    let body = source
+        .split("int copyEntries(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean chainLocal(").next())
+        .unwrap_or_default();
+
+    assert!(
+        body.contains("Iterator local") && body.contains("= metadata.entrySet().iterator();"),
+        "the enhanced for's iterator was never declared:\n{body}"
+    );
+    assert_eq!(
+        body.matches("entrySet().iterator(").count(),
+        1,
+        "the iterator was re-evaluated at every read instead of named:\n{body}"
+    );
+    assert!(
+        !body.contains("metadata.entrySet().iterator().hasNext()")
+            && !body.contains("metadata.entrySet().iterator().next()"),
+        "the loop test and body must read the declared iterator by name:\n{body}"
+    );
+}

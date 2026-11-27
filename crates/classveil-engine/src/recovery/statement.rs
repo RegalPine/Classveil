@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Serialize;
 
-use crate::analysis::dominance::{PostDominatorTree, compute_post_dominance};
+use crate::analysis::dominance::{DominatorTree, PostDominatorTree, compute_post_dominance};
 use crate::classfile::descriptor::{BaseType, FieldType, ReturnType, parse_method_descriptor};
 
 use super::adapter::{
@@ -907,10 +907,6 @@ struct OpSite {
 /// Slot access facts the declaration decision needs (§9.3, §9.4).
 #[derive(Debug, Default)]
 struct SlotFacts {
-    /// Blocks that read or write the slot, with the offset of each access: a
-    /// slot carries several lifetimes, so which access belongs to which one
-    /// is decided by where it sits (§9.3).
-    accesses: BTreeMap<u16, BTreeSet<(u32, BasicBlockId)>>,
     /// Every store of the slot in offset order: (offset, block, stored value).
     /// Kept as a list rather than as one "first store" because javac reuses a
     /// slot: the write that declares something is the first write of the
@@ -1026,6 +1022,8 @@ struct StatementRun<'a> {
     graph: &'a ExpressionGraph,
     ir: &'a MethodIR,
     ssa: &'a SsaFunction,
+    /// Def-use chains, so §9.3 can ask which accesses one definition owns.
+    def_use: &'a DefUseInfo,
     options: &'a StatementRecoveryOptions,
     limits: &'a RecoveryLimits,
     cancellation: CancellationToken,
@@ -1064,6 +1062,7 @@ impl<'a> StatementRun<'a> {
             graph,
             ir,
             ssa,
+            def_use,
             options,
             limits,
             cancellation,
@@ -1652,32 +1651,14 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
                 IrOperation::LocalStore { index, value } => {
                     let offset = producer.source.bytecode_offset;
                     facts
-                        .accesses
-                        .entry(*index)
-                        .or_default()
-                        .insert((offset, block.id));
-                    facts
                         .stores
                         .entry(*index)
                         .or_default()
                         .push((offset, block.id, value.0));
                     facts.stored_values.insert(value.0);
                 }
-                IrOperation::LocalLoad { index } => {
-                    let offset = producer.source.bytecode_offset;
-                    facts
-                        .accesses
-                        .entry(*index)
-                        .or_default()
-                        .insert((offset, block.id));
-                }
                 IrOperation::Increment { index, current, .. } => {
                     let offset = producer.source.bytecode_offset;
-                    facts
-                        .accesses
-                        .entry(*index)
-                        .or_default()
-                        .insert((offset, block.id));
                     facts
                         .stores
                         .entry(*index)
@@ -2424,7 +2405,12 @@ impl StatementRun<'_> {
         // §9.3 direct evidence: the store opens a debug range, so this is
         // where that variable begins - whatever the slot held earlier.
         if let Some(start) = self.declared_range_at(slot, site.bytecode_offset) {
-            if self.store_is_merge(slot, site) {
+            // §9.3 with §9.5's exception: the metadata says a named local
+            // begins at this store. When the value it begins with already has
+            // a Java spelling, the source wrote `T v = a ? b : c;` and the
+            // statement is the declaration; only a merge with no spelling -
+            // the bare phi §9.5 forbids spelling - is handed onward.
+            if self.store_is_merge(slot, site) && !self.merge_has_java_shape(node) {
                 return DeclarationPlan::CandidateOnly {
                     placement: DeclarationPlacement::Deferred,
                     reason: "the stored value is an SSA merge, and §9.5 forbids turning a merge \
@@ -2481,7 +2467,13 @@ impl StatementRun<'_> {
                     .to_string(),
             };
         };
-        let accesses = self.access_blocks(slot, bound);
+        // The unit the dominance question belongs to is the value, not the
+        // slot: javac hands a slot to the next local as soon as this one's
+        // scope ends (JLS 6.4), so a later lifetime's accesses sit in blocks
+        // this write was never expected to dominate, and the slot reading made
+        // every reused slot look like an escaping variable. Def-use already
+        // knows which accesses this definition owns (§9.3).
+        let accesses = self.value_access_blocks(first_value, site.block, &dominance.dominators);
         let dominates = accesses
             .iter()
             .all(|access| dominance.dominators.dominates(site.block, *access));
@@ -2543,6 +2535,49 @@ impl StatementRun<'_> {
         self.request_input.debug_name_for(slot, offset).is_some()
     }
 
+    /// Blocks that read the value this store defines: the accesses one
+    /// definition owns, which is what the dominance question of §9.3 is about.
+    ///
+    /// A merge counts only when it gathers competing definitions. A join that
+    /// brings this value back together with an arm from a block this store sits
+    /// below - one lifetime re-entering a loop header - is read from inside the
+    /// scope the declaration opens, so it says nothing about the position. A
+    /// sibling branch carrying a different definition to the same join does:
+    /// the name is then read below a branch this write does not dominate, which
+    /// is exactly the wider-scope case §9.3 hands to JRX-M4-007.
+    fn value_access_blocks(
+        &self,
+        value: u32,
+        site: BasicBlockId,
+        dominators: &DominatorTree,
+    ) -> BTreeSet<BasicBlockId> {
+        self.def_use
+            .uses_of(ValueId(value))
+            .iter()
+            .filter(|access| self.access_competes(access.user, ValueId(value), site, dominators))
+            .map(|access| access.block)
+            .collect()
+    }
+
+    /// Whether a use of the value is an access the store has to dominate.
+    /// Anything that is not a merge is; a merge is only when one of its arms
+    /// arrives from a block this store does not sit below with a definition
+    /// other than this one.
+    fn access_competes(
+        &self,
+        user: ValueId,
+        value: ValueId,
+        site: BasicBlockId,
+        dominators: &DominatorTree,
+    ) -> bool {
+        match self.ssa.value(user).map(|node| &node.operation) {
+            Some(IrOperation::Phi { incoming }) => incoming
+                .iter()
+                .any(|(from, arm)| *arm != value && !dominators.dominates(*from, site)),
+            _ => true,
+        }
+    }
+
     /// Where the lifetime containing `offset` begins, for the structural
     /// reading of §9.3: after the last range the slot already gave up.
     fn lifetime_bound(&self, slot: u16, offset: u32) -> u32 {
@@ -2580,6 +2615,21 @@ impl StatementRun<'_> {
             .map(|(_, _, value)| *value)
     }
 
+    /// §9.5's exception the rule itself implies: what the rule forbids is
+    /// spelling a *bare* phi, and a merge the expression stage already gave a
+    /// Java shape to - a recovered ternary, a short-circuit chain - is not one.
+    /// `boolean v = a ? b : c;` is exactly what the source wrote, so the store
+    /// may open the declaration; a merge that is still a residual belongs to
+    /// control-flow recovery and stays a candidate.
+    fn merge_has_java_shape(&self, node: &ExpressionNode) -> bool {
+        node.operands
+            .get(1)
+            .and_then(|id| self.graph.node(id))
+            .is_some_and(|value| {
+                !value.is_residual() && value.status == SemanticNodeStatus::Complete
+            })
+    }
+
     /// §9.5: whether this store writes an SSA merge.
     fn store_is_merge(&self, slot: u16, site: &OpSite) -> bool {
         self.stored_value_at(slot, site).is_some_and(|value| {
@@ -2588,22 +2638,6 @@ impl StatementRun<'_> {
                 Some(IrOperation::Phi { .. })
             )
         })
-    }
-
-    /// Blocks touching `slot` from `bound` on - the accesses one lifetime
-    /// owns, which is what the dominance question of §9.3 is about.
-    fn access_blocks(&self, slot: u16, bound: u32) -> BTreeSet<BasicBlockId> {
-        self.facts
-            .accesses
-            .get(&slot)
-            .map(|accesses| {
-                accesses
-                    .iter()
-                    .filter(|(offset, _)| *offset >= bound)
-                    .map(|(_, block)| *block)
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// §9.3: one write site and one lifetime means the statement itself
