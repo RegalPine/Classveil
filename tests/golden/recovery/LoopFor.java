@@ -1,6 +1,5 @@
 public final class LoopFor {
     private LoopFor() {
-        super();
     }
     public static int squaresMod(int n, int mod) {
         int acc = 0;

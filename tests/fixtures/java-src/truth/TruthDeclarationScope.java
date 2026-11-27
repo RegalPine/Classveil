@@ -1,4 +1,5 @@
 import java.io.ByteArrayOutputStream;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -134,5 +135,44 @@ public class TruthDeclarationScope {
             out.write(row, 0, row.length);
         }
         return out.size();
+    }
+
+    /**
+     * A local the source writes twice. Only the first store opens a declaration,
+     * so the value the second one puts in the slot carries no name of its own;
+     * rendering it wherever it is read runs the allocation again per read and
+     * hands {@link #drain} a buffer that is not the one the method measures.
+     */
+    public static int rewritten(boolean stale) {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        buffer.write(42);
+        if (stale) {
+            buffer = new ByteArrayOutputStream();
+            drain(buffer, buffer.size());
+        }
+        return buffer.size();
+    }
+
+    /** Reads its argument twice, so a repeated allocation shows up twice. */
+    private static int drain(ByteArrayOutputStream from, int size) {
+        return from.size() + size;
+    }
+
+    /**
+     * Two enhanced {@code for}s in a row over lists. The first iterator is dead
+     * when its loop ends, so javac hands the same slot to the second one and the
+     * {@code LocalVariableTable} covers both lifetimes with one name: the second
+     * loop opens on a plain {@code it = second.iterator();} store rather than on a
+     * declaration. Both loops still read as the {@code for} the source wrote.
+     */
+    public static int twice(List<String> first, List<String> second) {
+        int total = 0;
+        for (String value : first) {
+            total += value.length();
+        }
+        for (String other : second) {
+            total += other.length();
+        }
+        return total;
     }
 }

@@ -1906,15 +1906,27 @@ fn enum_implicit_formals(parameters: &[super::model::JavaParameterSemantic]) -> 
         && ordinal.parameter_type.display_name.as_deref() == Some("int")
 }
 
-/// Removes the leading `super(name, ordinal)` statement from an enum constructor.
+/// Removes the leading `super(...)` statement the compiler wrote, not the author.
 ///
-/// JLS 8.9.3 has the compiler emit that call, and writing a superclass
-/// constructor invocation inside an enum constructor is a compile error - so a
-/// statement of that shape is proof it came from javac and must not be printed.
-/// Its arguments are also invisible to the source (the compiler passes values it
-/// invented), which is what made them render as `super(?, ?)`.
-fn strip_implicit_enum_super_call(builder: &mut Builder, body: Option<AstNodeId>) {
+/// JLS 8.8.7.1 inserts a delegation into any constructor body that does not start
+/// with one, so the `invokespecial <init>` in the bytecode is not evidence that
+/// the source spelled it: a bare `super();` there is compiler text, and removing
+/// it cannot change what the class does because the compiler puts it back. The
+/// Hmmp corpus carried fourteen of them and the fixtures twelve, against sources
+/// stating none.
+///
+/// An argument list is different evidence. `super(key)` names a superclass
+/// constructor the author chose, so it is only dropped for an enum, where JLS
+/// 8.9.3 forbids *any* superclass call in a constructor - which also makes the
+/// `super(name, ordinal)` javac emits unwriteable source, and its invented
+/// arguments were what rendered as `super(?, ?)`.
+fn strip_inserted_super_call(
+    builder: &mut Builder,
+    body: Option<AstNodeId>,
+    enum_delegation: bool,
+) {
     let Some(body) = body else { return };
+    let bare_only = !enum_delegation;
     let first_is_super = builder
         .nodes
         .iter()
@@ -1923,7 +1935,7 @@ fn strip_implicit_enum_super_call(builder: &mut Builder, body: Option<AstNodeId>
             AstNodeKind::Block(children) => children.first().copied(),
             _ => None,
         })
-        .is_some_and(|statement| is_implicit_super_statement(builder, statement));
+        .is_some_and(|statement| is_implicit_super_statement(builder, statement, bare_only));
     if !first_is_super {
         return;
     }
@@ -1938,8 +1950,9 @@ fn strip_implicit_enum_super_call(builder: &mut Builder, body: Option<AstNodeId>
 }
 
 /// Whether one statement is an expression statement calling `super(...)` with no
-/// selected member, the shape of the implicit enum delegation.
-fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId) -> bool {
+/// selected member, the shape of an inserted delegation. `bare_only` additionally
+/// requires the empty argument list an implicit `super()` carries.
+fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId, bare_only: bool) -> bool {
     let Some(AstNodeKind::ExpressionStatement(expr)) = builder
         .nodes
         .iter()
@@ -1957,6 +1970,7 @@ fn is_implicit_super_statement(builder: &Builder, statement: AstNodeId) -> bool 
         return false;
     };
     payload.name.is_empty()
+        && (!bare_only || payload.arguments.is_empty())
         && payload.receiver.is_some_and(|receiver| {
             builder.nodes.iter().any(|node| {
                 node.header.node_id == receiver && matches!(node.kind, AstNodeKind::Super)
@@ -2164,11 +2178,17 @@ fn build_method(
             );
             hoist_escapes(builder, node);
             fold_array_seeds(builder, node);
+            fold_enhanced_for(builder, node);
+            drop_redundant_this(builder, node, &parameters);
             node
         })
     });
-    if is_enum_constructor {
-        strip_implicit_enum_super_call(builder, body);
+    let is_constructor = method.method_kind == super::model::JavaMethodKind::Constructor;
+    // A constructor is the only member that can hold a delegation call, so this
+    // is where an inserted `super()` has to be retired - and an enum constructor
+    // retires its argument list along with it.
+    if is_constructor {
+        strip_inserted_super_call(builder, body, is_enum_constructor);
     }
     let payload = MethodPayload {
         name: method.name.clone(),
@@ -2186,7 +2206,6 @@ fn build_method(
         is_varargs: method.is_varargs,
         annotations: Vec::new(),
     };
-    let is_constructor = method.method_kind == super::model::JavaMethodKind::Constructor;
     builder.push(
         if is_constructor {
             AstNodeKind::Constructor(payload)
@@ -2267,12 +2286,18 @@ fn body_index<'m>(model: &'m JavaSemanticModel, method_id: &JavaMethodId) -> Bod
 }
 
 impl BodyIndex<'_> {
+    /// Records which expression nodes the body gave a name to.
+    fn record_materialized_values(&mut self) {
+        self.record_declared_values();
+        self.record_reassigned_values();
+    }
+
     /// Records which expression nodes a declaration gave a name to.
     ///
     /// Only a single-declarator statement whose variable actually has a name is
     /// recorded: an unnamed synthetic slot has nothing to print, and re-rendering
     /// its expression is the honest fallback.
-    fn record_materialized_values(&mut self) {
+    fn record_declared_values(&mut self) {
         let statements: Vec<_> = self
             .statements
             .values()
@@ -2300,26 +2325,101 @@ impl BodyIndex<'_> {
             else {
                 continue;
             };
-            // The recording exists so a read does not re-emit the expression the
-            // source stored - a second `new StringBuilder(head)` where the method
-            // wrote `builder`. A node that already spells a name needs no alias:
-            // `SubscriptionKey that = o;` shares its initializer node with every
-            // read of `o`, because SSA keeps an unmodified local as one value, so
-            // recording `that` for it renamed those reads and an `equals` that
-            // starts with `this == o` printed `this == that` - a variable its own
-            // declaration has not introduced yet (§9.3).
-            let already_named = self.expressions.get(&value).is_some_and(|node| {
-                matches!(
-                    node.expression_kind,
-                    JavaExpressionKind::VariableReference { .. }
-                        | JavaExpressionKind::ThisReference
-                )
-            });
-            if already_named {
+            // A node that already spells a name is not an alias waiting to be made;
+            // the guard and its reason live on [`Self::record_alias`].
+            self.record_alias(&value, name);
+        }
+    }
+
+    /// Records what a write into an already-declared local stored.
+    ///
+    /// A declaration is not the only statement that gives a value a name. JLS 6.2
+    /// keeps a local on one name for its whole scope, so `buffer = new
+    /// ByteArrayOutputStream();` below the declaration puts that value in the slot
+    /// every later read of `buffer` resolves to - and SSA hands those reads the very
+    /// node the store wrote. Nothing named it, so each one printed the expression
+    /// again: the Hmmp `chunkBuffer.put(key, assembly)` came out as a second
+    /// allocation, registering an object the method no longer held, and its
+    /// `it = next.iterator(); while (it.hasNext())` rebuilt the iterator on every
+    /// test and again on every `next()` (§9.3, JRX-M4-007 §7).
+    fn record_reassigned_values(&mut self) {
+        let statements: Vec<_> = self
+            .statements
+            .values()
+            .filter(|statement| statement.statement_kind == JavaStatementKind::Expression)
+            .cloned()
+            .collect();
+        for statement in statements {
+            // One anchored expression spelling a plain store into a named local.
+            let Some((value, name)) = statement
+                .expressions
+                .first()
+                .and_then(|id| self.named_store(id))
+            else {
+                continue;
+            };
+            // A declaration already owns the name this value answers to; a second
+            // write has to reuse it rather than shadow it with its own spelling.
+            if self.materialized.contains_key(&value) {
                 continue;
             }
-            self.materialized.insert(value, name);
+            self.record_alias(&value, name);
         }
+    }
+
+    /// The value an anchored expression stores, and the local name it goes under.
+    ///
+    /// Two places have to agree on what such a write is: the record of the names a
+    /// body materializes, and the statement that spells the write out. Read
+    /// separately, one of them renames the value while the other is still printing
+    /// it, and the source's `buffer = new ByteArrayOutputStream();` comes back as
+    /// the self-assignment `buffer = buffer;` (§9.3).
+    ///
+    /// `x += 1` is not such a write: it reads the old value, so its node is not
+    /// what the later reads of `x` stand for. A field store names nothing the body
+    /// can print, and the target's own name is what a read of that local prints,
+    /// so the alias cannot introduce an identifier the body never declared.
+    fn named_store(&self, id: &JavaExpressionId) -> Option<(JavaExpressionId, String)> {
+        let expression = self.expressions.get(id)?;
+        if !matches!(expression.expression_kind, JavaExpressionKind::Assignment) {
+            return None;
+        }
+        let [target, value] = expression.operands.as_slice() else {
+            return None;
+        };
+        let name = self
+            .expressions
+            .get(target)
+            .and_then(|node| match &node.expression_kind {
+                JavaExpressionKind::VariableReference { name, .. } => name.clone(),
+                _ => None,
+            })?;
+        if name.is_empty() {
+            return None;
+        }
+        Some((value.clone(), name))
+    }
+
+    /// Binds one expression node to a name, unless the node already spells one.
+    ///
+    /// The recording exists so a read does not re-emit the expression the source
+    /// stored - a second `new StringBuilder(head)` where the method wrote
+    /// `builder`. A node that already spells a name needs no alias: `SubscriptionKey
+    /// that = o;` shares its initializer node with every read of `o`, because SSA
+    /// keeps an unmodified local as one value, so recording `that` for it renamed
+    /// those reads and an `equals` that starts with `this == o` printed `this ==
+    /// that` - a variable its own declaration has not introduced yet (§9.3).
+    fn record_alias(&mut self, value: &JavaExpressionId, name: String) {
+        let already_named = self.expressions.get(value).is_some_and(|node| {
+            matches!(
+                node.expression_kind,
+                JavaExpressionKind::VariableReference { .. } | JavaExpressionKind::ThisReference
+            )
+        });
+        if already_named {
+            return;
+        }
+        self.materialized.insert(value.clone(), name);
     }
 }
 
@@ -2383,7 +2483,18 @@ fn build_statement(
             let expr = statement
                 .expressions
                 .first()
-                .map(|id| build_expression(builder, id, method_id, index))
+                .map(|id| {
+                    // A store into a named local writes the value the rest of the
+                    // body reads by that name. This statement is where the
+                    // expression itself belongs, so the alias stays off it (§9.3).
+                    let stored = index.named_store(id).map(|(value, _)| value);
+                    if let Some(stored) = stored {
+                        builder.declaring = Some(stored);
+                    }
+                    let node = build_expression(builder, id, method_id, index);
+                    builder.declaring = None;
+                    node
+                })
                 .unwrap_or_else(|| builder.unknown_expr("empty expression statement"));
             AstNodeKind::ExpressionStatement(expr)
         }
@@ -3123,6 +3234,9 @@ struct Seed {
 /// and covering every index `0..size` in order, and the name mentioned nowhere
 /// above the run. A compound assignment, a computed index, a value that reads the
 /// array itself, or a creation bigger than its seeds leaves the level alone.
+///
+/// The array the source never named goes through the same fold one level later,
+/// where the statement reading it takes the declaration's place.
 fn fold_array_seeds(builder: &mut Builder, node: AstNodeId) {
     let mut visited: BTreeSet<AstNodeId> = BTreeSet::new();
     fold_scope(builder, node, &mut visited);
@@ -3135,13 +3249,32 @@ fn fold_scope(builder: &mut Builder, node: AstNodeId, visited: &mut BTreeSet<Ast
     }
     let members = level_members(builder, node);
     let mut current = members.clone();
-    if let Some(children) = members {
+    // Retiring an `else` comes first: the arm it splices into this level is not
+    // walked as a level of its own again, so the folds below have to see it here.
+    if let Some(children) = current.clone() {
+        let flattened = flatten_else_level(builder, &children);
+        if flattened != children {
+            rewrite_level(builder, node, &flattened);
+            current = Some(flattened);
+        }
+    }
+    if let Some(children) = current.clone() {
         let folded = fold_level(builder, &children);
         if folded != children {
             rewrite_level(builder, node, &folded);
             current = Some(folded);
         }
     }
+    if let Some(children) = current.clone() {
+        let folded = fold_anonymous_level(builder, &children);
+        if folded != children {
+            rewrite_level(builder, node, &folded);
+            current = Some(folded);
+        }
+    }
+    // Retiring an `else` has to come first because it scatters a block this level
+    // would otherwise lose, and every fold below reads the level as the statements
+    // the source wrote.
     for child in current.unwrap_or_default() {
         fold_scope(builder, child, visited);
     }
@@ -3155,6 +3288,399 @@ fn fold_scope(builder: &mut Builder, node: AstNodeId, visited: &mut BTreeSet<Ast
     for scope in scopes {
         fold_scope(builder, scope, visited);
     }
+    // A lambda body is a level of its own, and javac seeds an array literal inside
+    // it the same way it does anywhere else. The body hangs off an expression - a
+    // statement's child, not a member of the level - so the walk above cannot see
+    // it. `nested_scopes` is left alone: the declaration hoist shares that list,
+    // and a hoist may not carry a declaration across a boundary the enclosing
+    // method's run order does not control.
+    for body in lambda_bodies(builder, node) {
+        fold_scope(builder, body, visited);
+    }
+}
+
+/// Retires the array loops javac wrote, deepest level first.
+///
+/// JLS 14.14.2 compiles `for (byte[] row : tables)` into an iteration the author
+/// never spelled, and the recovery's region stage publishes what the bytecode
+/// carries: `#arr = tables; #len = #arr.length; #i = 0; while (#i < #len) { byte[]
+/// row = #arr[#i]; ... #i++; }`. Four statements pin the reading - a copy of the
+/// array, a length read off that copy, a counter at zero, and a `while` testing it
+/// against the length - and the loop retires all four once its body is known to
+/// open on the element and close on the step.
+///
+/// This is a pass of its own rather than a stage of `fold_scope` because the loop
+/// it reads is not finished until the level *below* it has been folded: javac
+/// reaches its counter with an `iinc` sitting on the branch that falls through,
+/// so the step lands in an `else` the source never wrote, and it is that arm's
+/// retirement which puts it last in the body. Walking top-down looked at a body
+/// still holding an `if` instead.
+fn fold_enhanced_for(builder: &mut Builder, node: AstNodeId) {
+    let mut visited: BTreeSet<AstNodeId> = BTreeSet::new();
+    fold_enhanced_for_scope(builder, node, &mut visited);
+}
+
+/// Folds everything one node nests, then the level it states.
+fn fold_enhanced_for_scope(
+    builder: &mut Builder,
+    node: AstNodeId,
+    visited: &mut BTreeSet<AstNodeId>,
+) {
+    if !visited.insert(node) {
+        return;
+    }
+    let members = level_members(builder, node).unwrap_or_default();
+    for child in members {
+        fold_enhanced_for_scope(builder, child, visited);
+    }
+    let scopes = node_slot(builder, node)
+        .map(|slot| nested_scopes(builder, &slot.kind))
+        .unwrap_or_default();
+    for scope in scopes {
+        fold_enhanced_for_scope(builder, scope, visited);
+    }
+    for body in lambda_bodies(builder, node) {
+        fold_enhanced_for_scope(builder, body, visited);
+    }
+    // Read the level again: folding what it nests can retire a statement of its own.
+    let Some(children) = level_members(builder, node) else {
+        return;
+    };
+    let folded = fold_enhanced_for_level(builder, &children);
+    if folded != children {
+        rewrite_level(builder, node, &folded);
+    }
+}
+
+/// One enhanced `for` over an array, which the compiler spells in four statements.
+struct EnhancedForRun {
+    /// Where the seed starts in the level; the loop follows its three statements.
+    seed: usize,
+    /// The `while` the loop head becomes.
+    head: AstNodeId,
+    /// The temporaries the source never named: the array, its length, the counter.
+    temps: [String; 3],
+    /// What the source iterated over, which the seed copied out.
+    iterable: AstNodeId,
+    /// The element declaration lifted into the loop header.
+    element: AstNodeId,
+    /// The loop body, which loses that declaration and the step.
+    body: AstNodeId,
+    /// Its statements, in order.
+    rest: Vec<AstNodeId>,
+}
+
+/// Folds the array loops sitting in one statement level.
+///
+/// Nothing else may still be holding one of the three temporaries, and each of
+/// them is a declaration or a plain store, because javac hands one slot to
+/// consecutive loops: the second loop overwrites the first array, whose own
+/// declaration this fold has already retired.
+///
+/// The iterator form of JLS 14.14.2 is deliberately not matched. The collapsed
+/// signature hands it a raw `Iterator`, so the element arrives through a cast the
+/// source never spelled, and `for (Map.Entry entry : metadata.entrySet())` does not
+/// compile: `Object cannot be converted to Entry`.
+fn fold_enhanced_for_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+    // One level can hold two loops over the same slots - javac hands them to the
+    // second once the first dies - and each of them then names one in a seed the
+    // other retires. So the runs are collected first and judged together: a
+    // mention inside a statement this fold is about to retire is no reason to
+    // stop, while one surviving outside of it is.
+    let mut runs: Vec<EnhancedForRun> = Vec::new();
+    let mut index = 0usize;
+    while index + 3 < children.len() {
+        match array_loop_run(builder, children, index) {
+            Some(run) => {
+                // A seed feeds one loop, and the next run starts after its four.
+                runs.push(run);
+                index += 4;
+            }
+            None => index += 1,
+        }
+    }
+    let retired: BTreeSet<AstNodeId> = runs
+        .iter()
+        .flat_map(|run| [0, 1, 2, 3].map(|offset| children[run.seed + offset]))
+        .collect();
+    let survivors: Vec<AstNodeId> = children
+        .iter()
+        .filter(|child| !retired.contains(child))
+        .copied()
+        .collect();
+    let mut applied: BTreeSet<usize> = BTreeSet::new();
+    for run in &runs {
+        // The loop body is not a member of this level, so what survives inside it
+        // has to be walked alongside what survives outside.
+        let left: Vec<AstNodeId> = survivors.iter().chain(run.rest.iter()).copied().collect();
+        let free = run
+            .temps
+            .iter()
+            .all(|temp| !left.iter().any(|node| mentions(builder, *node, temp)));
+        if free {
+            applied.insert(run.seed);
+        }
+    }
+    // A run is retired by dropping its three seeds and rewriting the loop head in
+    // place, so the level keeps the statements it was handed between the seeds.
+    let applied_runs: Vec<&EnhancedForRun> = runs
+        .iter()
+        .filter(|run| applied.contains(&run.seed))
+        .collect();
+    let folded: BTreeMap<AstNodeId, &EnhancedForRun> = applied_runs
+        .iter()
+        .map(|run| (children[run.seed + 3], *run))
+        .collect();
+    let seeds: BTreeSet<AstNodeId> = applied_runs
+        .iter()
+        .flat_map(|run| [0, 1, 2].map(|offset| children[run.seed + offset]))
+        .collect();
+    let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
+    for child in children {
+        if seeds.contains(child) {
+            continue;
+        }
+        if let Some(run) = folded.get(child) {
+            rewrite_level(builder, run.body, &run.rest);
+            replace_kind(
+                builder,
+                run.head,
+                AstNodeKind::Loop(LoopPayload {
+                    shape: LoopShape::EnhancedFor,
+                    init: Vec::new(),
+                    condition: None,
+                    update: Vec::new(),
+                    foreach_variable: Some(run.element),
+                    foreach_iterable: Some(run.iterable),
+                    body: run.body,
+                }),
+            );
+        }
+        out.push(*child);
+    }
+    out
+}
+
+/// The array loop one level states at `seed`: three temporaries, then the `while`.
+fn array_loop_run(
+    builder: &Builder,
+    children: &[AstNodeId],
+    seed: usize,
+) -> Option<EnhancedForRun> {
+    // The copy of the array, its length read off that copy, and a counter at zero,
+    // in the order the bytecode runs them.
+    let (array, iterable) = temp_write(builder, children[seed])?;
+    // A temporary holding a value the source already named is transparent: every
+    // read of it comes back under that name, so the length is written
+    // `chunks.length` as readily as `#arr.length`. Both spell the loop's array.
+    let mut names = vec![array.clone()];
+    if let Some(spelled) = name_text(builder, iterable) {
+        names.push(spelled);
+    }
+    let (length, sized) = temp_write(builder, children[seed + 1])?;
+    if !length_of(builder, sized, &names) {
+        return None;
+    }
+    let (counter, start) = temp_write(builder, children[seed + 2])?;
+    if literal_index(builder, start)? != 0 {
+        return None;
+    }
+    let head = children[seed + 3];
+    let (element, body, rest) = array_loop(builder, head, &names, &length, &counter)?;
+    Some(EnhancedForRun {
+        seed,
+        head,
+        temps: [array, length, counter],
+        iterable,
+        element,
+        body,
+        rest,
+    })
+}
+
+/// The single name one statement writes, and the value it writes into it.
+///
+/// A javac temporary is a declaration in the lifetime that opens it and a plain
+/// store in the next one to reach the freed slot, so both spellings count. A
+/// statement declaring two names at once writes neither of them on its own.
+fn temp_write(builder: &Builder, node: AstNodeId) -> Option<(String, AstNodeId)> {
+    match &node_slot(builder, node)?.kind {
+        AstNodeKind::LocalVariableDeclaration(local) => {
+            let [declarator] = local.declarators.as_slice() else {
+                return None;
+            };
+            if declarator.name.is_empty() {
+                return None;
+            }
+            Some((declarator.name.clone(), declarator.initializer?))
+        }
+        AstNodeKind::ExpressionStatement(inner) => {
+            let AstNodeKind::Assignment {
+                target,
+                operator,
+                value,
+            } = &node_slot(builder, *inner)?.kind
+            else {
+                return None;
+            };
+            if operator != "=" {
+                return None;
+            }
+            Some((name_text(builder, *target)?, *value))
+        }
+        _ => None,
+    }
+}
+
+/// Whether one node is a `length` read off a name this loop's array answers to.
+/// `arraylength` has no name in the constant pool, so the recovery publishes it
+/// as a field selection (JVMS 6.5).
+fn length_of(builder: &Builder, node: AstNodeId, names: &[String]) -> bool {
+    let Some(AstNodeKind::FieldAccess {
+        receiver,
+        name,
+        is_super,
+    }) = node_slot(builder, node).map(|slot| &slot.kind)
+    else {
+        return false;
+    };
+    !is_super && name == "length" && receiver.is_some_and(|node| reads_any(builder, node, names))
+}
+
+/// Whether one node is a bare name this loop's array answers to.
+fn reads_any(builder: &Builder, node: AstNodeId, names: &[String]) -> bool {
+    name_text(builder, node).is_some_and(|spelled| names.contains(&spelled))
+}
+
+/// The loop the temporaries drive: the element it binds, its body, and what is
+/// left of that body once the element and the step move into the loop header.
+fn array_loop(
+    builder: &Builder,
+    node: AstNodeId,
+    names: &[String],
+    length: &str,
+    counter: &str,
+) -> Option<(AstNodeId, AstNodeId, Vec<AstNodeId>)> {
+    let AstNodeKind::Loop(payload) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    if !matches!(payload.shape, LoopShape::While) {
+        return None;
+    }
+    // The test is the counter against the length, never the other way around.
+    let AstNodeKind::Binary {
+        left,
+        operator,
+        right,
+    } = &node_slot(builder, payload.condition?)?.kind
+    else {
+        return None;
+    };
+    if operator != "<"
+        || name_text(builder, *left)? != counter
+        || name_text(builder, *right)? != length
+    {
+        return None;
+    }
+    let AstNodeKind::Block(statements) = &node_slot(builder, payload.body)?.kind else {
+        return None;
+    };
+    if statements.len() < 2 {
+        return None;
+    }
+    let element = statements[0];
+    // The body opens on the element read off the array at the counter ...
+    if !element_reads_at(builder, element, names, counter) {
+        return None;
+    }
+    // ... and closes on the step the source never wrote.
+    if !steps(builder, *statements.last()?, counter) {
+        return None;
+    }
+    Some((
+        element,
+        payload.body,
+        statements[1..statements.len() - 1].to_vec(),
+    ))
+}
+
+/// Whether one statement is the `T value = arr[i];` the compiler binds.
+fn element_reads_at(builder: &Builder, node: AstNodeId, names: &[String], counter: &str) -> bool {
+    let Some(AstNodeKind::LocalVariableDeclaration(local)) =
+        node_slot(builder, node).map(|slot| &slot.kind)
+    else {
+        return false;
+    };
+    let [declarator] = local.declarators.as_slice() else {
+        return false;
+    };
+    if declarator.name.is_empty() {
+        return false;
+    }
+    let Some(initializer) = declarator.initializer else {
+        return false;
+    };
+    let Some(AstNodeKind::ArrayAccess { array: base, index }) =
+        node_slot(builder, initializer).map(|slot| &slot.kind)
+    else {
+        return false;
+    };
+    reads_any(builder, *base, names)
+        && name_text(builder, *index).is_some_and(|spelled| spelled == counter)
+}
+
+/// Whether one statement moves the counter on by one.
+fn steps(builder: &Builder, node: AstNodeId, counter: &str) -> bool {
+    let Some(AstNodeKind::ExpressionStatement(expression)) =
+        node_slot(builder, node).map(|slot| &slot.kind)
+    else {
+        return false;
+    };
+    let Some(at) = node_slot(builder, *expression) else {
+        return false;
+    };
+    let names = |id: AstNodeId| name_text(builder, id).is_some_and(|spelled| spelled == counter);
+    match &at.kind {
+        AstNodeKind::Unary {
+            operator, operand, ..
+        } => operator == "++" && names(*operand),
+        AstNodeKind::Assignment {
+            target,
+            operator,
+            value,
+        } => operator == "+=" && names(*target) && literal_index(builder, *value) == Some(1),
+        _ => false,
+    }
+}
+
+/// The bare name a node spells, when it is one.
+fn name_text(builder: &Builder, node: AstNodeId) -> Option<String> {
+    let AstNodeKind::Name(payload) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    Some(payload.name.clone())
+}
+
+/// The bodies of the lambdas written under one node, however deeply nested.
+fn lambda_bodies(builder: &Builder, root: AstNodeId) -> Vec<AstNodeId> {
+    let mut out: Vec<AstNodeId> = Vec::new();
+    let mut stack = node_slot(builder, root)
+        .map(|slot| referenced_children(&slot.kind))
+        .unwrap_or_default();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let Some(at) = node_slot(builder, id) else {
+            continue;
+        };
+        if let AstNodeKind::Lambda { body, .. } = &at.kind {
+            out.push(*body);
+        }
+        stack.extend(referenced_children(&at.kind));
+    }
+    out
 }
 
 /// The direct statements of one foldable level.
@@ -3190,6 +3716,133 @@ fn rewrite_level(builder: &mut Builder, node: AstNodeId, children: &[AstNodeId])
     if let Some(kind) = kind {
         replace_kind(builder, node, kind);
     }
+}
+
+/// Splices every `else` arm the preceding test can never fall through to.
+///
+/// `if (tenant != null) { return tenant; } else { return dataId; }` and
+/// `if (tenant != null) { return tenant; } return dataId;` compile to the same two
+/// branch targets: an arm that always leaves ends the run, so the else is reached
+/// only when the test failed and is nothing but the statement after it (JLS 14.21
+/// calls the fall-through unreachable). The region structurer reads the bytecode
+/// and cannot tell which of the two the author wrote, so it publishes the one the
+/// control flow shows. Guard clauses are what real code says, and the Hmmp corpus
+/// carried 42 `} else` against the 15 its source wrote.
+///
+/// A splice moves the arm's declarations up into this block, so the run stops the
+/// moment one would meet a name the level already states: redeclaring a local is a
+/// compile error (JLS 6.4), while an `else` the source never wrote never is.
+fn flatten_else_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+    let mut level: Vec<AstNodeId> = children.to_vec();
+    // Every round that changes the list retires at least one `else`, so no level
+    // can be rewritten forever.
+    loop {
+        let next = splice_level(builder, &level);
+        if next == level {
+            return level;
+        }
+        level = next;
+    }
+}
+
+/// One left-to-right pass over a level, splicing whatever it directly holds.
+fn splice_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+    let declared: BTreeSet<String> = children
+        .iter()
+        .flat_map(|child| level_declarations(builder, *child))
+        .collect();
+    let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
+    for child in children {
+        let Some((arm, moved)) = spliced_else(builder, *child, &declared) else {
+            out.push(*child);
+            continue;
+        };
+        replace_kind(builder, *child, arm);
+        out.push(*child);
+        out.extend(moved);
+    }
+    out
+}
+
+/// The test with its else retired, and the statements that take its place.
+fn spliced_else(
+    builder: &Builder,
+    node: AstNodeId,
+    declared: &BTreeSet<String>,
+) -> Option<(AstNodeKind, Vec<AstNodeId>)> {
+    let AstNodeKind::If {
+        condition,
+        then,
+        else_branch: Some(branch),
+    } = &node_slot(builder, node)?.kind
+    else {
+        return None;
+    };
+    if !always_leaves(builder, *then) {
+        return None;
+    }
+    let moved: Vec<AstNodeId> = match &node_slot(builder, *branch)?.kind {
+        AstNodeKind::Block(children) => children.clone(),
+        _ => vec![*branch],
+    };
+    if moved
+        .iter()
+        .flat_map(|statement| level_declarations(builder, *statement))
+        .any(|name| declared.contains(&name))
+    {
+        return None;
+    }
+    Some((
+        AstNodeKind::If {
+            condition: *condition,
+            then: *then,
+            else_branch: None,
+        },
+        moved,
+    ))
+}
+
+/// The names one statement opens for the rest of the block it sits in.
+fn level_declarations(builder: &Builder, node: AstNodeId) -> Vec<String> {
+    let Some(AstNodeKind::LocalVariableDeclaration(local)) =
+        node_slot(builder, node).map(|slot| &slot.kind)
+    else {
+        return Vec::new();
+    };
+    local
+        .declarators
+        .iter()
+        .map(|declarator| declarator.name.clone())
+        .collect()
+}
+
+/// Whether control can still reach the statement after `node` in its own block.
+fn always_leaves(builder: &Builder, node: AstNodeId) -> bool {
+    let Some(kind) = node_slot(builder, node).map(|slot| slot.kind.clone()) else {
+        return false;
+    };
+    if ends_the_run(&kind) {
+        return true;
+    }
+    // Only the tail of a block decides it: whatever ran before could already have
+    // left, and an empty block plainly falls through.
+    let AstNodeKind::Block(children) = &kind else {
+        return false;
+    };
+    children
+        .last()
+        .is_some_and(|tail| node_slot(builder, *tail).is_some_and(|slot| ends_the_run(&slot.kind)))
+}
+
+/// The statements that end a run rather than continue it.
+fn ends_the_run(kind: &AstNodeKind) -> bool {
+    matches!(
+        kind,
+        AstNodeKind::Return { .. }
+            | AstNodeKind::Throw(_)
+            | AstNodeKind::Break { .. }
+            | AstNodeKind::Continue { .. }
+    )
 }
 
 /// Walks one level, absorbing the seed stores a declaration below them takes
@@ -3338,6 +3991,348 @@ fn seed_store(builder: &Builder, node: AstNodeId, name: &str, index: usize) -> O
         return None;
     }
     Some(*value)
+}
+
+/// A creation the source filled with a literal and gave no name.
+struct AnonSeed {
+    /// The element type the run's creations spell, kept by shape because the
+    /// projection hands out a separate node for every read of one expression.
+    element: AstNodeKind,
+    /// The constant length those creations state.
+    size: usize,
+    /// The values read back by index, still `None` where a slot is missing.
+    values: Vec<Option<AstNodeId>>,
+    /// The store statements, held back until the fold is decided.
+    sites: Vec<AstNodeId>,
+}
+
+/// Folds the element writes of an unnamed array into the expression carrying it.
+///
+/// `String.join("/", tenant, group, dataId)` compiles its varargs tail into an
+/// `anewarray` plus one `dup`/`iconst_k`/`aastore` triple per argument (JVMS 6.5)
+/// and never stores the array in a local. Nothing names it, so the fold a declared
+/// seed goes through finds no declaration to reach, and each triple stood as a
+/// statement of its own:
+///
+/// ```java
+/// (new CharSequence[3])[0] = tenant;
+/// (new CharSequence[3])[1] = group;
+/// (new CharSequence[3])[2] = dataId;
+/// return String.join("/", new CharSequence[3]);
+/// ```
+///
+/// That is worse than un-source-like. The projection copies an expression at every
+/// read - only a value the source named comes back as a `Name` (§9.3) - so the four
+/// sites are four allocations: the writes land in three arrays nothing ever sees,
+/// and the call receives the fourth, an array of three nulls. `path` returns `"/"`
+/// for every input, javac says nothing, and the Hmmp corpus carried 120 of them,
+/// every `log.error("... {}", tenant, group, dataId, e)` among them reporting empty
+/// arguments.
+///
+/// Identity is gone by the time the level is walked, so a run is matched by shape:
+/// creations of one element type and one constant length, indices covering
+/// `0..size` exactly once, and the statement directly below the run holding exactly
+/// one such creation. That node takes the element list and the stores go away.
+/// Folding also returns the elements to the position the source wrote them in - an
+/// argument inside a literal is read at the literal's own place in the call, not
+/// before it.
+fn fold_anonymous_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+    let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
+    let mut pending: Option<AnonSeed> = None;
+    for child in children {
+        let Some((creation, index, value)) = anon_store(builder, *child) else {
+            // Not a store: either this statement carries the array the run filled,
+            // or it breaks the run and the writes stay as they were published.
+            let host = pending
+                .as_ref()
+                .and_then(|seed| seed_host(builder, *child, seed));
+            match (pending.take(), host) {
+                (Some(seed), Some(host)) => {
+                    fold_anonymous(builder, &seed, host);
+                    out.push(*child);
+                }
+                (Some(seed), None) => {
+                    publish(&mut out, Some(seed));
+                    out.push(*child);
+                }
+                (None, _) => out.push(*child),
+            }
+            continue;
+        };
+        // One run at a time. Two arrays seeded side by side would have to be told
+        // apart by more than the order their stores arrive in.
+        let continued = pending.as_mut().is_some_and(|seed| {
+            seed_shares(builder, seed, creation) && claim(seed, *child, index, value)
+        });
+        if continued {
+            continue;
+        }
+        publish(&mut out, pending.take());
+        pending = anon_seed(builder, creation)
+            .and_then(|mut seed| claim(&mut seed, *child, index, value).then_some(seed));
+        if pending.is_none() {
+            out.push(*child);
+        }
+    }
+    publish(&mut out, pending);
+    out
+}
+
+/// The creation, index and value of one element write into an unnamed array.
+fn anon_store(builder: &Builder, node: AstNodeId) -> Option<(AstNodeId, usize, AstNodeId)> {
+    let AstNodeKind::ExpressionStatement(expression) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    let AstNodeKind::Assignment {
+        target,
+        operator,
+        value,
+    } = &node_slot(builder, *expression)?.kind
+    else {
+        return None;
+    };
+    if operator != "=" {
+        return None;
+    }
+    let AstNodeKind::ArrayAccess { array, index } = &node_slot(builder, *target)?.kind else {
+        return None;
+    };
+    // A store through a name is the declared seed's spelling, judged above.
+    if !matches!(
+        &node_slot(builder, *array)?.kind,
+        AstNodeKind::NewArray { .. }
+    ) {
+        return None;
+    }
+    Some((*array, literal_index(builder, *index)?, *value))
+}
+
+/// Opens a run on one creation, if it is a sized array stating no elements yet.
+fn anon_seed(builder: &Builder, creation: AstNodeId) -> Option<AnonSeed> {
+    let AstNodeKind::NewArray {
+        element,
+        dimensions,
+        empty_dimensions,
+        initializer,
+    } = &node_slot(builder, creation)?.kind
+    else {
+        return None;
+    };
+    if !initializer.is_empty() || *empty_dimensions != 0 || dimensions.len() != 1 {
+        return None;
+    }
+    let size = literal_index(builder, *dimensions.first()?)?;
+    if size == 0 {
+        return None;
+    }
+    Some(AnonSeed {
+        element: node_slot(builder, *element)?.kind.clone(),
+        size,
+        values: vec![None; size],
+        sites: Vec::new(),
+    })
+}
+
+/// Whether one creation is the array the open run is filling: the same element
+/// type, the same constant length, still no elements of its own.
+fn seed_shares(builder: &Builder, seed: &AnonSeed, creation: AstNodeId) -> bool {
+    let Some(at) = node_slot(builder, creation) else {
+        return false;
+    };
+    let AstNodeKind::NewArray {
+        element,
+        dimensions,
+        empty_dimensions,
+        initializer,
+    } = &at.kind
+    else {
+        return false;
+    };
+    let Some(sized) = dimensions.first() else {
+        return false;
+    };
+    *empty_dimensions == 0
+        && dimensions.len() == 1
+        && initializer.is_empty()
+        && literal_index(builder, *sized) == Some(seed.size)
+        && node_slot(builder, *element).is_some_and(|ty| ty.kind == seed.element)
+}
+
+/// Records one element write of a run already open, and the statement making it.
+/// An index the creation does not state or one written twice closes the run. What
+/// the value reads cannot be the array itself: an unnamed array is reachable from
+/// no name, and the triple the store came from is what put it on the stack.
+fn claim(seed: &mut AnonSeed, node: AstNodeId, index: usize, value: AstNodeId) -> bool {
+    let Some(slot) = seed.values.get_mut(index) else {
+        return false;
+    };
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(value);
+    seed.sites.push(node);
+    true
+}
+
+/// The creation in this statement the run filled, once every index has a value.
+/// Two arrays of the same shape under one statement leave the choice to guesswork,
+/// so the run is left alone.
+fn seed_host(builder: &Builder, consumer: AstNodeId, seed: &AnonSeed) -> Option<AstNodeId> {
+    if seed.values.iter().any(|slot| slot.is_none()) {
+        return None;
+    }
+    let mut host: Option<AstNodeId> = None;
+    let mut stack = vec![consumer];
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let at = node_slot(builder, id)?;
+        if seed_shares(builder, seed, id) {
+            if host.is_some() {
+                return None;
+            }
+            host = Some(id);
+        }
+        stack.extend(referenced_children(&at.kind));
+    }
+    host
+}
+
+/// Gives the creation the element list its stores wrote and drops the stores. The
+/// rewrite happens where the array is read, so nothing else has to be retargeted.
+fn fold_anonymous(builder: &mut Builder, seed: &AnonSeed, host: AstNodeId) {
+    let Some(element) = node_slot(builder, host).and_then(|slot| match &slot.kind {
+        AstNodeKind::NewArray { element, .. } => Some(*element),
+        _ => None,
+    }) else {
+        return;
+    };
+    // `new T[] { a, b }` states its length through its elements, so the size the
+    // creation carried goes and one trailing `[]` takes its place.
+    replace_kind(
+        builder,
+        host,
+        AstNodeKind::NewArray {
+            element,
+            dimensions: Vec::new(),
+            empty_dimensions: 1,
+            initializer: seed.values.iter().copied().flatten().collect(),
+        },
+    );
+}
+
+/// Hands back the stores a run that did not fold was holding.
+fn publish(out: &mut Vec<AstNodeId>, seed: Option<AnonSeed>) {
+    if let Some(seed) = seed {
+        out.extend(seed.sites);
+    }
+}
+
+/// Strips the receiver from a field access nothing in the method can obscure.
+///
+/// javac compiles a bare `tenant` to `aload_0` plus `getfield`, so the receiver
+/// survives into the AST as an explicit [`AstNodeKind::This`] and the generator
+/// prints what it is given: every field read becomes `this.tenant`. Java works
+/// the other way round - a simple name is resolved against the variables in
+/// scope, and only against the fields when none of them carries the name (JLS
+/// 6.5.2, 6.5.6.1) - so the qualifier is required exactly where a formal, a
+/// local, a catch or resource binding, a lambda formal or an `instanceof`
+/// pattern shadows the field, and is noise the source never wrote everywhere
+/// else.
+///
+/// The scope is approximated by the whole method. A local declared below the
+/// read does not hide the field at the read, and counting it costs nothing but a
+/// qualifier left in place; the opposite error would rebind the read to a
+/// variable and change what the body computes.
+fn drop_redundant_this(builder: &mut Builder, body: AstNodeId, parameters: &[AstNodeId]) {
+    let mut obscured: BTreeSet<String> = BTreeSet::new();
+    for parameter in parameters {
+        if let Some(AstNodeKind::Parameter(payload)) =
+            node_slot(builder, *parameter).map(|slot| &slot.kind)
+        {
+            obscured.extend(payload.name.iter().cloned());
+        }
+    }
+    collect_obscuring_names(builder, body, &mut obscured);
+    strip_this_qualifiers(builder, body, &obscured, false);
+}
+
+/// The names one body declares, however deeply they are nested in it.
+fn collect_obscuring_names(builder: &Builder, node: AstNodeId, out: &mut BTreeSet<String>) {
+    let Some(at) = node_slot(builder, node) else {
+        return;
+    };
+    if matches!(at.kind, AstNodeKind::TypeDeclaration(_)) {
+        // A class declared inside a method opens a scope of its own, whose members
+        // are reached through that class's `this`; the enclosing method's locals
+        // neither hide nor name them.
+        return;
+    }
+    match &at.kind {
+        AstNodeKind::LocalVariableDeclaration(local) => {
+            out.extend(local.declarators.iter().map(|d| d.name.clone()));
+        }
+        AstNodeKind::Catch(payload) => out.extend(payload.parameter_name.iter().cloned()),
+        AstNodeKind::ResourceDeclaration(resource) => {
+            out.insert(resource.name.clone());
+        }
+        AstNodeKind::Lambda { parameters, .. } => out.extend(parameters.iter().cloned()),
+        AstNodeKind::InstanceOf { pattern_name, .. } => out.extend(pattern_name.iter().cloned()),
+        _ => {}
+    }
+    for child in referenced_children(&at.kind) {
+        collect_obscuring_names(builder, child, out);
+    }
+}
+
+/// Publishes an unobscured `this.field` read as the plain name the source spelled.
+///
+/// `written` marks the head of an assignment target. A write is the one place the
+/// qualifier is not free: `count = 0;` reads as an assignment to a local to anyone
+/// skimming the method, and the example JLS 8.5.1 itself uses for assigning an
+/// instance variable is `this.x = x`.
+fn strip_this_qualifiers(
+    builder: &mut Builder,
+    node: AstNodeId,
+    obscured: &BTreeSet<String>,
+    written: bool,
+) {
+    let Some(kind) = node_slot(builder, node).map(|slot| slot.kind.clone()) else {
+        return;
+    };
+    if let AstNodeKind::Assignment { target, value, .. } = &kind {
+        strip_this_qualifiers(builder, *target, obscured, true);
+        strip_this_qualifiers(builder, *value, obscured, false);
+        return;
+    }
+    if let AstNodeKind::FieldAccess {
+        receiver: Some(receiver),
+        name,
+        is_super: false,
+    } = &kind
+        && !written
+        && !obscured.contains(name)
+        && matches!(
+            node_slot(builder, *receiver).map(|slot| &slot.kind),
+            Some(AstNodeKind::This)
+        )
+    {
+        replace_kind(
+            builder,
+            node,
+            AstNodeKind::FieldAccess {
+                receiver: None,
+                name: name.clone(),
+                is_super: false,
+            },
+        );
+        return;
+    }
+    for child in referenced_children(&kind) {
+        strip_this_qualifiers(builder, child, obscured, false);
+    }
 }
 
 /// The number one integer literal states.
@@ -4203,17 +5198,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn node_id_allocator_is_unique_and_monotonic() {
-        let mut allocator = NodeIdAllocator::default();
-        assert_eq!(allocator.allocate(), AstNodeId(0));
-        assert_eq!(allocator.allocate(), AstNodeId(1));
-        assert_eq!(allocator.count(), 2);
-    }
-
-    #[test]
-    fn builder_aggregates_status_to_the_worst_node() {
-        let mut builder = Builder {
+    fn test_builder() -> Builder {
+        Builder {
             allocator: NodeIdAllocator::default(),
             nodes: Vec::new(),
             symbols: Vec::new(),
@@ -4228,7 +5214,179 @@ mod tests {
             signature_names: BTreeMap::new(),
             spelled: BTreeMap::new(),
             unit: 0,
-        };
+        }
+    }
+
+    fn put(builder: &mut Builder, kind: AstNodeKind) -> AstNodeId {
+        builder.push(kind, AstNodeStatus::Complete, AstProvenance::synthetic())
+    }
+
+    fn literal(builder: &mut Builder, text: &str) -> AstNodeId {
+        put(
+            builder,
+            AstNodeKind::Literal(LiteralPayload {
+                text: text.to_string(),
+            }),
+        )
+    }
+
+    fn read(builder: &mut Builder, text: &str) -> AstNodeId {
+        put(
+            builder,
+            AstNodeKind::Name(NamePayload {
+                name: text.to_string(),
+                symbol: None,
+            }),
+        )
+    }
+
+    /// `new int[size]`. Every call mints its own element and creation node, which
+    /// is what the projection does when one unnamed value is read twice (§9.3).
+    fn sized(builder: &mut Builder, size: &str) -> AstNodeId {
+        let element = named_type_kind(builder, "int");
+        let element = put(builder, element);
+        let len = literal(builder, size);
+        put(
+            builder,
+            AstNodeKind::NewArray {
+                element,
+                dimensions: vec![len],
+                empty_dimensions: 0,
+                initializer: Vec::new(),
+            },
+        )
+    }
+
+    /// `new int[size][index] = value;`, the statement one `dup`/`iconst`/`xastore`
+    /// triple turns into when nothing names the array it fills.
+    fn store(builder: &mut Builder, size: &str, index: &str, value: AstNodeId) -> AstNodeId {
+        let creation = sized(builder, size);
+        let at = literal(builder, index);
+        let target = put(
+            builder,
+            AstNodeKind::ArrayAccess {
+                array: creation,
+                index: at,
+            },
+        );
+        let assign = put(
+            builder,
+            AstNodeKind::Assignment {
+                target,
+                operator: "=".to_string(),
+                value,
+            },
+        );
+        put(builder, AstNodeKind::ExpressionStatement(assign))
+    }
+
+    /// A call whose arguments are the given expressions.
+    fn call(builder: &mut Builder, name: &str, arguments: Vec<AstNodeId>) -> AstNodeId {
+        put(
+            builder,
+            AstNodeKind::MethodInvocation(MethodInvocationPayload {
+                receiver: None,
+                qualifier: Some("Target".to_string()),
+                name: name.to_string(),
+                arguments,
+            }),
+        )
+    }
+
+    /// The creation `node` states, whatever expression it sits in.
+    fn creation_of(builder: &Builder, node: AstNodeId) -> Option<AstNodeKind> {
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            let at = node_slot(builder, id)?;
+            if let AstNodeKind::NewArray { .. } = &at.kind {
+                return Some(at.kind.clone());
+            }
+            stack.extend(referenced_children(&at.kind));
+        }
+        None
+    }
+
+    /// `this.name`, the shape the projection gives every field of the running
+    /// instance because `aload_0` states the receiver whether the source did or not.
+    fn field(builder: &mut Builder, receiver: AstNodeId, name: &str) -> AstNodeId {
+        put(
+            builder,
+            AstNodeKind::FieldAccess {
+                receiver: Some(receiver),
+                name: name.to_string(),
+                is_super: false,
+            },
+        )
+    }
+
+    /// The receiver one field access still carries.
+    fn receiver_of(builder: &Builder, node: AstNodeId) -> Option<AstNodeId> {
+        match &node_slot(builder, node)?.kind {
+            AstNodeKind::FieldAccess { receiver, .. } => *receiver,
+            other => panic!("a field access was rewritten into {other:?}"),
+        }
+    }
+
+    /// `String name = "x";` - a declaration the pass only has to take the name from.
+    fn local(builder: &mut Builder, name: &str) -> AstNodeId {
+        let declared_type = named_type_kind(builder, "String");
+        let declared_type = put(builder, declared_type);
+        let initializer = literal(builder, "\"x\"");
+        put(
+            builder,
+            AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
+                declared_type,
+                declarators: vec![VariableDeclarator {
+                    name: name.to_string(),
+                    initializer: Some(initializer),
+                }],
+            }),
+        )
+    }
+
+    /// `{ statements }`.
+    fn guarded(builder: &mut Builder, statements: Vec<AstNodeId>) -> AstNodeId {
+        put(builder, AstNodeKind::Block(statements))
+    }
+
+    /// `if (1) { …then } else { …arm }`.
+    fn if_else(builder: &mut Builder, then: AstNodeId, arm: AstNodeId) -> AstNodeId {
+        let condition = literal(builder, "1");
+        put(
+            builder,
+            AstNodeKind::If {
+                condition,
+                then,
+                else_branch: Some(arm),
+            },
+        )
+    }
+
+    /// The else one test still carries.
+    fn else_of(builder: &Builder, node: AstNodeId) -> Option<AstNodeId> {
+        match &node_slot(builder, node)?.kind {
+            AstNodeKind::If { else_branch, .. } => *else_branch,
+            other => panic!("a test was rewritten into {other:?}"),
+        }
+    }
+
+    /// One statement that runs on into the next.
+    fn run(builder: &mut Builder, text: &str) -> AstNodeId {
+        let expression = literal(builder, text);
+        put(builder, AstNodeKind::ExpressionStatement(expression))
+    }
+
+    #[test]
+    fn node_id_allocator_is_unique_and_monotonic() {
+        let mut allocator = NodeIdAllocator::default();
+        assert_eq!(allocator.allocate(), AstNodeId(0));
+        assert_eq!(allocator.allocate(), AstNodeId(1));
+        assert_eq!(allocator.count(), 2);
+    }
+
+    #[test]
+    fn builder_aggregates_status_to_the_worst_node() {
+        let mut builder = test_builder();
         builder.push(
             AstNodeKind::EmptyStatement,
             AstNodeStatus::Complete,
@@ -4364,22 +5522,7 @@ mod tests {
 
     #[test]
     fn primitive_and_array_types_are_classified() {
-        let mut builder = Builder {
-            allocator: NodeIdAllocator::default(),
-            nodes: Vec::new(),
-            symbols: Vec::new(),
-            symbol_allocator: 0,
-            status: JavaAstStatus::Complete,
-            diagnostics: Vec::new(),
-            method_id: None,
-            class_name: None,
-            return_is_boolean: false,
-            declaring: None,
-            candidates: BTreeMap::new(),
-            signature_names: BTreeMap::new(),
-            spelled: BTreeMap::new(),
-            unit: 0,
-        };
+        let mut builder = test_builder();
         assert!(matches!(
             named_type_kind(&mut builder, "int"),
             AstNodeKind::PrimitiveType(_)
@@ -4421,22 +5564,7 @@ mod tests {
                 .collect()
         }
 
-        let mut builder = Builder {
-            allocator: NodeIdAllocator::default(),
-            nodes: Vec::new(),
-            symbols: Vec::new(),
-            symbol_allocator: 0,
-            status: JavaAstStatus::Complete,
-            diagnostics: Vec::new(),
-            method_id: None,
-            class_name: None,
-            return_is_boolean: false,
-            declaring: None,
-            candidates: BTreeMap::new(),
-            signature_names: BTreeMap::new(),
-            spelled: BTreeMap::new(),
-            unit: 0,
-        };
+        let mut builder = test_builder();
         builder.needs_binary("java.util.Map");
         builder.needs_binary("java.util.Map$Entry");
         builder.needs_binary("java.util.List");
@@ -4483,5 +5611,400 @@ mod tests {
         );
         assert_eq!(builder.diagnostics.len(), 1);
         assert_eq!(builder.diagnostics[0].code, codes::RCV_GEN_003);
+    }
+
+    /// A lambda body is a statement's grandchild, not a member of the level that
+    /// holds the call, and `nested_scopes` deliberately does not list it - the
+    /// declaration hoist walks that same list, and a hoist may not move a
+    /// declaration across a boundary the enclosing method's run order does not
+    /// control. javac seeds an array literal inside a body the same way it seeds
+    /// one anywhere else, so the fold has to reach the body on its own.
+    #[test]
+    fn a_seed_written_in_a_lambda_body_folds_inside_that_body() {
+        let mut builder = test_builder();
+        let a = read(&mut builder, "a");
+        let b = read(&mut builder, "b");
+        let stores = vec![
+            store(&mut builder, "2", "0", a),
+            store(&mut builder, "2", "1", b),
+        ];
+        let host = sized(&mut builder, "2");
+        let invoked = call(&mut builder, "asList", vec![host]);
+        let read_back = put(&mut builder, AstNodeKind::ExpressionStatement(invoked));
+        let mut statements = stores;
+        statements.push(read_back);
+        let body = put(&mut builder, AstNodeKind::Block(statements));
+        let lambda = put(
+            &mut builder,
+            AstNodeKind::Lambda {
+                parameters: Vec::new(),
+                body,
+            },
+        );
+        let outer = call(&mut builder, "submit", vec![lambda]);
+        let outer_stmt = put(&mut builder, AstNodeKind::ExpressionStatement(outer));
+        let root = put(&mut builder, AstNodeKind::Block(vec![outer_stmt]));
+
+        fold_array_seeds(&mut builder, root);
+
+        let AstNodeKind::Block(children) = &node_slot(&builder, body).unwrap().kind else {
+            panic!("a lambda body is a block")
+        };
+        assert_eq!(
+            children.len(),
+            1,
+            "the two stores belong to the literal, not to the body"
+        );
+        // The element node is the host's own, so only the fields the fold rewrites
+        // are compared: no dimension expression, one trailing `[]`, both values.
+        match creation_of(&builder, body) {
+            Some(AstNodeKind::NewArray {
+                dimensions,
+                empty_dimensions,
+                initializer,
+                ..
+            }) => {
+                assert!(
+                    dimensions.is_empty(),
+                    "`new int[] {{ a, b }}` states its length through its elements"
+                );
+                assert_eq!(empty_dimensions, 1, "the creation keeps one bracket");
+                assert_eq!(
+                    initializer,
+                    vec![a, b],
+                    "the stores land in the array the call reads"
+                );
+            }
+            other => panic!("the reading statement should carry a creation, got {other:?}"),
+        }
+        assert_eq!(
+            node_slot(&builder, root)
+                .map(|slot| referenced_children(&slot.kind).len())
+                .unwrap_or_default(),
+            1,
+            "the enclosing level is left as it was"
+        );
+    }
+
+    /// Two creations of one shape in the reading statement make the run's target a
+    /// coin toss, and a wrong guess silently moves the elements to the other array.
+    /// The stores stay published, which is unfaithful but never wrong.
+    #[test]
+    fn a_run_with_two_possible_hosts_is_not_folded() {
+        let mut builder = test_builder();
+        let a = read(&mut builder, "a");
+        let b = read(&mut builder, "b");
+        let stores = vec![
+            store(&mut builder, "2", "0", a),
+            store(&mut builder, "2", "1", b),
+        ];
+        let first = sized(&mut builder, "2");
+        let second = sized(&mut builder, "2");
+        let invoked = call(&mut builder, "equals", vec![first, second]);
+        let consumer = put(&mut builder, AstNodeKind::ExpressionStatement(invoked));
+        let mut statements = stores;
+        statements.push(consumer);
+        let root = put(&mut builder, AstNodeKind::Block(statements));
+
+        fold_array_seeds(&mut builder, root);
+
+        let AstNodeKind::Block(children) = &node_slot(&builder, root).unwrap().kind else {
+            panic!("the level is a block")
+        };
+        assert_eq!(
+            children.len(),
+            3,
+            "an undecided run publishes its stores instead of guessing a home"
+        );
+        for creation in [first, second] {
+            match creation_of(&builder, creation) {
+                Some(AstNodeKind::NewArray {
+                    dimensions,
+                    empty_dimensions,
+                    initializer,
+                    ..
+                }) => {
+                    assert_eq!(dimensions.len(), 1, "the size stays stated");
+                    assert_eq!(empty_dimensions, 0, "the bracket stays inside the size");
+                    assert!(
+                        initializer.is_empty(),
+                        "neither creation may take the elements on a guess"
+                    );
+                }
+                other => panic!("a creation was rewritten into {other:?}"),
+            }
+        }
+    }
+
+    /// A simple name resolves to a variable before it resolves to a field, and only
+    /// where no variable carries the name is `this.` the noise the source never
+    /// wrote (JLS 6.5.2, 6.5.6.1). The scope is the whole method rather than the
+    /// point of the read, so a local declared below still keeps the qualifier.
+    #[test]
+    fn a_read_nothing_shadows_loses_the_receiver_a_write_keeps() {
+        let mut builder = test_builder();
+        let this_ = put(&mut builder, AstNodeKind::This);
+
+        // `this.tenant = seed;` - no variable is named `tenant`, but a write is the
+        // one place the qualifier is not free.
+        let written = field(&mut builder, this_, "tenant");
+        let seed = read(&mut builder, "seed");
+        let assign = put(
+            &mut builder,
+            AstNodeKind::Assignment {
+                target: written,
+                operator: "=".to_string(),
+                value: seed,
+            },
+        );
+        let write_stmt = put(&mut builder, AstNodeKind::ExpressionStatement(assign));
+
+        // `return this.limit;` - no formal, no local, no reason to say `this`.
+        let read_back = field(&mut builder, this_, "limit");
+        let returned = put(
+            &mut builder,
+            AstNodeKind::Return {
+                value: Some(read_back),
+            },
+        );
+
+        let declared = local(&mut builder, "other");
+
+        // `return this.other;` - the local comes after the read in the run order and
+        // is out of scope where the read sits, yet counting it is what keeps a wrong
+        // answer impossible.
+        let shadowed = field(&mut builder, this_, "other");
+        let shadowed_stmt = put(
+            &mut builder,
+            AstNodeKind::Return {
+                value: Some(shadowed),
+            },
+        );
+        let named = field(&mut builder, this_, "name");
+        let second = put(&mut builder, AstNodeKind::Return { value: Some(named) });
+
+        let root = put(
+            &mut builder,
+            AstNodeKind::Block(vec![write_stmt, returned, declared, shadowed_stmt, second]),
+        );
+        let formal = put(
+            &mut builder,
+            AstNodeKind::Parameter(ParameterPayload {
+                name: Some("name".to_string()),
+                parameter_type: seed,
+                modifiers: JavaModifierSet::default(),
+                position: 0,
+            }),
+        );
+
+        drop_redundant_this(&mut builder, root, &[formal]);
+
+        assert!(
+            receiver_of(&builder, written).is_some(),
+            "a field write keeps the receiver that tells it from a local assignment"
+        );
+        assert_eq!(
+            receiver_of(&builder, read_back),
+            None,
+            "`limit` is no variable of this method, so the read is the name Java resolves"
+        );
+        assert!(
+            receiver_of(&builder, shadowed).is_some(),
+            "a local declared below the read still hides the field in this analysis"
+        );
+        assert!(
+            receiver_of(&builder, named).is_some(),
+            "a formal of the same name obscures the field wherever it is read"
+        );
+    }
+
+    /// A lambda formal is a variable of the code written in the lambda body, and the
+    /// body is reached through an expression rather than through a scope the walk
+    /// descends by default. Missing it would print `state` where the body means the
+    /// field and reads the parameter.
+    #[test]
+    fn a_lambda_formal_obscures_the_field_it_is_named_after() {
+        let mut builder = test_builder();
+        let this_ = put(&mut builder, AstNodeKind::This);
+        let hidden = field(&mut builder, this_, "state");
+        let used = put(
+            &mut builder,
+            AstNodeKind::Return {
+                value: Some(hidden),
+            },
+        );
+        let body = put(&mut builder, AstNodeKind::Block(vec![used]));
+        let lambda = put(
+            &mut builder,
+            AstNodeKind::Lambda {
+                parameters: vec!["state".to_string()],
+                body,
+            },
+        );
+        let free = field(&mut builder, this_, "tenant");
+        let second = put(&mut builder, AstNodeKind::Return { value: Some(free) });
+        let invoked = call(&mut builder, "forEach", vec![lambda]);
+        let call_stmt = put(&mut builder, AstNodeKind::ExpressionStatement(invoked));
+        let root = put(&mut builder, AstNodeKind::Block(vec![call_stmt, second]));
+
+        drop_redundant_this(&mut builder, root, &[]);
+
+        assert!(
+            receiver_of(&builder, hidden).is_some(),
+            "inside the body `state` is the formal, and the field needs its receiver"
+        );
+        assert_eq!(
+            receiver_of(&builder, free),
+            None,
+            "one shadowing name in a lambda does not qualify every field of the method"
+        );
+    }
+
+    /// An arm that leaves ends the run, so the else it guards is the statement after
+    /// the test - and splicing it moves no code around (JLS 14.21).
+    #[test]
+    fn an_arm_that_leaves_gives_up_its_else() {
+        let mut builder = test_builder();
+        let escaped = put(&mut builder, AstNodeKind::Return { value: None });
+        let then = guarded(&mut builder, vec![escaped]);
+        let first = run(&mut builder, "1");
+        let second = run(&mut builder, "2");
+        let arm = guarded(&mut builder, vec![first, second]);
+        let test = if_else(&mut builder, then, arm);
+        let trailing = run(&mut builder, "3");
+        let root = guarded(&mut builder, vec![test, trailing]);
+
+        fold_array_seeds(&mut builder, root);
+
+        assert_eq!(
+            else_of(&builder, test),
+            None,
+            "the fall-through is unreachable"
+        );
+        assert_eq!(
+            level_members(&builder, root),
+            Some(vec![test, first, second, trailing]),
+            "the arm's statements follow the test in the order the run reaches them"
+        );
+    }
+
+    /// The other half: a test that can fall through has an else that means
+    /// something, and retiring it would run the arm on the path the test took.
+    #[test]
+    fn an_arm_that_falls_through_keeps_its_else() {
+        let mut builder = test_builder();
+        let counted = local(&mut builder, "counted");
+        let then = guarded(&mut builder, vec![counted]);
+        let arm_stmt = run(&mut builder, "2");
+        let arm = guarded(&mut builder, vec![arm_stmt]);
+        let test = if_else(&mut builder, then, arm);
+        let root = guarded(&mut builder, vec![test]);
+
+        fold_array_seeds(&mut builder, root);
+
+        assert_eq!(
+            else_of(&builder, test),
+            Some(arm),
+            "control reaches the else from the then arm, so it is a branch and not a sequel"
+        );
+        assert_eq!(
+            level_members(&builder, root),
+            Some(vec![test]),
+            "nothing was spliced out of a live else"
+        );
+    }
+
+    /// A splice moves the arm's declarations into the enclosing block, and a second
+    /// `int x` in one block is a compile error however far apart the two sit
+    /// (JLS 6.4). The else stays, which is unfaithful but never wrong.
+    #[test]
+    fn an_else_redeclaring_the_level_is_not_spliced() {
+        let mut builder = test_builder();
+        let escaped = put(&mut builder, AstNodeKind::Return { value: None });
+        let then = guarded(&mut builder, vec![escaped]);
+        let clash = local(&mut builder, "other");
+        let arm = guarded(&mut builder, vec![clash]);
+        let test = if_else(&mut builder, then, arm);
+        let level_local = local(&mut builder, "other");
+        let root = guarded(&mut builder, vec![level_local, test]);
+
+        fold_array_seeds(&mut builder, root);
+
+        assert_eq!(
+            else_of(&builder, test),
+            Some(arm),
+            "`other` is already declared by this block, so the arm cannot join it"
+        );
+        assert_eq!(
+            level_members(&builder, root),
+            Some(vec![level_local, test]),
+            "the level kept its two statements"
+        );
+    }
+
+    /// `super(arguments...)` as a statement, the shape an inserted delegation takes.
+    fn delegation(builder: &mut Builder, arguments: Vec<AstNodeId>) -> AstNodeId {
+        let receiver = put(builder, AstNodeKind::Super);
+        let call = put(
+            builder,
+            AstNodeKind::MethodInvocation(MethodInvocationPayload {
+                receiver: Some(receiver),
+                qualifier: None,
+                name: String::new(),
+                arguments,
+            }),
+        );
+        put(builder, AstNodeKind::ExpressionStatement(call))
+    }
+
+    /// One statement holding a literal, to stand as whatever follows the call.
+    fn statement(builder: &mut Builder, text: &str) -> AstNodeId {
+        let value = literal(builder, text);
+        put(builder, AstNodeKind::ExpressionStatement(value))
+    }
+
+    #[test]
+    fn a_bare_delegation_the_compiler_inserted_leaves_the_body() {
+        let mut builder = test_builder();
+        let kept = statement(&mut builder, "1");
+        let leading = delegation(&mut builder, Vec::new());
+        let body = put(&mut builder, AstNodeKind::Block(vec![leading, kept]));
+        strip_inserted_super_call(&mut builder, Some(body), false);
+        assert_eq!(
+            level_members(&builder, body),
+            Some(vec![kept]),
+            "JLS 8.8.7.1 puts a bare super() there whatever the source wrote"
+        );
+    }
+
+    #[test]
+    fn a_delegation_the_author_gave_arguments_keeps_its_place() {
+        let mut builder = test_builder();
+        let key = literal(&mut builder, "\"k\"");
+        let leading = delegation(&mut builder, vec![key]);
+        let kept = statement(&mut builder, "1");
+        let body = put(&mut builder, AstNodeKind::Block(vec![leading, kept]));
+        strip_inserted_super_call(&mut builder, Some(body), false);
+        assert_eq!(
+            level_members(&builder, body),
+            Some(vec![leading, kept]),
+            "super(key) names a constructor only the source could have chosen"
+        );
+    }
+
+    #[test]
+    fn an_enum_delegation_goes_even_with_the_pair_it_carries() {
+        let mut builder = test_builder();
+        let name = literal(&mut builder, "\"A\"");
+        let ordinal = literal(&mut builder, "0");
+        let leading = delegation(&mut builder, vec![name, ordinal]);
+        let kept = statement(&mut builder, "1");
+        let body = put(&mut builder, AstNodeKind::Block(vec![leading, kept]));
+        strip_inserted_super_call(&mut builder, Some(body), true);
+        assert_eq!(
+            level_members(&builder, body),
+            Some(vec![kept]),
+            "JLS 8.9.3 forbids any superclass call in an enum constructor"
+        );
     }
 }

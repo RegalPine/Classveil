@@ -857,7 +857,7 @@ impl<'a> Generator<'a> {
             super::ast::LoopShape::EnhancedFor => {
                 let var = loop_payload
                     .foreach_variable
-                    .map(|v| self.render_expression(v))
+                    .map(|v| self.enhanced_for_element(v))
                     .unwrap_or_else(|| "?".to_string());
                 let iter = loop_payload
                     .foreach_iterable
@@ -870,6 +870,28 @@ impl<'a> Generator<'a> {
                 format!("/* classveil: unknown loop shape */ while (false) {body}")
             }
         }
+    }
+
+    /// The element of an enhanced `for`: the type and name the source declared,
+    /// without the `= it.next()` the compiler wrote and the author never spelled.
+    ///
+    /// The recovery hands over the statement the element was declared by, which is
+    /// the one node carrying both halves. Printed as a statement it would close the
+    /// loop header with a `;`, so the declarators are spelled out here.
+    fn enhanced_for_element(&mut self, id: super::ast::AstNodeId) -> String {
+        let declared = self.ast.node(id).map(|node| node.kind.clone());
+        if let Some(super::ast::AstNodeKind::LocalVariableDeclaration(local)) = declared {
+            let names: Vec<&str> = local
+                .declarators
+                .iter()
+                .map(|declarator| declarator.name.as_str())
+                .collect();
+            if !names.is_empty() {
+                let ty = self.render_type_inline(local.declared_type);
+                return format!("{ty} {}", names.join(", "));
+            }
+        }
+        self.render_expression(id)
     }
 
     fn try_text(&mut self, payload: &super::ast::TryPayload) -> String {
@@ -1840,6 +1862,16 @@ mod tests {
             empty_dimensions: 0,
             initializer: Vec::new(),
         });
+        // A creation is the one primary that cannot be an array-access base
+        // unaided: `new int[1][0]` parses as an element of a two-dimensional
+        // array *type*, and javac answers "unexpected type" (JLS 15.10, 15.20).
+        // Recovery folds the stores javac desugars out of an array literal back
+        // into the creation, so this shape only survives where the fold cannot
+        // reach - and the brackets are what keeps it compiling.
+        let seeded_ref = arena.add(AstNodeKind::ArrayAccess {
+            array: sized_array,
+            index: one,
+        });
         let add_all = arena.add(AstNodeKind::MethodInvocation(MethodInvocationPayload {
             receiver: None,
             qualifier: None,
@@ -1912,6 +1944,7 @@ mod tests {
         let ref_stmt = arena.add(AstNodeKind::ExpressionStatement(method_ref));
         let class_lit_stmt = arena.add(AstNodeKind::ExpressionStatement(class_literal));
         let sized_stmt = arena.add(AstNodeKind::ExpressionStatement(sized_array));
+        let seeded_stmt = arena.add(AstNodeKind::ExpressionStatement(seeded_ref));
         let misc_add_all = arena.add(AstNodeKind::ExpressionStatement(add_all));
         let local = arena.add(AstNodeKind::LocalVariableDeclaration(
             LocalVariablePayload {
@@ -2083,6 +2116,7 @@ mod tests {
             ref_stmt,
             class_lit_stmt,
             sized_stmt,
+            seeded_stmt,
             misc_add_all,
             if_stmt,
             switch_stmt,
@@ -2243,6 +2277,7 @@ mod tests {
             "String::valueOf;",
             "String.class;",
             "new int[1];",
+            "(new int[1])[1];",
             "addAll({ 1, 2 });",
             "count.compute(1, 2);",
             "if (flag)",

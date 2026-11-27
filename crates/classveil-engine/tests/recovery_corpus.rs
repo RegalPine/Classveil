@@ -538,8 +538,8 @@ fn truth_array_element_loads_keep_their_bodies() {
     let source = truth_sources("TruthArrays");
     for expected in [
         "return values[0];",
-        "return this.counters[0] + this.counters[1];",
-        "return this.names[0];",
+        "return counters[0] + counters[1];",
+        "return names[0];",
         "values[0] = update;",
     ] {
         assert!(
@@ -576,16 +576,13 @@ fn truth_array_creations_keep_their_dimensions() {
         !source.contains("[B"),
         "an array descriptor leaked into the source spelling:\n{source}"
     );
-    // `filled()` builds its array with `new int[2]; dup; iconst_0; ...` and every
-    // store repeats the creation node, so the base has to keep its own brackets:
-    // `new int[2][0]` is a two-dimensional array type, and javac rejects it.
+    // `filled()` builds its array with `new int[2]; dup; iconst_0; ...`, and the
+    // stores used to repeat the creation at every index. They now fold into the
+    // array the method returns; the bracket rule an indexed creation leaned on is
+    // kept where the shape can still be built, in the generator's own tests.
     assert!(
-        source.contains("(new int[2])[0] = 1;"),
-        "an indexed array creation lost its brackets:\n{source}"
-    );
-    assert!(
-        !source.contains("new int[2][0] ="),
-        "an array access on a fresh creation parses as a type:\n{source}"
+        source.contains("return new int[] { 1, 2 };"),
+        "the seeded array has to reach its reader with its elements:\n{source}"
     );
 }
 
@@ -1299,7 +1296,7 @@ fn truth_no_published_node_lacks_its_parenthesis_record() {
 fn truth_field_guard_values_still_fold() {
     let source = truth_sources("TruthNaming");
     assert!(
-        source.contains("return this.tenant == null;"),
+        source.contains("return tenant == null;"),
         "a field-read guard lost its boolean value:\n{source}"
     );
     assert!(
@@ -1325,11 +1322,11 @@ fn truth_field_guard_values_still_fold() {
 fn truth_zero_guard_values_keep_their_comparison() {
     let source = truth_sources("TruthNaming");
     assert!(
-        source.contains("return this.limit > 0;"),
+        source.contains("return limit > 0;"),
         "a zero guard folded into a value lost its comparison:\n{source}"
     );
     assert!(
-        !source.contains("if (this.limit)"),
+        !source.contains("if (limit)"),
         "an int was tested for truthiness:\n{source}"
     );
 }
@@ -1428,14 +1425,11 @@ fn truth_dense_switch_keeps_shared_labels_and_breaks() {
 fn truth_folded_operations_open_one_statement() {
     let source = truth_sources("TruthNaming");
     assert!(
-        source.contains("String key = this.tenant + separator + this.limit;"),
+        source.contains("String key = tenant + separator + limit;"),
         "the folded concatenation lost the one statement it should spell:\n{source}"
     );
     assert!(
-        source
-            .matches("this.tenant + separator + this.limit")
-            .count()
-            == 1,
+        source.matches("tenant + separator + limit").count() == 1,
         "one concatenation was spelled once per bytecode operation it explains:\n{source}"
     );
     assert!(
@@ -1621,26 +1615,30 @@ fn truth_an_array_initializer_folds_its_seed_stores() {
 ///
 /// Numbering the lifetimes instead gives the second loop a variable of its own,
 /// and the reads inside it name that one rather than reading the field again.
+///
+/// The fold of JLS 14.14.2 now retires those three temporaries, so what this level
+/// can still read is the loop they were numbered for: two folds, each naming the
+/// array the source iterated, and no temporary left standing.
 #[test]
 fn truth_a_slot_two_loops_share_declares_each_lifetime_once() {
     let source = truth_sources("TruthDeclarationScope");
-    let body = source.split("int assemble()").nth(1).unwrap_or_default();
+    let body = source
+        .split("int assemble()")
+        .nth(1)
+        .and_then(|rest| rest.split("int assembleInto(").next())
+        .unwrap_or_default();
 
     assert!(
-        body.contains("int local2 = local1.length;"),
-        "the first loop must still declare its own length temporary:\n{body}"
+        body.contains("for (byte[] row : tables)"),
+        "the first loop did not fold onto the array it walks:\n{body}"
     );
     assert!(
-        body.contains("byte[][] local2_2 = "),
-        "the second loop's array temporary was never declared as its own lifetime:\n{body}"
+        body.contains("for (byte[] row_2 : tables)"),
+        "the second lifetime of the reused slot did not reach a loop of its own:\n{body}"
     );
     assert!(
-        body.contains("local2_2.length") && body.contains("local2_2[local4]"),
-        "a read inside the second lifetime must name it:\n{body}"
-    );
-    assert!(
-        !body.contains("local2[local4]"),
-        "an `int` temporary was read as the array the next lifetime holds:\n{body}"
+        !body.contains("local"),
+        "an indexing temporary survived the fold:\n{body}"
     );
 }
 
@@ -1658,23 +1656,30 @@ fn truth_a_slot_two_loops_share_declares_each_lifetime_once() {
 /// variable being opened - so §9.3 concluded the scope had to be wider and
 /// published nothing, leaving `local2_2 = chunks;` assigned to a name nothing
 /// declared (`cannot find symbol`).
+///
+/// The fold of JLS 14.14.2 retires those temporaries, so the type evidence this
+/// level can still show is the element the loop header declares.
 #[test]
 fn truth_a_slot_lifetime_fed_by_a_parameter_declares_its_own_type() {
     let source = truth_sources("TruthDeclarationScope");
-    let body = source.split("int assembleInto(").nth(1).unwrap_or_default();
+    let body = source
+        .split("int assembleInto(")
+        .nth(1)
+        .and_then(|rest| rest.split("int rewritten(").next())
+        .unwrap_or_default();
 
     assert!(
-        body.contains("byte[][] local1 = chunks;"),
-        "a temporary fed by a parameter read was declared with the collapsed \
-         verification type instead of the debug row's descriptor:\n{body}"
+        body.contains("for (byte[] row : chunks)"),
+        "a loop over a parameter array read its element type off the operand \
+         stack instead of the debug row:\n{body}"
     );
     assert!(
-        body.contains("byte[][] local2_2 = chunks;"),
-        "the second lifetime of the reused slot was left a bare assignment:\\n{body}"
+        !body.contains("int[][]") && !body.contains("int[] row"),
+        "the verification type of a `byte[][]` local leaked into the source:\n{body}"
     );
     assert!(
-        !body.contains("int[][]"),
-        "the verification type of a `byte[][]` local leaked into the source:\\n{body}"
+        !body.contains("local"),
+        "a temporary of an unnumbered lifetime survived the fold:\n{body}"
     );
 }
 
@@ -1960,5 +1965,306 @@ fn truth_a_chain_inside_a_guarded_region_folds_and_stays_guarded() {
     assert!(
         !guarded.contains("classveil:"),
         "a folded chain must not leave a placeholder behind:\n{guarded}"
+    );
+}
+
+/// JRX-M4-003 §9、JRX-M4-004 §9：varargs 与内联字面量把数组建在表达式里，JVMS 6.5
+/// 脱糖成 `anewarray` 加一串 `dup`/`iconst_k`/`xastore`，随后整个数组作为一次操作数
+/// 交给调用或返回。数组没有名字，`fold_array_seeds` 的「声明在写之后」前提看不见它，
+/// 于是每个 `xastore` 各自成语句。而承载它的表达式节点在同一层被复用，渲染时逐处
+/// 重印 `new Object[4]`——四条语句写进四个不同的数组，消费点读到空数组。`String.join
+/// ("/", tenant, group, dataId)` 恢复成拼三个 null，编译通过、javac 一声不响。
+#[test]
+fn truth_an_array_seed_without_a_name_folds_into_the_expression_that_carries_it() {
+    let args = truth_sources("TruthArrayArgs");
+    let joined = args
+        .split("String path(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        joined.contains("String.join(\"/\", new CharSequence[] { tenant, group, dataId })"),
+        "the elements the stores wrote belong in the array the call passes:\n{joined}"
+    );
+    assert!(
+        !joined.contains("(new CharSequence[3])"),
+        "a seeded array must not be reallocated at every element write:\n{joined}"
+    );
+
+    let arrays = truth_sources("TruthArrays");
+    let filled = arrays
+        .split("int[] filled(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        filled.contains("return new int[] { 1, 2 };"),
+        "the returned array has to carry the elements the source wrote:\n{filled}"
+    );
+
+    let scope = truth_sources("TruthDeclarationScope");
+    let ternary = scope
+        .split("byte[] ternaryArrayLocal(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        ternary.contains("return new byte[] { 0 };"),
+        "a one-element seed is the literal the source spelled:\n{ternary}"
+    );
+}
+
+/// JRX-CORE-009 §7.5、JLS 6.5.2 / 6.5.6.1：javac 把 `tenant` 编译成 `aload_0` 加
+/// `getfield`，字节码里接收者从不省略，恢复层因此给每个字段读都留一个显式
+/// `this`。Java 解析简单名先看作用域里的变量（形参、局部、catch、resource、lambda
+/// 形参、`instanceof` 模式变量），只在它们都没有这个名字时才落到字段——所以限定符只在被遮蔽时
+/// 是必需的，其余每一处都是源码没有写的噪声。Hmmp 语料 259 处 `this.` 对真值 59。
+///
+/// 写入那一侧除外：`count = 0;` 让浏览方法的人读成一次局部赋值，而 JLS 8.5.1
+/// 自己举的字段赋值例就是 `this.x = x`。
+#[test]
+fn truth_a_field_the_method_cannot_obscure_loses_its_qualifier() {
+    let naming = truth_sources("TruthNaming");
+
+    let describe = naming
+        .split("String describe(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        describe.contains("String key = tenant + separator + limit;"),
+        "no local of this method is named `tenant` or `limit`, so the qualifier is noise:\n{describe}"
+    );
+    assert!(
+        describe.contains("index < weights.length"),
+        "the array field reads bare as well:\n{describe}"
+    );
+
+    let unnamed = naming
+        .split("boolean isUnnamed(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        unnamed.contains("return tenant == null;"),
+        "a guard on an unobscured field is the simplest shape of all:\n{unnamed}"
+    );
+
+    let limited = naming
+        .split("boolean isLimited(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        limited.contains("return limit > 0;"),
+        "an int field read bare:\n{limited}"
+    );
+
+    // The other half of the rule: a formal of the same name obscures the field,
+    // and dropping the qualifier there would rebind the read to the parameter.
+    let matches = naming
+        .split("boolean matches(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        matches.contains("return this.tenant.equals(tenant);"),
+        "the parameter named `tenant` hides the field, so the qualifier carries meaning:\n{matches}"
+    );
+
+    let ctor = naming
+        .split("TruthNaming(String tenant")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        ctor.contains("this.tenant = tenant;"),
+        "a self-assigning constructor stays qualified:\n{ctor}"
+    );
+
+    // A write keeps the qualifier even with nothing shadowing it, while the same
+    // field read further down the class does not.
+    let site = truth_sources("TruthCallSite");
+    let init = site
+        .split("TruthCallSite() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        init.contains("this.createdAt = System.currentTimeMillis();"),
+        "the only name evidence a bare field write leaves is where it is written:\n{init}"
+    );
+    let shown = site
+        .split("String toString() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        shown.contains("+ createdAt + '}"),
+        "the same field read in a concatenation needs no qualifier:\n{shown}"
+    );
+}
+
+/// JRX-M4-005 §9、JLS 14.21：一个以 `return` 收尾的 then 臂永不落到续块，它的
+/// `else` 在字节码里只是一个标签不同的后继地址。区域结构化器分不出源码写的是
+/// `if (c) { return a; } return b;` 还是 `if (c) { return a; } else { return b; }`，
+/// 就按字节码给出的后一种写——而守卫子句才是真实代码里的写法（Hmmp 语料 42 处
+/// `} else` 对真值 15）。拆只在 then 臂确实离开时进行，并且 else 臂顶层的声明
+/// 不得撞上同层已有的名字：重声明局部变量是编译错误（JLS 6.4）。
+#[test]
+fn truth_an_else_behind_an_arm_that_never_falls_through_is_spliced_out() {
+    let values = truth_sources("TruthConditionValues");
+    let keyed = values
+        .split("String keyed(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        keyed.contains(
+            "if (tenant != null && !tenant.isEmpty()) { return tenant + \"/\" + dataId; }"
+        ),
+        "the guard keeps its arm:\n{keyed}"
+    );
+    assert!(
+        !keyed.contains("else"),
+        "a return ends the then arm, so nothing is left for an else to guard:\n{keyed}"
+    );
+    assert!(
+        keyed.contains("return dataId;"),
+        "the else arm's statement has to follow the test, not vanish with it:\n{keyed}"
+    );
+
+    let shapes = truth_sources("TruthTypeShapes");
+    let transition = shapes
+        .split("boolean transition(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        !transition.contains("else") && transition.contains("state.set(next);"),
+        "the three statements the else arm held are the body the source wrote:\n{transition}"
+    );
+
+    let scope = truth_sources("TruthDeclarationScope");
+    let ternary = scope
+        .split("byte[] ternaryArrayLocal(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        !ternary.contains("else") && ternary.contains("return encoded;"),
+        "the fall-through return belongs after the guard:\n{ternary}"
+    );
+}
+
+/// JLS 8.8.7.1: a constructor body that states no explicit call opens with one
+/// anyway, so the bytecode always carries `invokespecial <init>` whether or not
+/// the author wrote it. Nothing about a bare `super()` is evidence of source
+/// text, and every fixture's constructors spell theirs as the empty call the
+/// compiler inserted.
+#[test]
+fn truth_a_constructor_that_names_no_delegate_leaves_the_inserted_call_out() {
+    let site = truth_sources("TruthCallSite");
+    let ctor = site
+        .split("public TruthCallSite(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        !ctor.contains("super()"),
+        "the source opens with the assignment, not with a call:\n{ctor}"
+    );
+    assert!(
+        ctor.contains("this.createdAt = System.currentTimeMillis();"),
+        "the body the constructor does state has to survive:\n{ctor}"
+    );
+
+    for name in [
+        "TruthNaming",
+        "TruthArrays",
+        "TruthSwitch",
+        "TruthStaticInit",
+        "TruthTypeShapes",
+        "TruthDeclarationScope",
+    ] {
+        let source = truth_sources(name);
+        assert!(
+            !source.contains("super();"),
+            "`{name}` states no explicit constructor call anywhere:\n{source}"
+        );
+    }
+}
+
+/// A second write into a local names its value with the variable the method
+/// already declared. SSA makes that stored expression and every later read of
+/// the slot one node, and only a declaration left a record of the name, so the
+/// reads of a reassigned value re-rendered the expression: `drain(buffer,
+/// buffer.size())` came back as two further allocations, and the buffer handed
+/// over was not the one the method went on to measure (§9.3, JRX-M4-007 §7).
+#[test]
+fn truth_a_local_written_twice_keeps_its_name_for_the_second_value() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let rewritten = scope
+        .split("int rewritten(boolean stale) {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+    assert!(
+        rewritten.contains("buffer = new ByteArrayOutputStream();"),
+        "the write the source states has to survive:\n{rewritten}"
+    );
+    assert!(
+        rewritten.contains("drain(buffer, buffer.size())"),
+        "both reads name the buffer the write filled:\n{rewritten}"
+    );
+    assert_eq!(
+        rewritten.matches("new ByteArrayOutputStream(").count(),
+        2,
+        "the method allocates once per write, not once per read:\n{rewritten}"
+    );
+}
+
+/// javac lowers `for (byte[] row : tables)` into an index loop over a copy of the
+/// array the source never wrote (JLS 14.14.2): `#arr = tables; #len = #arr.length;
+/// #i = 0; while (#i < #len) { byte[] row = #arr[#i]; ... #i++; }`, and the region
+/// stage publishes the `while` the bytecode carries. Two loops in a row share the
+/// three slots, so the second opens on plain stores, and a body that can return
+/// early leaves its `iinc` on the branch that falls out of the `if` rather than in
+/// last place. `assemble` walks a field, `assembleInto` the same shape through a
+/// parameter - whose own name is what every read of the copy prints.
+#[test]
+fn truth_an_array_loop_the_source_never_wrote_reads_as_an_enhanced_for() {
+    let scope = truth_sources("TruthDeclarationScope");
+    let assemble = scope
+        .split("int assemble() {")
+        .nth(1)
+        .and_then(|rest| rest.split("int assembleInto(").next())
+        .unwrap_or_default();
+    assert!(
+        assemble.contains("for (byte[] row : tables) { if (row == null) { return -1; } }"),
+        "the loop has to read as the loop the source wrote:\n{assemble}"
+    );
+    assert!(
+        assemble.contains("for (byte[] row_2 : tables) { out.write(row_2, 0, row_2.length); }"),
+        "the second loop seeds its temporaries through stores:\n{assemble}"
+    );
+    assert!(
+        !assemble.contains("while (") && !assemble.contains(".length;"),
+        "no indexing temporary may survive the fold:\n{assemble}"
+    );
+
+    let into = scope
+        .split("int assembleInto(byte[][] chunks) {")
+        .nth(1)
+        .and_then(|rest| rest.split("int rewritten(").next())
+        .unwrap_or_default();
+    assert_eq!(
+        into.matches("for (byte[] row").count(),
+        2,
+        "both loops over the parameter have to fold:\n{into}"
+    );
+    assert!(
+        into.contains("for (byte[] row : chunks)"),
+        "the header names the array the source iterated:\n{into}"
     );
 }
