@@ -2880,3 +2880,74 @@ fn truth_an_obscured_name_keeps_the_instance_the_source_named() {
         "this class's own members are obscured by nothing and have to stay bare:\n{inner}"
     );
 }
+
+/// An anonymous class is the body of a `new` expression, not a type (JLS 15.9.5). Its class
+/// file carries no `inner_name` (JVMS 4.7.8), so the only name the recovery can write for it
+/// is the one the expression stated - and neither of the two wrong answers is survivable:
+/// publishing the file renders `class 4 { 4() { ... } }`, a declaration Java cannot contain,
+/// while referencing it renders the illegal `TruthAnonymous.4`.
+///
+/// The compiler's own text has to leave with it. The constructor JLS 15.9.5.1 forbids in
+/// source is where javac puts the link stores, the delegation and the copies of the field
+/// declarations, so dropping it is only faithful when the third of those lands back on its
+/// field, and the link arguments have to leave the site by position rather than as a leading
+/// run (JLS 8.1.3).
+#[test]
+fn truth_an_anonymous_class_returns_to_the_expression_that_created_it() {
+    let group = truth_group_sources("TruthAnonymous", &["1", "2", "3", "4", "5", "6", "6$1"]);
+    for stray in [
+        "class 1", "class 2", "class 3", "class 4", "class 5", "class 6",
+    ] {
+        assert!(
+            !group.contains(stray),
+            "an anonymous class was published as a type of its own: `{stray}`\n{group}"
+        );
+    }
+    for digit in 0..=9 {
+        assert!(
+            !group.contains(&format!("TruthAnonymous.{digit}")),
+            "the binary separator of the class file name reached the source, which is not a \
+             name: `TruthAnonymous.{digit}`\n{group}"
+        );
+    }
+    assert!(
+        !group.contains("new TruthAnonymous"),
+        "a `new` of the host is the one creation this file states no body for:\n{group}"
+    );
+    for spelling in [
+        "new Runnable() {",
+        "private int seen = 1;",
+        "new Thread(tag + name) {",
+        "new Object() {",
+        "return \"outer\" + new Object() {",
+        "new StringBuilder(capacity)",
+    ] {
+        assert!(
+            group.contains(spelling),
+            "the expression the author wrote was not put back together: `{spelling}`\n{group}"
+        );
+    }
+    // A leading count would drop the enclosing instance and the argument together here and
+    // leave `new Thread(name)`, which compiles, runs and says something else than the source
+    // did: no metric but this one can see it.
+    assert!(
+        !group.contains("new Thread(name)"),
+        "the site dropped a leading run of arguments instead of the compiler's positions:\n{group}"
+    );
+    assert!(
+        !group.contains("this$") && !group.contains("val$") && !group.contains("access$"),
+        "a synthetic link or bridge is never declared, so none may be named:\n{group}"
+    );
+    // One of these two reads is written in a sibling anonymous class, the other one walks
+    // `this$1.this$0` through the anonymous class enclosing it (JLS 8.5.1): a chain that
+    // stops half way leaves `this$0.tag` where the source wrote `tag`.
+    assert_eq!(
+        group.matches("return tag + n;").count(),
+        2,
+        "both anonymous classes reading the host's field through a link have to say so bare:\n{group}"
+    );
+    assert!(
+        group.contains("return \"outer\" + n;") && group.contains("System.out.println(name);"),
+        "a captured local is spelled by the name the enclosing method gave it (JLS 8.1.3):\n{group}"
+    );
+}

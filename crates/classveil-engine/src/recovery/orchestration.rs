@@ -437,6 +437,23 @@ fn recover_class(
     }
 }
 
+/// Where a companion class file belongs in the recovered source (JRX-M4-011 §5.2).
+///
+/// The three readings are decided by the file's own `InnerClasses` entry, because that
+/// is the only place javac records what kind of nested type it compiled: a named
+/// member of the outer class, an anonymous class with no name at all, or a local class
+/// declared in a method body, which has no Java declaration any standalone file can
+/// state faithfully either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberPlacement {
+    /// A named member type: its declaration moves inside the outer class body.
+    Nested,
+    /// An anonymous class: the `new T(...) { ... }` expression that created it owns it.
+    Anonymous,
+    /// Neither: published as a compilation unit of its own so no source is lost.
+    Standalone,
+}
+
 fn run_recovery(
     request: &RecoveryRequest,
     cancellation: CancellationToken,
@@ -490,11 +507,11 @@ fn run_recovery(
 
     // 成员类：随请求一同交到的 `Outer$Inner.class`。每个成员走与外部类完全
     // 相同的链路（自己的分析与方法体恢复），然后根据它自己的 `InnerClasses`
-    // 条目判定为嵌套成员还是伴随类文件（§5.2）。
+    // 条目判定落在源码的哪一处（§5.2）。
     let outer_name = super::adapter::class_internal_name(&class_file)
         .unwrap_or_default()
         .to_string();
-    let mut members: Vec<(bool, RecoveredClass)> = Vec::new();
+    let mut members: Vec<(MemberPlacement, RecoveredClass)> = Vec::new();
     for extra in request.inputs.iter().skip(1) {
         if cancellation.is_cancelled() {
             break;
@@ -507,7 +524,7 @@ fn run_recovery(
         let member_name = super::adapter::member_type_name(&member_file, &outer_name);
         let inner_flags = super::adapter::member_type_access_flags(&member_file, &outer_name);
         let mut member = recover_class(&member_file, request, &limits, &mut budget, &cancellation);
-        let nested = if member_name.is_some() {
+        let placement = if member_name.is_some() {
             // 成员类的 `static` / 可见性来自 `InnerClasses`，而不是类头（JVMS
             // 4.1 的 class 访问标志表根本没有 ACC_STATIC 这一栏）。类头只有
             // ACC_PUBLIC，所以 `private static class` / `protected static class`
@@ -537,22 +554,26 @@ fn run_recovery(
                     _ => {}
                 }
             }
-            true
+            MemberPlacement::Nested
+        } else if super::adapter::is_anonymous_class(&member_file) {
+            // 匿名类没有源码名字，也就没有属于自己的文件：它是宿主表达式
+            // `new T(...) { ... }` 的本体（JLS 15.9.5）。
+            MemberPlacement::Anonymous
         } else {
-            false
+            MemberPlacement::Standalone
         };
-        members.push((nested, member));
+        members.push((placement, member));
     }
-    let nested_models: Vec<&JavaSemanticModel> = members
-        .iter()
-        .filter(|(nested, _)| *nested)
-        .map(|(_, member)| &member.model)
-        .collect();
-    let extra_models: Vec<&JavaSemanticModel> = members
-        .iter()
-        .filter(|(nested, _)| !*nested)
-        .map(|(_, member)| &member.model)
-        .collect();
+    let placed = |want: MemberPlacement| {
+        members
+            .iter()
+            .filter(|(placement, _)| *placement == want)
+            .map(|(_, member)| &member.model)
+            .collect::<Vec<&JavaSemanticModel>>()
+    };
+    let nested_models = placed(MemberPlacement::Nested);
+    let anonymous_models = placed(MemberPlacement::Anonymous);
+    let extra_models = placed(MemberPlacement::Standalone);
     // 一个成员方法 Failed 同样是这次恢复的失败，所以聚合状态跨整个类组
     // （ADR-103）。
     let mut all_method_results: Vec<MethodRecoveryResult> = method_results.clone();
@@ -564,6 +585,7 @@ fn run_recovery(
     let ast_result = construct_ast(AstConstructionRequest {
         model: &model,
         nested_models,
+        anonymous_models,
         extra_models,
         language_version: request.options.target_java_version,
         limits,
@@ -678,8 +700,13 @@ fn run_recovery(
     // 每个成员类自己是一条恢复记录：它的方法不能算到外部类头上，而它的
     // 源码现在居住在外部的文件里（§5.2）。
     let mut classes = vec![class_result];
-    for (nested, member) in &members {
-        let status = if *nested {
+    for (placement, member) in &members {
+        // 成员类与匿名类的源码现在都住在这一组的输出里（§5.2）；只有
+        // 独立成文件的伴随 class 文件需要自己聚一次状态。
+        let status = if matches!(
+            placement,
+            MemberPlacement::Nested | MemberPlacement::Anonymous
+        ) {
             aggregate
         } else {
             aggregate_status(

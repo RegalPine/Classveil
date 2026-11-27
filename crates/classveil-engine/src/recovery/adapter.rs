@@ -2657,6 +2657,31 @@ pub fn class_internal_name(class_file: &ClassFile) -> Option<&str> {
     class_file.constant_pool.class_name(class_file.this_class)
 }
 
+/// Whether this class file holds an **anonymous** class.
+///
+/// The evidence is its own `InnerClasses` entry stating no `inner_name_index`, which
+/// JVMS 4.7.8 reserves for exactly this case: an anonymous class has no name in the
+/// source, so javac cannot record one. `module-info` and an array class carry no
+/// self-entry at all and stay out.
+///
+/// The distinction decides where the recovered declaration goes. A named member moves
+/// into the outer body, and a local class stays a file of its own because its
+/// declaration sits inside a method; an anonymous class is neither, because JLS 15.9.5
+/// writes it as the `new T(...) { ... }` expression that created it (JRX-M4-011 §5.2).
+pub fn is_anonymous_class(class_file: &ClassFile) -> bool {
+    known_attributes(&class_file.attributes)
+        .find_map(|known| match known {
+            KnownAttribute::InnerClasses(classes) => Some(classes),
+            _ => None,
+        })
+        .is_some_and(|entries| {
+            entries.classes.iter().any(|entry| {
+                entry.inner_class_info_index == class_file.this_class
+                    && entry.inner_name_index.is_none()
+            })
+        })
+}
+
 /// ACC_STATIC as it appears on an `InnerClasses` entry (JVMS 4.7.8). Distinct
 /// from the field/method `ACC_STATIC` bit and never set on the class-file
 /// header, whose flag table (JVMS 4.1) has no static entry for a class.

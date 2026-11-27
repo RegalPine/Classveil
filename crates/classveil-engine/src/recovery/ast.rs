@@ -393,6 +393,11 @@ pub enum AstNodeKind {
         created: AstNodeId,
         /// 实参。
         arguments: Vec<AstNodeId>,
+        /// 匿名类的声明本体（`TypeDeclaration` 节点），JLS 15.9.5。作者写的
+        /// `new Runnable() { ... }` 在 class 文件里是 `Outer$1` 这个独立文件，
+        /// 它没有源码名字，因此不能成为编译单元；`created` 这时保存的是表达式
+        /// 写出的那个超类型（`Runnable`），而不是 `Outer$1`。
+        body: Option<AstNodeId>,
     },
     /// 数组创建。
     NewArray {
@@ -1224,10 +1229,13 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
             out.extend(invocation.arguments.iter().copied());
         }
         AstNodeKind::NewInstance {
-            created, arguments, ..
+            created,
+            arguments,
+            body,
         } => {
             out.push(*created);
             out.extend(arguments.iter().copied());
+            out.extend(body);
         }
         AstNodeKind::NewArray {
             element,
@@ -1287,7 +1295,10 @@ pub struct AstConstructionRequest<'a> {
     /// 成员类模型：`Outer$Inner.class` 一类随外部类一同交付的 class 文件，
     /// 投影为外部类 `nested_types` 下的嵌套类型声明（§5.2，JVMS 4.7.3）。
     pub nested_models: Vec<&'a JavaSemanticModel>,
-    /// 随请求提供、但不是本类成员（匿名类/局部类）的 class 文件，发布为同一
+    /// 匿名类模型：`Outer$1.class` 一类由宿主方法里的 `new T(...) { ... }` 表达式
+    /// 编译出的 class 文件，收编回那个表达式而不是独立成文件（§5.2，JLS 15.9.5）。
+    pub anonymous_models: Vec<&'a JavaSemanticModel>,
+    /// 随请求提供、但不是本类成员（局部类）的 class 文件，发布为同一
     /// AST 中的独立编译单元，以免丢失源码。
     pub extra_models: Vec<&'a JavaSemanticModel>,
     /// 目标语言版本。
@@ -1326,6 +1337,19 @@ impl JavaAstEngine for DefaultAstEngine {
     fn construct(&self, request: AstConstructionRequest<'_>) -> AstConstructionResult {
         construct_ast(request)
     }
+}
+
+/// What an anonymous class file contributes to the expression that created it
+/// (JLS 15.9.5): the supertype the source named, which is what `new` has to spell,
+/// and the declaration node holding the class body.
+#[derive(Debug, Clone, Copy)]
+struct AnonymousGraft {
+    /// The header type: the superclass other than `java.lang.Object`, else the one
+    /// interface the class implements. A class file naming neither cannot be
+    /// written as a `new` expression at all, so no graft is recorded for it.
+    created: AstNodeId,
+    /// The projected `TypeDeclaration`, whose members are the body.
+    declaration: AstNodeId,
 }
 
 /// 构建器：arena + 分配器 + 符号表 + memo。
@@ -1382,6 +1406,29 @@ struct Builder {
     /// (JLS 8.8.1, 8.1.3). A creation site has to drop as many arguments, or the
     /// call no longer matches the declaration the same reading produced (§5.2).
     inner_links: BTreeMap<String, u16>,
+    /// Per anonymous type, the constructor formals the compiler gives it, by
+    /// position rather than as a leading count: an anonymous constructor states
+    /// the enclosing instance, then the superclass arguments the author wrote,
+    /// then the captured locals, so the ones that leave are not one run (§5.2,
+    /// JLS 8.1.3, 15.9.5.1).
+    anonymous_links: BTreeMap<String, Vec<u16>>,
+    /// The anonymous classes projected from this request, keyed by binary name:
+    /// the type the `new` expression named and the declaration holding its
+    /// members, which the site hangs on it (JLS 15.9.5).
+    anonymous: BTreeMap<String, AnonymousGraft>,
+    /// Which of those a site actually consumed. One nothing referred to is
+    /// published as a compilation unit instead of vanishing (§5.2).
+    anonymous_used: BTreeSet<String>,
+    /// Synthetic `val$<name>` capture fields the class group declares, which are
+    /// the only evidence that a read of that name is a captured local rather than
+    /// a source field that happens to spell `val$` (JLS 8.1.3).
+    captures: BTreeSet<String>,
+    /// Synthetic `this$<n>` enclosing-instance fields the class group declares. A link
+    /// chain can cross a class boundary - an anonymous class created inside another one
+    /// reaches the host through `this$1.this$0` - and each class declares only its own
+    /// hop, so the group's fields are what says a chain is the compiler's rather than a
+    /// field the output forgot to declare (JLS 8.1.3, 8.5.1).
+    links: BTreeSet<String>,
     /// Per hosting class and bridge name, what a synthetic accessor does (§5.2, JLS
     /// 6.6.1). A call of one prints a method the output never declares, so the reading
     /// of every in-scope class is collected up front for the sites to rewrite.
@@ -1453,14 +1500,33 @@ impl Builder {
         }
     }
 
-    /// The leading arguments a `new T(...)` states only because the type it creates
-    /// is an inner class: as many as the nested model's constructors dropped formals
-    /// (JLS 8.5.1, 8.8.1). A type no such model covered keeps all of them.
-    fn inner_actuals(&self, created: Option<&JavaTypeRef>) -> usize {
+    /// The arguments a `new T(...)` states only because the compiler asked for
+    /// them: the inner class's enclosing instance (JLS 8.5.1, 8.8.1) and, for an
+    /// anonymous class, the captured locals that trail the author's superclass
+    /// arguments (JLS 8.1.3). A type no model in this request covered keeps all of
+    /// them.
+    fn dropped_actuals(&self, created: Option<&JavaTypeRef>) -> Vec<usize> {
         let Some(binary) = created.and_then(|ty| ty.binary_name.as_deref()) else {
-            return 0;
+            return Vec::new();
         };
-        usize::from(self.inner_links.get(binary).copied().unwrap_or(0))
+        if let Some(positions) = self.anonymous_links.get(binary) {
+            return positions
+                .iter()
+                .map(|position| usize::from(*position))
+                .collect();
+        }
+        (0..usize::from(self.inner_links.get(binary).copied().unwrap_or(0))).collect()
+    }
+
+    /// The `new T(...) { ... }` an anonymous class file belongs to: the type the
+    /// expression wrote and the declaration holding the body that followed it.
+    /// Taking one marks it consumed, so a class file no site referred to still
+    /// gets a compilation unit of its own instead of disappearing (§5.2).
+    fn anonymous_graft(&mut self, created: Option<&JavaTypeRef>) -> Option<AnonymousGraft> {
+        let binary = created?.binary_name.as_deref()?;
+        let graft = self.anonymous.get(binary).copied()?;
+        self.anonymous_used.insert(binary.to_string());
+        Some(graft)
     }
 
     /// What a call of a synthetic accessor stood for, when the class hosting it came
@@ -1687,6 +1753,15 @@ impl Builder {
 /// 从语义模型构建 AST（A0–A14）。
 pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResult {
     let model = request.model;
+    // Every class file this request delivered, which is the scope a compiler link or a
+    // synthetic accessor has to be read against (§5.2).
+    let group: Vec<&JavaSemanticModel> = [
+        &[request.model][..],
+        &request.nested_models,
+        &request.anonymous_models,
+        &request.extra_models,
+    ]
+    .concat();
     let mut builder = Builder {
         allocator: NodeIdAllocator::default(),
         nodes: Vec::new(),
@@ -1705,14 +1780,12 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
         retiring: BTreeSet::new(),
         delegation_links: 0,
         inner_links: nested_link_formals(&request.nested_models),
-        accessors: access_shapes(
-            &[
-                &[request.model][..],
-                &request.nested_models,
-                &request.extra_models,
-            ]
-            .concat(),
-        ),
+        anonymous_links: anonymous_link_positions(&request.anonymous_models),
+        anonymous: BTreeMap::new(),
+        anonymous_used: BTreeSet::new(),
+        captures: capture_fields(&group),
+        links: link_fields(&group),
+        accessors: access_shapes(&group),
         unit: 0,
     };
 
@@ -1724,21 +1797,36 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
             AstProvenance::synthetic(),
         )
     });
+    // A2a：先把匿名类投影出来，宿主的方法体才能引用它们。一个匿名类的体内可以
+    // 再创建另一个，所以按 `$` 的个数从深到浅排，内层先落成节点。
+    project_anonymous(&mut builder, &request.anonymous_models);
     // A2：类型声明。
-    let type_decl = build_type_declaration(&mut builder, model);
+    let type_decl = build_type_declaration(&mut builder, model, false);
     // A2b：成员类挂到外部类的声明体内（§5.2）。一个 `$` 后缀的 class 文件在
     // Java 里从来不是独立的顶层类型，把它写成另一个文件会让外部类的
-    // `State` 引用找不到符号；而匿名类与局部类由调用方分到 extra_models。
+    // `State` 引用找不到符号；而匿名类由调用方分到 anonymous_models，局部类
+    // 只能独立成文件。
     let mut nested = Vec::new();
     for member in &request.nested_models {
-        nested.push(build_type_declaration(&mut builder, member));
+        nested.push(build_type_declaration(&mut builder, member, false));
     }
     if !nested.is_empty() {
         attach_nested_types(&mut builder, type_decl, nested);
     }
-    // A2c：不属于本类成员的伴随 class 文件，各自成为独立编译单元。
+    // A2c：不属于本类成员的伴随 class 文件，各自成为独立编译单元。一个没能
+    // 被任何 `new` 表达式收编的匿名类也走这条路：宁可多写一个文件，也不静默
+    // 丢掉源码。
+    let mut companions: Vec<&JavaSemanticModel> = request.extra_models.clone();
+    for other in &request.anonymous_models {
+        if !builder
+            .anonymous_used
+            .contains(other.class.binary_name.as_str())
+        {
+            companions.push(other);
+        }
+    }
     let mut units = Vec::new();
-    for (offset, other) in request.extra_models.iter().enumerate() {
+    for (offset, other) in companions.iter().enumerate() {
         // Every type this companion file names has to be imported by *it*, not by
         // the class the request pointed at (§8).
         builder.unit = offset + 1;
@@ -1749,7 +1837,7 @@ pub fn construct_ast(request: AstConstructionRequest<'_>) -> AstConstructionResu
                 AstProvenance::synthetic(),
             )
         });
-        let declaration = build_type_declaration(&mut builder, other);
+        let declaration = build_type_declaration(&mut builder, other, false);
         let imports = builder.take_imports(other.class.package_name.as_deref(), offset + 1);
         let unit = builder.push(
             AstNodeKind::CompilationUnit(CompilationUnitPayload {
@@ -1826,7 +1914,16 @@ fn attach_nested_types(builder: &mut Builder, outer: AstNodeId, nested: Vec<AstN
 }
 
 /// A2–A9：类型声明及其成员。
-fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> AstNodeId {
+///
+/// `anonymous` says this declaration is the body of a `new T(...) { ... }` expression
+/// rather than a type of its own (JLS 15.9.5). One case cannot be read off the model:
+/// javac's generated anonymous constructor carries no `ACC_SYNTHETIC` on the method,
+/// only on the fields it fills, so §5.4 leaves it standing.
+fn build_type_declaration(
+    builder: &mut Builder,
+    model: &JavaSemanticModel,
+    anonymous: bool,
+) -> AstNodeId {
     let class = &model.class;
     // Members are projected under the class being declared, so a static call
     // can decide whether its owner is `this` class or another one.
@@ -1878,7 +1975,7 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
         .and_then(|index| foldable_static_initializers(class, index));
     // JLS 8.7's other half: the instance variable initializers, which javac
     // copies into every constructor instead of collecting into one method.
-    let instance_folds = instance_initializer_folds(class, model);
+    let instance_folds = instance_initializer_folds(class, model, anonymous);
     for field in &class.fields {
         if field.is_enum_constant {
             enum_constants.push(field.name.clone());
@@ -1913,6 +2010,13 @@ fn build_type_declaration(builder: &mut Builder, model: &JavaSemanticModel) -> A
                 && (method.method_kind == super::model::JavaMethodKind::StaticInitializer
                     || is_implicit_enum_method(method, &class.name)))
         {
+            continue;
+        }
+        // JLS 15.9.5.1: an anonymous class declaration states no constructor, and
+        // the one in the class file is the compiler's own - it opens with the
+        // enclosing instance and the captured locals §5.4 never prints. Its fields
+        // carry ACC_SYNTHETIC; the method does not, so the skip has to be explicit.
+        if anonymous && method.method_kind == super::model::JavaMethodKind::Constructor {
             continue;
         }
         if method.method_kind == super::model::JavaMethodKind::StaticInitializer
@@ -2208,6 +2312,11 @@ struct InstanceFolds<'m> {
     source: Option<(JavaMethodId, BodyIndex<'m>)>,
     /// Per constructor, the statements that are no longer its own text.
     retired: BTreeMap<JavaMethodId, BTreeSet<JavaStatementId>>,
+    /// Whether every constructor statement landed somewhere in the output. A named
+    /// class prints its own constructor, so it always does; an anonymous one states no
+    /// constructor at all (JLS 15.9.5.1) and is accounted only while its generated
+    /// body holds links, a delegation and declaration copies.
+    accounted: bool,
 }
 
 /// The instance variable initializers javac copied into the constructors, and
@@ -2239,11 +2348,19 @@ struct InstanceFolds<'m> {
 /// it would give that constructor a field write its own source never made.
 /// Constructors holding no copy at all are exempt - those are the ones delegating
 /// to a sibling with `this(...)`, which runs the copies on their behalf.
+///
+/// An anonymous class is read differently, because it has no line evidence to read:
+/// JLS 15.9.5.1 states no constructor, so javac attributes the whole generated body to
+/// the `new T(...) {` line and every field declaration sits below it. What decides
+/// instead is the destination of each store, which `anonymous_declaration_initializers`
+/// reads.
 fn instance_initializer_folds<'m>(
     class: &super::model::JavaClassSemantic,
     model: &'m JavaSemanticModel,
+    anonymous: bool,
 ) -> InstanceFolds<'m> {
     let mut copies: Vec<ConstructorCopies<'m>> = Vec::new();
+    let mut accounted = true;
     for method in class.methods.iter().filter(|method| {
         method.method_kind == super::model::JavaMethodKind::Constructor && !method.is_synthetic
     }) {
@@ -2261,36 +2378,15 @@ fn instance_initializer_folds<'m>(
         if block.statement_kind != JavaStatementKind::Block {
             continue;
         }
-        // The constructor's own line is what the table records for its first
-        // instruction, which is where the delegation (or an inner class's capture
-        // stores) sits: the body's text and the copied declarations divide there.
-        let Some(header) = method.line_at(0) else {
-            continue;
+        let (copied, ok) = if anonymous {
+            anonymous_declaration_initializers(class, method, &index, block)
+        } else {
+            (
+                copied_declaration_initializers(class, method, &index, block),
+                true,
+            )
         };
-        let mut copied: Vec<CopiedField> = Vec::new();
-        for child in &block.children {
-            // What the table reads at or after the constructor's own line opens
-            // the method: the delegation, and for an inner class the stores of its
-            // captures. The copies follow them, so a body statement can only be
-            // recognised once one copy has been read (JRX-M4-011 §6.5).
-            if copied.is_empty() && is_prologue(method, &index, child, header) {
-                continue;
-            }
-            let Some((name, value)) = copied_initializer(class, method, &index, child, header)
-            else {
-                break;
-            };
-            if copied.iter().any(|field| field.name == name) {
-                // A second write to one field: the first is not provably the
-                // declaration's, so nothing here is.
-                break;
-            }
-            copied.push(CopiedField {
-                name,
-                statement: child.clone(),
-                value,
-            });
-        }
+        accounted &= ok;
         if copied.is_empty() {
             continue;
         }
@@ -2304,6 +2400,7 @@ fn instance_initializer_folds<'m>(
         by_field: BTreeMap::new(),
         source: None,
         retired: BTreeMap::new(),
+        accounted,
     };
     let Some(first) = copies.first() else {
         return folds;
@@ -2336,6 +2433,95 @@ fn instance_initializer_folds<'m>(
     folds
 }
 
+/// The copies one constructor of a named class holds of its field declarations, read
+/// from the `LineNumberTable`. Empty when the table is absent or says nothing.
+///
+/// The constructor's own line is what the table records for its first instruction,
+/// which is where the delegation (or an inner class's capture stores) sits: the body's
+/// text and the copied declarations divide there.
+fn copied_declaration_initializers(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    block: &JavaStatementSemantic,
+) -> Vec<CopiedField> {
+    let Some(header) = method.line_at(0) else {
+        return Vec::new();
+    };
+    let mut copied: Vec<CopiedField> = Vec::new();
+    for child in &block.children {
+        // What the table reads at or after the constructor's own line opens the
+        // method: the delegation, and for an inner class the stores of its captures.
+        // The copies follow them, so a body statement can only be recognised once one
+        // copy has been read (JRX-M4-011 §6.5).
+        if copied.is_empty() && is_prologue(method, index, child, header) {
+            continue;
+        }
+        let Some((name, value)) = copied_initializer(class, method, index, child, Some(header))
+        else {
+            break;
+        };
+        if copied.iter().any(|field| field.name == name) {
+            // A second write to one field: the first is not provably the
+            // declaration's, so nothing here is.
+            break;
+        }
+        copied.push(CopiedField {
+            name,
+            statement: child.clone(),
+            value,
+        });
+    }
+    copied
+}
+
+/// The copies an anonymous class's generated constructor holds, and whether the body
+/// states nothing else (JLS 8.7, 15.9.5.1).
+///
+/// javac compiles the entire body of `new T(...) { ... }` into the constructor it makes:
+/// the stores of the `this$0`/`val$x` links, the delegation to the superclass, the copies
+/// of the field declarations, and any instance initializer block the author spelled. The
+/// graft prints no constructor, so the first three land safely - the links were never
+/// source, the delegation is implicit, and the copies go back onto their declarations -
+/// while a block has no home an anonymous class declaration can state. A body holding one
+/// reports itself unaccounted, and the class is published as a compilation unit rather
+/// than losing text.
+fn anonymous_declaration_initializers(
+    class: &super::model::JavaClassSemantic,
+    method: &JavaMethodSemantic,
+    index: &BodyIndex<'_>,
+    block: &JavaStatementSemantic,
+) -> (Vec<CopiedField>, bool) {
+    let mut copied: Vec<CopiedField> = Vec::new();
+    let mut stores: BTreeSet<String> = BTreeSet::new();
+    for child in &block.children {
+        if copied.is_empty() {
+            if is_delegation(index, child) {
+                continue;
+            }
+            let position = u16::try_from(stores.len()).unwrap_or(u16::MAX);
+            if let Some(name) = capture_store(class, method, index, child, position, &stores) {
+                stores.insert(name);
+                continue;
+            }
+        }
+        // With no line to read the store against, the shape alone has to carry it: a
+        // plain `this.field = value;` onto a field the output declares.
+        let Some((name, value)) = copied_initializer(class, method, index, child, None) else {
+            return (copied, false);
+        };
+        if copied.iter().any(|field| field.name == name) {
+            return (copied, false);
+        }
+        copied.push(CopiedField {
+            name,
+            statement: child.clone(),
+            value,
+        });
+    }
+    (copied, true)
+}
+
 /// One constructor statement that is the copy of a declaration initializer: a
 /// plain `this.field = value;` the `LineNumberTable` attributes to a line before
 /// the constructor's own.
@@ -2344,15 +2530,19 @@ fn copied_initializer(
     method: &JavaMethodSemantic,
     index: &BodyIndex<'_>,
     id: &JavaStatementId,
-    header: u16,
+    header: Option<u16>,
 ) -> Option<(String, JavaExpressionId)> {
     let statement = index.statements.get(id)?;
     if statement.statement_kind != JavaStatementKind::Expression {
         return None;
     }
     // A store the table places at or after the constructor's own first line is
-    // the body's; only one before it can be a declaration's copy.
-    if statement_line(method, statement)? >= header {
+    // the body's; only one before it can be a declaration's copy. `None` is the
+    // anonymous reading, which has no line to divide the body at and decides on
+    // the store's destination instead (JLS 15.9.5.1).
+    if let Some(header) = header
+        && statement_line(method, statement).is_none_or(|line| line >= header)
+    {
         return None;
     }
     let [assignment_id] = statement.expressions.as_slice() else {
@@ -2660,6 +2850,23 @@ fn link_is_formal(
     parameter.parameter_type.display_name == field.field_type.display_name
 }
 
+/// Whether a written name is one of the compiler's captured-local slots (JLS 8.1.3),
+/// and the variable name the source gave it. The field has to be `ACC_SYNTHETIC` and
+/// declared by a class this request recovered: a source field that merely spells
+/// `val$` keeps its receiver and its name.
+fn captured_local(builder: &Builder, index: &BodyIndex<'_>, name: &str) -> Option<String> {
+    let local = name
+        .strip_prefix("val$")
+        .filter(|local| !local.is_empty())?;
+    let declared = index
+        .class
+        .fields
+        .iter()
+        .any(|field| field.is_synthetic && field.name == name)
+        || builder.captures.contains(name);
+    declared.then(|| local.to_string())
+}
+
 /// Whether a field name is one of the two links javac gives a nested class: the
 /// enclosing instance (`this$0`) or a captured local (`val$x`). `ACC_SYNTHETIC`
 /// alone is not enough - an enum's `$VALUES` is synthetic too and no constructor
@@ -2702,6 +2909,206 @@ fn nested_link_formals(models: &[&JavaSemanticModel]) -> BTreeMap<String, u16> {
         }
     }
     table
+}
+
+/// The constructor formals an **anonymous** class file is given by the compiler, by
+/// position (JLS 8.1.3, 15.9.5.1).
+///
+/// javac lays the generated constructor out as the enclosing instance, then the
+/// arguments the author wrote for the superclass, then the captured locals - so the
+/// leading-count reading a member class gets here would drop an argument the source
+/// passed and keep one the compiler added. The two counts come from the class's own
+/// `ACC_SYNTHETIC` link fields, and a constructor whose parameters and superclass
+/// delegation do not add up to that shape reports nothing, which leaves its sites
+/// exactly as they are.
+fn anonymous_link_positions(models: &[&JavaSemanticModel]) -> BTreeMap<String, Vec<u16>> {
+    let mut table: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    for model in models {
+        let class = &model.class;
+        let count = |prefix: &str| {
+            class
+                .fields
+                .iter()
+                .filter(|field| field.is_synthetic && field.name.starts_with(prefix))
+                .count()
+        };
+        let (leading, trailing) = (count("this$"), count("val$"));
+        let mut agreed: Option<Vec<u16>> = None;
+        let mut uniform = true;
+        for method in &class.methods {
+            if method.method_kind != super::model::JavaMethodKind::Constructor
+                || method.is_synthetic
+            {
+                continue;
+            }
+            let index = body_index(model, &method.method_id);
+            let links = capture_links(class, method, &index);
+            let authored = delegation_arity(&index, method)
+                .and_then(|arity| arity.checked_sub(usize::from(links.delegation)));
+            // Every link the class declares has to be one the constructor reads, and
+            // what the delegation states beyond them is exactly the parameters the
+            // links do not account for.
+            let middle = method.parameters.len().checked_sub(leading + trailing);
+            if usize::from(links.formals) != leading + trailing || authored != middle {
+                uniform = false;
+                break;
+            }
+            let last = method.parameters.len();
+            let positions: Vec<u16> = (0..leading)
+                .chain((last - trailing)..last)
+                .filter_map(|position| u16::try_from(position).ok())
+                .collect();
+            if agreed
+                .as_deref()
+                .is_some_and(|seen| seen != positions.as_slice())
+            {
+                uniform = false;
+                break;
+            }
+            agreed = Some(positions);
+        }
+        if let Some(positions) = uniform
+            .then_some(agreed)
+            .flatten()
+            .filter(|p| !p.is_empty())
+        {
+            table.insert(class.binary_name.clone(), positions);
+        }
+    }
+    table
+}
+
+/// How many arguments the delegation JLS 8.8.7.1 opens a constructor body with, which
+/// is what separates the superclass arguments the author wrote from the compiler's
+/// links.
+fn delegation_arity(index: &BodyIndex<'_>, method: &JavaMethodSemantic) -> Option<usize> {
+    let block = method
+        .body
+        .as_ref()
+        .and_then(|body| body.entry_block.as_ref())
+        .and_then(|entry| index.statements.get(entry))?;
+    if block.statement_kind != JavaStatementKind::Block {
+        return None;
+    }
+    let child = block
+        .children
+        .iter()
+        .find(|child| is_delegation(index, child))?;
+    let statement = index.statements.get(child)?;
+    let [only] = statement.expressions.as_slice() else {
+        return None;
+    };
+    let node = index.expressions.get(only)?;
+    let JavaExpressionKind::ConstructorInvocation(call) = &node.expression_kind else {
+        return None;
+    };
+    Some(call.arguments.len())
+}
+
+/// Every `val$<name>` field the class group declares as `ACC_SYNTHETIC` (JLS 8.1.3).
+/// A read of one of these is a captured local, and the source spelled it by the
+/// variable's own name.
+fn capture_fields(models: &[&JavaSemanticModel]) -> BTreeSet<String> {
+    models
+        .iter()
+        .flat_map(|model| model.class.fields.iter())
+        .filter(|field| field.is_synthetic && field.name.starts_with("val$"))
+        .map(|field| field.name.clone())
+        .collect()
+}
+
+/// Every `this$<n>` field the class group declares as `ACC_SYNTHETIC` (JLS 8.1.3,
+/// 8.8.1). Each class states only its own hop of the chain, so a read that walks two -
+/// `this$1.this$0`, which is how an anonymous class nested in another one reaches the
+/// host - can only be recognised as the compiler's link against the group.
+fn link_fields(models: &[&JavaSemanticModel]) -> BTreeSet<String> {
+    models
+        .iter()
+        .flat_map(|model| model.class.fields.iter())
+        .filter(|field| field.is_synthetic && field.name.starts_with("this$"))
+        .map(|field| field.name.clone())
+        .collect()
+}
+
+/// Projects each anonymous class file into the nodes its creating expression needs,
+/// deepest first: the body of one anonymous class may create another, and that site
+/// has to find the inner declaration already minted (§5.2, JLS 15.9.5).
+fn project_anonymous(builder: &mut Builder, models: &[&JavaSemanticModel]) {
+    let mut ordered: Vec<&JavaSemanticModel> = models.to_vec();
+    ordered.sort_by_key(|model| std::cmp::Reverse(model.class.binary_name.matches('$').count()));
+    for model in ordered {
+        let binary = model.class.binary_name.clone();
+        if builder.anonymous.contains_key(&binary) {
+            continue;
+        }
+        // The body's members are projected under the anonymous class itself, so a
+        // bridge call or a captured read inside it resolves against the type the
+        // compiler made rather than against the host (§8.8).
+        builder.class_name = Some(model.class.name.clone());
+        builder.class_tail = model
+            .class
+            .internal_name
+            .rsplit('/')
+            .next()
+            .map(str::to_string);
+        // The graft prints no constructor, which is free only while the generated one
+        // holds links, a delegation and the copies of the field declarations. A body
+        // with instance initializer text has nowhere to go, so the class is not grafted
+        // and A2c publishes it as a compilation unit instead of losing statements.
+        if !instance_initializer_folds(&model.class, model, true).accounted {
+            continue;
+        }
+        let Some(created) = anonymous_header(builder, model) else {
+            continue;
+        };
+        let declaration = build_type_declaration(builder, model, true);
+        builder.anonymous.insert(
+            binary,
+            AnonymousGraft {
+                created,
+                declaration,
+            },
+        );
+    }
+}
+
+/// The supertype a `new T(...) { ... }` expression wrote (JLS 15.9.5): the class the
+/// anonymous type extends, unless that is only the implicit `java.lang.Object`, in
+/// which case the interface it implements is what the source named. An anonymous class
+/// can state exactly one of the two, so anything else is not a shape this reading can
+/// write.
+fn anonymous_header(builder: &mut Builder, model: &JavaSemanticModel) -> Option<AstNodeId> {
+    let class = &model.class;
+    let is_object = |ty: &JavaTypeRef| ty.binary_name.as_deref() == Some("java.lang.Object");
+    let header: &JavaTypeRef = match class.superclass.as_ref() {
+        Some(superclass) if !is_object(superclass) => {
+            if !class.interfaces.is_empty() {
+                return None;
+            }
+            superclass
+        }
+        Some(superclass) => match &class.interfaces[..] {
+            [] => superclass,
+            [only] => only,
+            _ => return None,
+        },
+        // The adapter drops `java.lang.Object` from the model because source never writes
+        // it, so "no superclass and no interface" is not missing evidence here: it is the
+        // one anonymous shape whose header the author did spell, `new Object() { ... }`.
+        None => match &class.interfaces[..] {
+            [] => {
+                let kind = named_type_kind(builder, "Object");
+                return Some(builder.push(
+                    kind,
+                    AstNodeStatus::Complete,
+                    AstProvenance::synthetic(),
+                ));
+            }
+            [only] => only,
+            _ => return None,
+        },
+    };
+    Some(build_type_ref(builder, header))
 }
 
 /// What one of the compiler's synthetic accessors really does (JLS 6.6.1).
@@ -2942,11 +3349,12 @@ fn link_of(
     };
     let is_link = |name: &str| {
         name.starts_with("this$")
-            && index
+            && (index
                 .class
                 .fields
                 .iter()
                 .any(|field| field.is_synthetic && field.name == name)
+                || builder.links.contains(name))
     };
     let target = match &node.expression_kind {
         JavaExpressionKind::VariableReference {
@@ -5866,6 +6274,47 @@ fn build_expression(
         return graft_lambda(builder, invocation, synthetic, method_id, index);
     }
 
+    // Captured local: JLS 8.1.3 gives an inner, local or anonymous class a synthetic
+    // `val$<name>` field per local variable its body reads. Neither the field nor the
+    // link carrying it is printed (§5.4), and the source named the variable by its own
+    // name, so the read leaves as that name. Only a receiver that is this class's own
+    // enclosing chain qualifies: another object's capture field is not in scope here.
+    let captured = match &expression.expression_kind {
+        JavaExpressionKind::VariableReference {
+            name: Some(read), ..
+        } => captured_local(builder, index, read),
+        JavaExpressionKind::FieldAccess {
+            target,
+            name,
+            is_super: false,
+            ..
+        } => {
+            let reached = match target {
+                None => true,
+                Some(id) => match index.expressions.get(id).map(|node| &node.expression_kind) {
+                    Some(
+                        JavaExpressionKind::ThisReference | JavaExpressionKind::SuperReference,
+                    ) => true,
+                    _ => matches!(link_of(builder, index, id, method_id), LinkTrace::This),
+                },
+            };
+            reached
+                .then_some(())
+                .and(captured_local(builder, index, name))
+        }
+        _ => None,
+    };
+    if let Some(local) = captured {
+        return builder.push(
+            AstNodeKind::Name(NamePayload {
+                name: local,
+                symbol: None,
+            }),
+            status,
+            AstProvenance::synthetic(),
+        );
+    }
+
     let kind = match &expression.expression_kind {
         JavaExpressionKind::Literal(constant) => match constant {
             // `X.class` is a type reference, not a value literal: it renders
@@ -6008,37 +6457,58 @@ fn build_expression(
         // renders as a nameless invocation on the `super` / `this` receiver.
         JavaExpressionKind::ConstructorInvocation(invocation) => {
             // JLS 8.5.1: an inner class's constructor takes its enclosing instance,
-            // so javac hands one over at every site that creates one. The nested
-            // model that removed the formal says how many leading arguments go with
-            // it, and the site has to drop the same number to keep matching.
-            let skip = match invocation.surface {
+            // so javac hands one over at every site that creates one. The model that
+            // removed those formals says which ones, and the site has to drop the
+            // same arguments to keep matching.
+            let dropped: Vec<usize> = match invocation.surface {
                 InvocationSurface::NewInstance => {
-                    builder.inner_actuals(invocation.method.owner.as_ref())
+                    builder.dropped_actuals(invocation.method.owner.as_ref())
                 }
                 // The links this constructor read at the front of the body belong to the
                 // call below them for the same reason they left the declaration.
                 InvocationSurface::SuperCall | InvocationSurface::ChainedInitializer => {
-                    builder.delegation_links
+                    (0..builder.delegation_links).collect()
                 }
-                _ => 0,
+                _ => Vec::new(),
+            };
+            let graft = match invocation.surface {
+                InvocationSurface::NewInstance => {
+                    builder.anonymous_graft(invocation.method.owner.as_ref())
+                }
+                _ => None,
             };
             let arguments: Vec<AstNodeId> = invocation
                 .arguments
                 .iter()
-                .skip(skip)
-                .map(|argument| build_expression(builder, argument, method_id, index))
+                .enumerate()
+                .filter(|(position, _)| !dropped.contains(position))
+                .map(|(_, argument)| build_expression(builder, argument, method_id, index))
                 .collect();
             match invocation.surface {
-                InvocationSurface::NewInstance => match invocation.method.owner.as_ref() {
-                    Some(owner) => AstNodeKind::NewInstance {
-                        created: build_type_ref(builder, owner),
-                        arguments,
-                    },
-                    // `new` always names a type; when the pool entry never
-                    // resolved, the type is what is missing, so the marker says
-                    // that rather than dropping the whole call (§8.8).
-                    None => AstNodeKind::UnknownExpression("new <unresolved type>".to_string()),
-                },
+                InvocationSurface::NewInstance => {
+                    match (invocation.method.owner.as_ref(), graft) {
+                        // An anonymous class is the body of this expression, not a type
+                        // of its own: the `new` wrote the supertype the class implements
+                        // or extends, and never named the `Outer$1` the file carries
+                        // (§5.2, JLS 15.9.5).
+                        (Some(_), Some(graft)) => AstNodeKind::NewInstance {
+                            created: graft.created,
+                            arguments,
+                            body: Some(graft.declaration),
+                        },
+                        (Some(owner), None) => AstNodeKind::NewInstance {
+                            created: build_type_ref(builder, owner),
+                            arguments,
+                            body: None,
+                        },
+                        // `new` always names a type; when the pool entry never
+                        // resolved, the type is what is missing, so the marker says
+                        // that rather than dropping the whole call (§8.8).
+                        (None, _) => {
+                            AstNodeKind::UnknownExpression("new <unresolved type>".to_string())
+                        }
+                    }
+                }
                 // A constructor reached through `super(...)` / `this(...)` is an
                 // implicit-this delegation: `receiver` is provably slot zero, so
                 // the call is spelled without a member selector. `owner_is_super`
@@ -6075,14 +6545,24 @@ fn build_expression(
                 )),
             }
         }
-        JavaExpressionKind::NewObject { created, arguments } => AstNodeKind::NewInstance {
-            created: build_type_ref(builder, created),
-            arguments: arguments
-                .iter()
-                .skip(builder.inner_actuals(Some(created)))
-                .map(|argument| build_expression(builder, argument, method_id, index))
-                .collect(),
-        },
+        JavaExpressionKind::NewObject { created, arguments } => {
+            let dropped = builder.dropped_actuals(Some(created));
+            let graft = builder.anonymous_graft(Some(created));
+            let header = match graft {
+                Some(graft) => graft.created,
+                None => build_type_ref(builder, created),
+            };
+            AstNodeKind::NewInstance {
+                created: header,
+                arguments: arguments
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| !dropped.contains(position))
+                    .map(|(_, argument)| build_expression(builder, argument, method_id, index))
+                    .collect(),
+                body: graft.map(|graft| graft.declaration),
+            }
+        }
         JavaExpressionKind::NewArray {
             created,
             dimensions,
@@ -6664,6 +7144,11 @@ mod tests {
             retiring: BTreeSet::new(),
             delegation_links: 0,
             inner_links: BTreeMap::new(),
+            anonymous_links: BTreeMap::new(),
+            anonymous: BTreeMap::new(),
+            anonymous_used: BTreeSet::new(),
+            captures: BTreeSet::new(),
+            links: BTreeSet::new(),
             accessors: BTreeMap::new(),
             unit: 0,
         }

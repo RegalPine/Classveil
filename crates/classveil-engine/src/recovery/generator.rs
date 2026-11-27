@@ -511,6 +511,51 @@ impl<'a> Generator<'a> {
         self.record(id, &node.header.provenance, start);
     }
 
+    /// Renders an anonymous class body as one `{ ... }` block of text.
+    ///
+    /// Members are line-oriented declarations the writer emits in place, so the body
+    /// is built in a scratch buffer and re-indented into the expression that owns it.
+    /// The mappings those members recorded address that buffer rather than the unit,
+    /// so they leave with it, which is the same trade a lambda body's text makes (§12).
+    fn anonymous_body(&mut self, declaration: AstNodeId) -> String {
+        let empty = "{ }".to_string();
+        let Some(node) = self.ast.node(declaration) else {
+            return empty;
+        };
+        let AstNodeKind::TypeDeclaration(decl) = &node.kind else {
+            return empty;
+        };
+        let members = decl.members.clone();
+        let name = decl.name.clone();
+        let pad = " ".repeat(self.writer.indentation * self.writer.indent_width);
+        let separator = self.options.formatting.line_separator;
+        let mappings = self.mappings.len();
+        let outer = std::mem::replace(
+            &mut self.writer,
+            SourceWriter::new(&self.options.formatting),
+        );
+        self.writer.indentation = 1;
+        self.enclosing.push(name);
+        for member in members {
+            self.render_member(member);
+        }
+        self.enclosing.pop();
+        let text = std::mem::replace(&mut self.writer, outer).output;
+        self.mappings.truncate(mappings);
+        let mut out = String::from("{");
+        for line in text.lines() {
+            out.push_str(separator);
+            if !line.trim().is_empty() {
+                out.push_str(&pad);
+                out.push_str(line);
+            }
+        }
+        out.push_str(separator);
+        out.push_str(&pad);
+        out.push('}');
+        out
+    }
+
     fn render_member(&mut self, id: AstNodeId) {
         let Some(node) = self.ast.node(id) else {
             return;
@@ -1147,16 +1192,26 @@ impl<'a> Generator<'a> {
                     }
                 }
             }
-            AstNodeKind::NewInstance { created, arguments } => {
+            AstNodeKind::NewInstance {
+                created,
+                arguments,
+                body,
+            } => {
                 let args: Vec<String> = arguments
                     .iter()
                     .map(|a| self.render_expression(*a))
                     .collect();
-                format!(
+                let head = format!(
                     "new {}({})",
                     self.render_type_inline(*created),
                     args.join(", ")
-                )
+                );
+                match body {
+                    // JLS 15.9.5: the class an anonymous `new` created is written as
+                    // the body that follows the expression, never as a file of its own.
+                    Some(declaration) => format!("{head} {}", self.anonymous_body(*declaration)),
+                    None => head,
+                }
             }
             AstNodeKind::NewArray {
                 element,
@@ -1861,6 +1916,7 @@ mod tests {
         let created = arena.add(AstNodeKind::NewInstance {
             created: string,
             arguments: vec![one],
+            body: None,
         });
         let array_init = arena.add(AstNodeKind::ArrayInitializer(vec![one, two]));
         let filled_array = arena.add(AstNodeKind::NewArray {
