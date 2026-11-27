@@ -26,6 +26,19 @@ fn corpus_class(name: &str) -> PathBuf {
         .join(format!("{name}.class"))
 }
 
+/// Absolute path to a corpus class compiled without `-g`.
+///
+/// Where a test needs a run that *stays* `Partial`, this is the input to use:
+/// with no `LocalVariableTable` the recovery has to report its locals as
+/// unrecovered (AC-021), so the outcome is a property of the input and not of the
+/// engine's current fidelity. A class chosen for its fidelity gaps turns
+/// `Complete` the day one is fixed, which is what `java8/Switches.class` did.
+fn nodebug_class(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/java8-nodebug")
+        .join(format!("{name}.class"))
+}
+
 /// A captured CLI run: exit code plus the two output streams.
 struct Run {
     status: i32,
@@ -573,7 +586,7 @@ fn cli_016_exit_code_mapping() {
             "json",
             "decompile",
             "class",
-            corpus_class("Switches").to_str().unwrap(),
+            nodebug_class("Minimal").to_str().unwrap(),
             "--project",
             &project,
             "--require-complete",

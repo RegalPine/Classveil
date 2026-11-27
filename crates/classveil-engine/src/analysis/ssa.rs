@@ -175,9 +175,21 @@ pub fn to_ssa(ir: &MethodIR, dom: &DominatorTree) -> AnalysisOutcome<SsaFunction
                     continue;
                 }
                 let mut candidates: Vec<(BasicBlockId, ValueId)> = Vec::new();
-                for pred in &preds {
-                    if let Some(Some(value)) = current_out.get(&(*pred, key)) {
-                        candidates.push((*pred, *value));
+                // A handler block's stack entry *is* the exception reference:
+                // dispatch clears the operand stack (JVMS 2.6.6 read with 3.13,
+                // frozen plan decision / M3-PLAN §6.4), so its predecessors have
+                // nothing in flight to hand over. Joining them anyway installed a
+                // phi over the values the protected region happened to be carrying,
+                // which gave an expression a second consumer and cost the recovery
+                // its ternary fold. The lifting's seed is the whole answer, so this
+                // key asks nothing. Locals still join: they survive a dispatch.
+                let entry_is_the_exception =
+                    matches!(key, SsaKey::Stack(_)) && !cfg.exceptional_predecessors(id).is_empty();
+                if !entry_is_the_exception {
+                    for pred in &preds {
+                        if let Some(Some(value)) = current_out.get(&(*pred, key)) {
+                            candidates.push((*pred, *value));
+                        }
                     }
                 }
                 let distinct: BTreeSet<ValueId> =

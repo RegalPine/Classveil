@@ -738,6 +738,14 @@ impl Lifter<'_> {
                         )));
                     }
                 },
+                // `wide iinc` is spelled on the `wide` instruction itself (JVMS
+                // 6.5): the decoder keeps opcode 0xC4 and records the 16-bit
+                // index and constant as `WideIinc`, so this is the only place a
+                // `wide iinc` can be read. Asking for `WideLocal` alone called a
+                // legal instruction a missing operand and stopped the block.
+                InstructionOperands::WideIinc { index, constant } => {
+                    return Some(self.lift_iinc(index, i64::from(constant), source, locals));
+                }
                 _ => return Some(Step::Unsupported("wide operands missing".into())),
             },
             _ => return None,
@@ -2041,6 +2049,35 @@ mod tests {
             IrOperation::Increment {
                 index: 0,
                 delta: 1,
+                ..
+            }
+        ));
+    }
+
+    /// JVMS 6.5: `wide iinc` keeps the `wide` opcode and carries its own
+    /// 16-bit index and constant, so the decoder records it as a `wide`
+    /// instruction with `WideIinc` operands. Reading only `WideLocal` there
+    /// reported a legal instruction as a missing operand and stopped the block.
+    #[test]
+    fn wide_iinc_produces_incremented_value() {
+        let fixture = Fixture {
+            code: vec![0xC4, 0x84, 0x00, 0x00, 0x00, 0x02, 0x1A, 0xAC],
+            descriptor: "(I)I".to_string(),
+            ..Fixture::default()
+        };
+        let outcome = lift(&fixture, |_| Vec::new());
+        assert_eq!(
+            outcome.status,
+            AnalysisStatus::Complete,
+            "{:?}",
+            outcome.diagnostics
+        );
+        let ops = ops_of(&outcome);
+        assert!(matches!(
+            ops[0],
+            IrOperation::Increment {
+                index: 0,
+                delta: 2,
                 ..
             }
         ));

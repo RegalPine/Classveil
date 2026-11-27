@@ -60,6 +60,32 @@ fn corpus_class(name: &str) -> PathBuf {
         .join(format!("{name}.class"))
 }
 
+/// Absolute path to a corpus class compiled without `-g`.
+///
+/// Where a test needs a run that *stays* `Partial`, this is the input to use:
+/// with no `LocalVariableTable` the recovery has to report its locals as
+/// unrecovered (§11.1, AC-021), so the outcome is a property of the input and not
+/// of the engine's current fidelity. A class chosen for its fidelity gaps turns
+/// `Complete` the day one is fixed, which is what `java8/Switches.class` did.
+fn nodebug_class(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/java8-nodebug")
+        .join(format!("{name}.class"))
+}
+
+/// The `ResultStatus` one terminal `TaskStatus` projects onto (§3.5, the mapping
+/// `ResultStatus::from_task_status` implements in the Application Layer).
+///
+/// The two vocabularies share every word but the success case, where the task
+/// lifecycle says `Completed` and the result roll-up says `Complete`.
+fn result_status_of_task(status: &str) -> &str {
+    match status {
+        "Completed" => "Complete",
+        "CompletedWithWarnings" => "CompleteWithWarnings",
+        other => other,
+    }
+}
+
 /// The normalized business outcome both entries must agree on (§15.2). The
 /// identifiers are deliberately excluded: they are process-scoped and differ
 /// across homes, but the *semantics* they point at must be identical.
@@ -297,8 +323,11 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
 /// central "no three implementations" proof.
 #[test]
 fn ce001_services_harness_and_cli_agree_on_the_same_case() {
-    let class = corpus_class("Switches");
-    assert!(class.exists(), "corpus Switches.class must exist");
+    let class = nodebug_class("Minimal");
+    assert!(
+        class.exists(),
+        "corpus java8-nodebug Minimal.class must exist"
+    );
 
     let harness_home = tempfile::tempdir().expect("harness temp");
     let cli_home = tempfile::tempdir().expect("cli temp");
@@ -307,8 +336,9 @@ fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     let cli = cli_decompile(cli_home.path(), &class);
 
     // Both must reach a definite terminal state and report the honest Partial
-    // outcome for Switches (a known M4 partial case) — never an inflated
-    // Complete (§9.1, DT-010, SK-011 all assert the same invariant per entry).
+    // outcome for an input that cannot be fully recovered (no LocalVariableTable,
+    // §11.1 / AC-021) — never an inflated Complete (§9.1, DT-010, SK-011 all
+    // assert the same invariant per entry).
     assert_eq!(harness.task_status, "Partial", "harness task status");
     assert_eq!(cli.task_status, "Partial", "cli task status");
 
@@ -612,8 +642,11 @@ fn services_record(home: &Path, task_id: &str) -> ServicesRecord {
 /// `--output jsonl` actually sees.
 #[test]
 fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
-    let class = corpus_class("Switches");
-    assert!(class.exists(), "corpus Switches.class must exist");
+    let class = nodebug_class("Minimal");
+    assert!(
+        class.exists(),
+        "corpus java8-nodebug Minimal.class must exist"
+    );
     let home = tempfile::tempdir().expect("jsonl home");
     let path = class.to_str().expect("utf8 path");
 
@@ -752,7 +785,10 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         Some(record.status.as_str()),
         "the terminal event reports the stored task status"
     );
-    assert_eq!(record.status, "Partial", "Switches is a known partial case");
+    assert_eq!(
+        record.status, "Partial",
+        "an input with no LocalVariableTable is a known partial case"
+    );
     assert_eq!(
         last["success"],
         Value::Bool(true),
@@ -1217,8 +1253,11 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
         );
     }
 
-    let class = corpus_class("Switches");
-    assert!(class.exists(), "corpus Switches.class must exist");
+    let class = nodebug_class("Minimal");
+    assert!(
+        class.exists(),
+        "corpus java8-nodebug Minimal.class must exist"
+    );
     let home = tempfile::tempdir().expect("skill doc home");
     let (jar, dir) = archive_fixtures(home.path());
     let mut ctx = DocContext {
@@ -1298,7 +1337,7 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     let data = result.data();
     assert_eq!(
         data["status"].as_str(),
-        Some(doc.task_status.as_str()),
+        Some(result_status_of_task(doc.task_status.as_str())),
         "the result status is the recovery truth the envelope reported"
     );
     assert!(
@@ -1319,7 +1358,7 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
             "`class_results[]` omits the documented `{key}`"
         );
     }
-    assert_eq!(first_class["class_name"], Value::String("Switches".into()));
+    assert_eq!(first_class["class_name"], Value::String("Minimal".into()));
 
     // 5. inspect-diagnostics.md — count, filtered list, then one finding.
     let count = ctx.run_documented(&commands, &["diagnostic", "count"], 10);

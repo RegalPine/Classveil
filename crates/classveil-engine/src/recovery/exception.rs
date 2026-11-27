@@ -924,6 +924,8 @@ struct ExceptionRun<'a> {
     cancellation: CancellationToken,
     /// 每块的语句（块内 ordinal 序），复用 M4-004 的发布顺序。
     block_statements: BTreeMap<BasicBlockId, Vec<JavaStatementId>>,
+    /// 语句的全局序与操作数闭包起点，用于把跨块边界的 try 体语句排回执行序。
+    statement_placement: BTreeMap<JavaStatementId, (u32, Option<u32>)>,
     /// handler 块集合（BlockKind::Handler）。
     handler_blocks: BTreeSet<BasicBlockId>,
 }
@@ -960,6 +962,11 @@ impl<'a> ExceptionRun<'a> {
             entries.sort_by_key(|(ordinal, _)| *ordinal);
             block_statements.insert(block, entries.into_iter().map(|(_, id)| id).collect());
         }
+        let statement_placement = statements
+            .order
+            .iter()
+            .map(|(id, order)| (id.clone(), (order.sequence_index, order.bytecode_start)))
+            .collect();
         let handler_blocks = ir.cfg.handler_blocks().into_iter().collect();
         Self {
             input,
@@ -967,6 +974,7 @@ impl<'a> ExceptionRun<'a> {
             options,
             cancellation,
             block_statements,
+            statement_placement,
             handler_blocks,
         }
     }
@@ -1439,6 +1447,41 @@ impl<'a> ExceptionRun<'a> {
                 out.extend(list.iter().cloned());
             }
         }
+        // 表的 `to` 是保护区不再覆盖的第一条指令，而 javac 恰好把「消费区域内
+        // 在途值的那条语句」放在那里：`0 7 8` 守护两个 invoke 却不守护 @7 的
+        // `areturn`，`x = foo()` 守护 invoke 却不守护其后的 `putfield`。于是该语句
+        // 的 anchor 块起点正是 `end_offset`，只按 source_blocks 取语句会让每个
+        // try 体都空一个。只补这一块，且只补操作数闭包起于保护区内的语句，
+        // 以免把 try 之后的续块语句一并吞进来（§16.1）。
+        let tail = self
+            .ir
+            .cfg
+            .blocks()
+            .iter()
+            .find(|block| block.start_offset == region.end_offset)
+            .map(|block| block.id);
+        if let Some(tail) = tail
+            && !self.handler_blocks.contains(&tail)
+            && !region.source_blocks.contains(&tail)
+            && let Some(list) = self.block_statements.get(&tail)
+        {
+            out.extend(
+                list.iter()
+                    .filter(|id| {
+                        self.statement_placement
+                            .get(*id)
+                            .and_then(|(_, start)| *start)
+                            .is_some_and(|start| start < region.end_offset)
+                    })
+                    .cloned(),
+            );
+        }
+        out.sort_by_key(|id| {
+            self.statement_placement
+                .get(id)
+                .map_or(u32::MAX, |(sequence, _)| *sequence)
+        });
+        out.dedup();
         out
     }
 

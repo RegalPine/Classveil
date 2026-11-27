@@ -207,6 +207,9 @@ pub struct MethodSemanticInput {
     pub protected_regions: Vec<ProtectedRegionFact>,
     /// Debug metadata entries, in file order per table.
     pub debug_variables: Vec<DebugVariableFact>,
+    /// The offsets at which an unnamed local lifetime of one slot begins, per
+    /// slot and in offset order (JLS 6.4, read with JRX-M4-007 §7.2).
+    pub slot_fragments: BTreeMap<u16, Vec<u32>>,
     /// Declared thrown types (`Exceptions` attribute).
     pub thrown_types: Vec<String>,
     /// `max_locals` slot count of the code attribute.
@@ -272,6 +275,28 @@ impl MethodSemanticInput {
         self.consumption.accepts_body() && self.has_ir()
     }
 
+    /// The store offsets where the unnamed lifetimes of one slot begin.
+    pub fn slot_fragment_starts(&self, slot: u16) -> &[u32] {
+        self.slot_fragments.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the store at `offset` takes the slot over from the lifetime
+    /// before it, which is the write that declares a variable rather than
+    /// assigning to one (§9.4).
+    pub fn starts_slot_fragment(&self, slot: u16, offset: u32) -> bool {
+        self.slot_fragment_starts(slot).contains(&offset)
+    }
+
+    /// How many unnamed lifetimes of the slot started at or before `offset`,
+    /// less one: the number the slot's synthetic name carries (§8.10). Reads
+    /// and declarations derive it from the same table, so they cannot
+    /// disagree about which variable an offset belongs to.
+    pub fn slot_fragment_index(&self, slot: u16, offset: u32) -> usize {
+        self.slot_fragment_starts(slot)
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
+    }
+
     /// Looks up the debug fact live for one slot at one offset.
     pub fn debug_name_for(&self, slot: u16, offset: u32) -> Option<&DebugVariableFact> {
         self.debug_variables
@@ -292,12 +317,7 @@ impl MethodSemanticInput {
     pub fn debug_name_for_store(&self, slot: u16, offset: u32) -> Option<&DebugVariableFact> {
         self.debug_variables
             .iter()
-            .filter(|fact| fact.slot == slot)
-            .filter(|fact| {
-                covers(fact, offset)
-                    || (fact.start_offset >= offset
-                        && fact.start_offset <= offset.saturating_add(4))
-            })
+            .filter(|fact| fact.names_store(slot, offset))
             .min_by_key(|fact| fact.start_offset)
     }
 
@@ -564,6 +584,22 @@ fn covers(fact: &DebugVariableFact, offset: u32) -> bool {
     offset >= fact.start_offset && offset < end
 }
 
+impl DebugVariableFact {
+    /// Whether this row is the one a store to `slot` at `offset` brings into
+    /// scope: the range covers the write, or begins within one store
+    /// instruction of it (`astore`/`lstore`/`wide` are at most four bytes).
+    ///
+    /// This is the whole of
+    /// [`MethodSemanticInput::debug_name_for_store`], kept as one predicate so
+    /// the naming of a lifetime and the counting of a slot's lifetimes cannot
+    /// disagree about which offsets the metadata already spells (§8.10, §9.4).
+    fn names_store(&self, slot: u16, offset: u32) -> bool {
+        self.slot == slot
+            && (covers(self, offset)
+                || (self.start_offset >= offset && self.start_offset <= offset.saturating_add(4)))
+    }
+}
+
 /// Adapts one M3 method result into the recovery input record.
 ///
 /// The status mapping is the frozen decision-4 matrix; artifact
@@ -663,6 +699,14 @@ pub fn adapt_method_analysis(
             .collect()
     });
 
+    let debug_variables = code.map_or_else(Vec::new, |code| debug_facts(class_file, code));
+    let slot_fragments = slot_fragment_starts(
+        analysis.ir.as_ref(),
+        analysis.ssa.as_ref(),
+        analysis.types.as_ref(),
+        &debug_variables,
+    );
+
     MethodSemanticInput {
         method_label: analysis.method.clone(),
         method_context: analysis.method.clone(),
@@ -676,7 +720,8 @@ pub fn adapt_method_analysis(
         loops: analysis.loops.clone(),
         types: analysis.types.clone(),
         protected_regions,
-        debug_variables: code.map_or_else(Vec::new, |code| debug_facts(class_file, code)),
+        debug_variables,
+        slot_fragments,
         thrown_types: exceptions_attribute(&method.attributes)
             .map_or_else(Vec::new, |exceptions| {
                 resolved_names(class_file, &exceptions.exception_index_table)
@@ -1052,6 +1097,123 @@ fn status_tag(status: AnalysisStatus) -> &'static str {
     }
 }
 
+/// The unnamed local lifetimes of one method: per slot, the store offsets
+/// where a variable the debug metadata never names takes the slot over.
+///
+/// `javac` hands a finished local's slot to the next one (JLS 6.4), and its own
+/// desugaring temporaries - the array, the length and the counter of
+/// `for (T x : arr)` - live in slots no `LocalVariableTable` row mentions (JVMS
+/// 4.7.13 records live ranges, not identities). One slot therefore carries
+/// several variables, none of them named anywhere. Spelling every lifetime
+/// `local{slot}` left the later ones no way to be declared at all: the name was
+/// taken, so `local7 = chunks` was printed for a slot that had held an `int`
+/// and now held a `byte[][]` - source that does not compile. Splitting the slot
+/// into lifetimes here is what lets the declaration stage declare and the
+/// naming stage distinguish, from one table both stages read.
+///
+/// A lifetime ends where the value written occupies a different slot category
+/// (JVMS 2.6.1): primitives are not interchangeable with references, and an
+/// `int` slot going on to hold an array cannot be the same local. Two
+/// references do not split it - `List<String> l = new ArrayList<>(); l =
+/// new LinkedList<>();` is one variable, and §11.1 of JRX-M4-007 forbids
+/// inventing a narrower identity out of a type the source never declared. A
+/// store the type analysis did not settle neither begins nor ends a lifetime.
+/// Ranges the metadata does name are left out of the table: those variables
+/// carry their own name, and counting them would shift the numbers of the
+/// temporaries that share their slot.
+fn slot_fragment_starts(
+    ir: Option<&MethodIR>,
+    ssa: Option<&SsaFunction>,
+    types: Option<&TypePropagationResult>,
+    debug_variables: &[DebugVariableFact],
+) -> BTreeMap<u16, Vec<u32>> {
+    let (Some(ir), Some(ssa)) = (ir, ssa) else {
+        return BTreeMap::new();
+    };
+    // Every write of a local, as (offset, written value) per slot.
+    let mut writes: BTreeMap<u16, Vec<(u32, u32)>> = BTreeMap::new();
+    for block in &ssa.blocks {
+        let Some(ir_block) = ir.block(block.id) else {
+            continue;
+        };
+        if !matches!(ir_block.lifted, Lifted::Lifted) {
+            continue;
+        }
+        for value in block.operations.iter().chain(block.phis.iter()) {
+            let Some(producer) = ssa.value(*value) else {
+                continue;
+            };
+            let offset = producer.source.bytecode_offset;
+            match &producer.operation {
+                IrOperation::LocalStore { index, value } => {
+                    writes.entry(*index).or_default().push((offset, value.0));
+                }
+                // `iinc` has no stored operand; its own result is the slot's
+                // new value, and that is an `int` (JVMS 6.12).
+                IrOperation::Increment { index, current, .. } => {
+                    writes.entry(*index).or_default().push((offset, current.0));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fragments: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+    for (slot, mut writes) in writes {
+        writes.sort_by_key(|(offset, _)| *offset);
+        // The slot category the running lifetime holds.
+        let mut holding: Option<u8> = None;
+        let mut starts: Vec<u32> = Vec::new();
+        for (offset, value) in writes {
+            let Some(category) = slot_category(types, ssa, value) else {
+                continue;
+            };
+            let begins = holding != Some(category);
+            holding = Some(category);
+            if !begins
+                || debug_variables
+                    .iter()
+                    .any(|fact| fact.names_store(slot, offset))
+            {
+                continue;
+            }
+            starts.push(offset);
+        }
+        if !starts.is_empty() {
+            fragments.insert(slot, starts);
+        }
+    }
+    fragments
+}
+
+/// The JVM slot category one stored value occupies (JVMS 2.6.1), `None` when
+/// the analysis has no conclusion for it.
+fn slot_category(
+    types: Option<&TypePropagationResult>,
+    ssa: &SsaFunction,
+    value: u32,
+) -> Option<u8> {
+    let ty = types
+        .and_then(|types| types.per_value.get(&value))
+        .map(|state| state.ty.clone())
+        .or_else(|| {
+            ssa.value(ValueId(value))
+                .and_then(|node| node.result_type.clone())
+        })?;
+    Some(match ty {
+        VerificationType::Integer => 1,
+        VerificationType::Float => 2,
+        VerificationType::Long => 3,
+        VerificationType::Double => 4,
+        // Every reference form shares one slot and one assignment compatibility
+        // class, `null` included (JVMS 2.4.3.5).
+        VerificationType::Null
+        | VerificationType::Object(_)
+        | VerificationType::UninitializedThis
+        | VerificationType::Uninitialized(_) => 5,
+        VerificationType::Top | VerificationType::ReturnAddress => return None,
+    })
+}
+
 /// Extracts debug metadata from a code attribute (JRX-M4-007 §7.2).
 ///
 /// Entries keep file order: M4-F resolves overlapping ranges by first
@@ -1080,7 +1242,54 @@ pub fn debug_facts(class_file: &ClassFile, code: &CodeAttribute) -> Vec<DebugVar
             });
         }
     }
+    disambiguate_shared_names(&mut facts);
     facts
+}
+
+/// Splits one `LocalVariableTable` name that javac handed to two slots.
+///
+/// Sibling blocks may each declare a local of the same name - two
+/// enhanced-`for` variables both called `c`, one in slot 9 and one in slot 10.
+/// The metadata is legal because the scopes never meet, but the recovered body
+/// keeps those blocks flat under the method, so declaring the name twice is a
+/// `variable c is already defined` error in the exported source.
+///
+/// The group that starts first keeps the source name and every later group is
+/// spelled `name_<n>`. Rows of one `(name, slot)` group are the same variable
+/// re-entering scope (a loop body, an `if` branch) and are never split, and the
+/// entry order of the table is left alone (§7.2 resolves overlaps by first
+/// match).
+fn disambiguate_shared_names(facts: &mut [DebugVariableFact]) {
+    // When each name first reached the slot that carries it.
+    let mut starts: BTreeMap<(String, u16), u32> = BTreeMap::new();
+    for fact in facts.iter() {
+        let at = starts
+            .entry((fact.name.clone(), fact.slot))
+            .or_insert(u32::MAX);
+        *at = (*at).min(fact.start_offset);
+    }
+    let mut renames: BTreeMap<(String, u16), String> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<(u32, u16)>> = BTreeMap::new();
+    for ((name, slot), start) in &starts {
+        by_name
+            .entry(name.clone())
+            .or_default()
+            .push((*start, *slot));
+    }
+    for (name, mut group) in by_name {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort();
+        for (index, (_, slot)) in group.iter().enumerate().skip(1) {
+            renames.insert((name.clone(), *slot), format!("{name}_{}", index + 1));
+        }
+    }
+    for fact in facts.iter_mut() {
+        if let Some(name) = renames.get(&(fact.name.clone(), fact.slot)) {
+            fact.name = name.clone();
+        }
+    }
 }
 
 /// Which local-variable table an entry came from.

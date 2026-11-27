@@ -40,6 +40,17 @@ fn corpus_class(name: &str) -> PathBuf {
         .join(format!("{name}.class"))
 }
 
+/// A class compiled without `-g`, so recovery can never report it as complete.
+///
+/// The honesty tests below need a run that stays `Partial`; choosing a class by
+/// its fidelity gaps instead makes the sample expire the day one of them is
+/// fixed, which is what `java8/Switches.class` did.
+fn nodebug_class(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/java8-nodebug")
+        .join(format!("{name}.class"))
+}
+
 /// A captured CLI run: exit code plus the two output streams.
 struct Run {
     status: i32,
@@ -435,9 +446,11 @@ fn sk011_partial_result_is_never_reported_as_complete() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
     let prj = create_project(home, "skill");
-    let (r, _task) = decompile(home, &prj, &corpus_class("Switches"));
+    let (r, _task) = decompile(home, &prj, &nodebug_class("Minimal"));
     // The command honestly marks the outcome `partial` (not `success`), and the
-    // task status is `Partial` — never `Completed` (§9.1, §11.3, DT-010).
+    // task status is `Partial` — never `Completed` (§9.1, §11.3, DT-010). The
+    // input carries no `LocalVariableTable`, so the recovery has locals left
+    // unrecovered to report (§11.1, AC-021) whatever the engine improves.
     assert_eq!(
         r.json()["status"],
         Value::String("partial".into()),

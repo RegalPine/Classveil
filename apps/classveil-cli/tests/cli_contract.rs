@@ -21,6 +21,17 @@ fn corpus_class(name: &str) -> PathBuf {
         .join(format!("{name}.class"))
 }
 
+/// A class compiled without `-g`, whose recovery therefore stays `Partial`.
+///
+/// `9 PARTIAL_SUCCESS` needs an input that is honestly partial; picking one by
+/// its fidelity gaps lets the exit code turn to `0` as the engine improves, which
+/// is what `java8/Switches.class` did.
+fn nodebug_class(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/java8-nodebug")
+        .join(format!("{name}.class"))
+}
+
 struct Run {
     status: i32,
     stdout: String,
@@ -332,7 +343,7 @@ fn ct005_exit_code_table_matches_spec() {
             "json",
             "decompile",
             "class",
-            corpus_class("Switches").to_str().unwrap(),
+            nodebug_class("Minimal").to_str().unwrap(),
             "--project",
             &project,
             "--require-complete",

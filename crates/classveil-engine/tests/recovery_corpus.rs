@@ -1514,6 +1514,33 @@ fn truth_a_local_opened_by_a_printable_merge_keeps_its_declaration() {
     );
 }
 
+/// §8.3 read the branch operand's producer to decide whether `ifeq`/`ifne` mean
+/// `!flag` or `x == 0`, and every numeric producer it knew about was an
+/// `Algebraic` operation. `arraylength` is not one: the lifting files it under
+/// `Array { kind: Length }` (JVMS 6.5), so the evidence came back `Unknown`, the
+/// guard was abandoned, and the source printed the bare int the JVM tests.
+///
+/// `if (encoded.length == 0)` therefore arrived as `if (encoded.length)`, which
+/// is not Java (`int cannot be converted to boolean`).
+#[test]
+fn truth_an_array_length_test_against_zero_keeps_its_comparison() {
+    let source = truth_sources("TruthDeclarationScope");
+    let array = source
+        .split("byte[] ternaryArrayLocal(")
+        .nth(1)
+        .and_then(|rest| rest.split("int copyEntries(").next())
+        .unwrap_or_default();
+
+    assert!(
+        array.contains("if (encoded.length == 0) {"),
+        "the branch on an `arraylength` result lost its comparison against zero:\n{array}"
+    );
+    assert!(
+        !array.contains("if (encoded.length)"),
+        "an int reached the source where a condition belongs:\n{array}"
+    );
+}
+
 /// §9.3 was asking about the wrong subject: it collected the accesses of a
 /// *slot*, but javac hands a slot to the next local as soon as the first one's
 /// scope ends (JLS 6.4), so the later lifetime's blocks were never the first
@@ -1549,6 +1576,105 @@ fn truth_a_slot_reused_by_a_later_local_still_declares_the_first_one() {
         !body.contains("metadata.entrySet().iterator().hasNext()")
             && !body.contains("metadata.entrySet().iterator().next()"),
         "the loop test and body must read the declared iterator by name:\n{body}"
+    );
+}
+
+/// javac writes `new Object[] {metadata, copied}` as an allocation, one
+/// `dup`/`iconst_k`/`aastore` triple per element, and the `astore` that names the
+/// reference only at the end (JVMS 6.5, JLS 10.6). A scope opens at the store, so
+/// the two element writes were published *above* the declaration of the array
+/// they write into - `replay[0] = metadata;` before `Object[] replay = ...;`,
+/// which is a `cannot find symbol` rather than a fidelity loss.
+///
+/// Read back, the triples are the element list the author wrote, so the creation
+/// carries them and the statements disappear.
+#[test]
+fn truth_an_array_initializer_folds_its_seed_stores() {
+    let source = truth_sources("TruthDeclarationScope");
+    let body = source
+        .split("int copyEntries(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean chainLocal(").next())
+        .unwrap_or_default();
+
+    assert!(
+        body.contains("Object[] replay = new Object[] { metadata, copied };"),
+        "the seed stores were not folded into the creation they initialize:\n{body}"
+    );
+    assert!(
+        !body.contains("replay["),
+        "a folded seed still spelled its element write:\n{body}"
+    );
+}
+
+/// `javac` hands one slot to the next variable as soon as the first one's scope
+/// ends (JLS 6.4), and the temporaries of a desugared `for (T x : arr)` - the
+/// array, its length, its counter - sit in slots no
+/// <em>`LocalVariableTable`</em> row mentions. Two loops over the same array,
+/// with a local declared between them, therefore put the second loop's array in
+/// the slot that held the first loop's `int` length.
+///
+/// Spelling every anonymous lifetime `local{slot}` left that store no name to
+/// declare: `local2 = tables` assigned to an `int` local, which is source javac
+/// rejects - `byte[][] cannot be converted to int`, what
+/// DefaultHmmpConfigService's `assembleChunks` cost.
+///
+/// Numbering the lifetimes instead gives the second loop a variable of its own,
+/// and the reads inside it name that one rather than reading the field again.
+#[test]
+fn truth_a_slot_two_loops_share_declares_each_lifetime_once() {
+    let source = truth_sources("TruthDeclarationScope");
+    let body = source.split("int assemble()").nth(1).unwrap_or_default();
+
+    assert!(
+        body.contains("int local2 = local1.length;"),
+        "the first loop must still declare its own length temporary:\n{body}"
+    );
+    assert!(
+        body.contains("byte[][] local2_2 = "),
+        "the second loop's array temporary was never declared as its own lifetime:\n{body}"
+    );
+    assert!(
+        body.contains("local2_2.length") && body.contains("local2_2[local4]"),
+        "a read inside the second lifetime must name it:\n{body}"
+    );
+    assert!(
+        !body.contains("local2[local4]"),
+        "an `int` temporary was read as the array the next lifetime holds:\n{body}"
+    );
+}
+
+/// A loop temporary fed by a *parameter* instead of a field broke in two other
+/// places, both of which read the wrong subject.
+///
+/// The declared type came from the operand stack, where a `byte[][]` local is an
+/// `int[][]` (JVMS 2.3.6) - the debug row of the parameter is the only place
+/// `[[B` survives, and a temporary copying that parameter has to be declared from
+/// it.
+///
+/// The declaration itself was then suppressed for the second lifetime: asked
+/// whether the write dominates the uses of *the value it stores*, the answer
+/// covered every loop that reads the parameter, none of which belong to the
+/// variable being opened - so §9.3 concluded the scope had to be wider and
+/// published nothing, leaving `local2_2 = chunks;` assigned to a name nothing
+/// declared (`cannot find symbol`).
+#[test]
+fn truth_a_slot_lifetime_fed_by_a_parameter_declares_its_own_type() {
+    let source = truth_sources("TruthDeclarationScope");
+    let body = source.split("int assembleInto(").nth(1).unwrap_or_default();
+
+    assert!(
+        body.contains("byte[][] local1 = chunks;"),
+        "a temporary fed by a parameter read was declared with the collapsed \
+         verification type instead of the debug row's descriptor:\n{body}"
+    );
+    assert!(
+        body.contains("byte[][] local2_2 = chunks;"),
+        "the second lifetime of the reused slot was left a bare assignment:\\n{body}"
+    );
+    assert!(
+        !body.contains("int[][]"),
+        "the verification type of a `byte[][]` local leaked into the source:\\n{body}"
     );
 }
 
@@ -1673,5 +1799,166 @@ fn truth_a_nested_diamond_arm_also_reads_the_local_the_source_named() {
         body.matches("LOOKUP.get(").count(),
         1,
         "one lookup in the source is one lookup in the recovered method:\n{body}"
+    );
+}
+
+/// A branch whose arm leaves on some paths only still has a continuation.
+///
+/// `if (list != null) { list.remove(item); if (list.isEmpty()) return true; }
+/// return false;` - the arm returns early on one edge and falls through to the
+/// block the branch skipped on the other, so that block is reached by both edges
+/// and follows the `if`. Reading the join as the post-dominator of the branch
+/// alone misses it (the early `return` breaks post-dominance, leaving only the
+/// end of the method) and puts the shared block in an `else` arm, which is a body
+/// that cannot return on the path the source ran it from - `missing return
+/// statement`, and where the method has another error in it javac reports only
+/// that one, so the shape hides behind the file's other findings.
+///
+/// A `&&`/`||` chain head is the exception the rule may not cross: the chain
+/// carries one condition spelled for the edge its walk reached first, not for the
+/// head's own fall-through (§9.1, §8.6), so moving that join prints the body
+/// under the reading the guard skips.
+#[test]
+fn truth_a_branch_that_returns_on_one_path_keeps_its_continuation() {
+    let source = truth_sources("TruthConditionValues");
+    let drop = source
+        .split("boolean drop(")
+        .nth(1)
+        .and_then(|rest| rest.split("boolean acquired(").next())
+        .unwrap_or_default();
+
+    assert!(
+        !drop.contains("else"),
+        "the block both edges of the branch reach is not an `else` arm:\n{drop}"
+    );
+    assert!(
+        drop.contains(
+            "if (list != null) { list.remove(item); if (list.isEmpty()) { return true; } }"
+        ),
+        "the guarded `if` has to close before the continuation it falls through to:\n{drop}"
+    );
+
+    let skip = source
+        .split("boolean skip(")
+        .nth(1)
+        .and_then(|rest| rest.split("int drain(").next())
+        .unwrap_or_default();
+    assert!(
+        skip.contains("if (text == null || length <= 0) { return true; }"),
+        "a chain head's body may not be swapped with the path its own guard takes:\n{skip}"
+    );
+}
+
+/// A widening the operands owe has to stay a cast, and one the context supplies
+/// has to stay unwritten.
+///
+/// §9.4 prefers omitting a conversion Java performs implicitly, and the
+/// recovery did so for every `i2d`/`l2d`/`i2l` it met. That is right where the
+/// surrounding expression asks for the wider type on its own - `(long) count +
+/// rest` is `count + rest`, because binary numeric promotion widens `count` the
+/// moment `rest` appears as a `long` (JLS 15.17.1). It is wrong for an operation
+/// whose type Java takes from its operands: `(double) failures / total` divides
+/// in `double`, while the printed `failures / total` divides in `long` and
+/// assigns zero. Nothing javac can see - both sides are numeric, the statement
+/// compiles - and HmmpCircuitBreaker's trip ratio was silently 0 for every
+/// request count below its denominator. The same arithmetic decides `lshl`, whose
+/// shift distance stays an `int`, and `dcmp*`, whose operands reach the branch.
+#[test]
+fn truth_a_widening_the_operands_owe_stays_a_cast() {
+    let source = truth_sources("TruthTypeShapes");
+    let body = |start: &str, stop: &str| -> String {
+        source
+            .split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(stop).next())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let rate = body("double rate(", "long merged(");
+    assert!(
+        rate.contains("(double) failures /"),
+        "the operand that brings `double` to a division has to keep its cast:\n{rate}"
+    );
+    assert!(
+        !rate.contains("return failures / total;"),
+        "`failures / total` is a long division assigning zero to a double:\n{rate}"
+    );
+
+    let merged = body("long merged(", "long spans(");
+    assert!(
+        merged.contains("return count + rest;"),
+        "the `long` operand promotes the other one, so no cast belongs here:\n{merged}"
+    );
+
+    let spans = body("long spans(", "boolean over(");
+    assert!(
+        spans.contains("(long) from *"),
+        "two `int` operands multiply in `int` unless one is written as a `long`:\n{spans}"
+    );
+
+    let over = body("boolean over(", "long moved(");
+    assert!(
+        over.contains("(double) share >"),
+        "a comparison takes its type from its operands just like an operation:\n{over}"
+    );
+
+    let moved = body("long moved(", "}\n");
+    assert!(
+        moved.contains("(long) amount << 3"),
+        "the shifted value carries the `long`, the shift distance stays an `int`:\n{moved}"
+    );
+}
+
+/// JRX-M4-006 §16.1 与 M4-011 §5.1：exception 阶段已经恢复出保护区与 handler
+/// 的语句 id，但 M4-005 只按正常边结构化，这些 id 从没被翻译回源码。handler 块
+/// 根没有正常前驱，于是要么整段结构消失、要么把它的存储渲染成一句 `return e;`：
+/// `guarded` 把受保护语句平铺进主流程，catch 的失败语义全丢。
+#[test]
+fn truth_a_guarded_region_is_projected_as_try_catch() {
+    let source = truth_sources("TruthConditionValues");
+    let guarded = source
+        .split("boolean guarded(")
+        .nth(1)
+        .and_then(|rest| rest.split("    }").next())
+        .unwrap_or_default();
+
+    assert!(
+        guarded.contains("try { String[] result = split(csv);"),
+        "a guarded region has to be spelled as a `try` over its own statements:\n{guarded}"
+    );
+
+    assert!(
+        guarded.contains("catch (Exception e) { return false; }"),
+        "the handler belongs in a `catch` whose header declares its parameter:\n{guarded}"
+    );
+}
+
+/// JRX-M4-005 §9.1、§7.5：`guarded` 的链与 `decoded` 逐条指令相同，只多了包住它
+/// 的异常区。区里的 handler 把同一个槽位再写一次（catch 形参复用 slot），于是
+/// 「这个名字没被后续写夺走」的前提按整个方法的写次数提问，把链拒掉——留下的
+/// 不只是占位符，还有逃出 try 区的 `return`，即异常语义也被改写。
+#[test]
+fn truth_a_chain_inside_a_guarded_region_folds_and_stays_guarded() {
+    let source = truth_sources("TruthConditionValues");
+    let guarded = source
+        .split("boolean guarded(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .unwrap_or_default();
+
+    assert!(
+        guarded.contains("return result != null && result.length > 1;"),
+        "the two tests of a chain have to join into one condition:\n{guarded}"
+    );
+
+    assert!(
+        guarded.contains("try { String[] result = split(csv); return result != null"),
+        "a `return` reading the guarded local has to stay inside the region that protects it:\n{guarded}"
+    );
+
+    assert!(
+        !guarded.contains("classveil:"),
+        "a folded chain must not leave a placeholder behind:\n{guarded}"
     );
 }

@@ -587,7 +587,9 @@ impl ParenthesesDecision {
 /// Conversion classification (§9.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ConversionKind {
-    /// Primitive widening: implicit in Java, needs no source cast.
+    /// Primitive widening: implicit where the surrounding expression asks
+    /// for the wider type on its own, and the source's own cast where an
+    /// operation takes its type from its operands (§9.4).
     PrimitiveWidening,
     /// Primitive narrowing: `l2i` and friends, an explicit Java cast.
     PrimitiveNarrowing,
@@ -3049,6 +3051,13 @@ fn reads_zero(operator: JavaOperator, value: i32) -> bool {
 /// store is the slot's only write in the method, the name denotes this value
 /// wherever the debug range reaches, so a guard may read the local instead of
 /// repeating the call - `ipBytes.length` rather than a second `parseIp(ip)`.
+///
+/// A `catch (T e)` binding is not such a write. JLS 14.20.3 declares the
+/// parameter as a *variable of its own*, the local variable table gives the two
+/// their own names and their own ranges, and the handler runs instead of - not
+/// after - the statements that read this value. Counting it would reject the
+/// chain of `try { r = split(csv); return r != null && r.length > 1; }`, where
+/// javac hands slot 1 to both `r` and `e`.
 fn stored_to_final_local(ssa: &SsaFunction, value: u32) -> bool {
     let mut writes: BTreeMap<u16, u32> = BTreeMap::new();
     let mut named: Option<u16> = None;
@@ -3058,14 +3067,29 @@ fn stored_to_final_local(ssa: &SsaFunction, value: u32) -> bool {
         .flat_map(|block| &block.operations)
         .filter_map(|candidate| ssa.value(*candidate))
     {
-        let (slot, of_value) = match &producer.operation {
+        let (slot, stored, of_value) = match &producer.operation {
             IrOperation::LocalStore {
                 index,
                 value: stored,
-            } => (*index, stored.0 == value),
-            IrOperation::Increment { index, .. } => (*index, false),
+            } => (*index, Some(*stored), stored.0 == value),
+            IrOperation::Increment { index, .. } => (*index, None, false),
             _ => continue,
         };
+        if !of_value
+            && stored.is_some_and(|written| {
+                ssa.value(written).is_some_and(|written| {
+                    matches!(
+                        &written.operation,
+                        IrOperation::ExceptionFlow {
+                            handler_param: true,
+                            ..
+                        }
+                    )
+                })
+            })
+        {
+            continue;
+        }
         *writes.entry(slot).or_insert(0) += 1;
         if of_value {
             if named.is_some() {
@@ -3191,7 +3215,41 @@ pub(crate) fn synthetic_local_name(
 ) -> Option<String> {
     let is_parameter = slot < super::statement::parameter_slot_end(input);
     let is_named = input.debug_name_for_store(slot, offset).is_some();
-    (!is_parameter && !is_named).then(|| format!("local{slot}"))
+    if is_parameter || is_named {
+        return None;
+    }
+    // One name per lifetime, not one per slot: `javac` hands a finished
+    // local's slot to the next one (JLS 6.4), and the temporaries of a
+    // desugared `for (T x : arr)` share a slot across two loops. The
+    // first is still `local{slot}`; a later one is numbered, from the
+    // same lifetime table the declaration stage reads, so the write that
+    // declares it and every read inside its lifetime spell it the same
+    // way (§9.4, JRX-M4-007 §7.2).
+    let index = input.slot_fragment_index(slot, offset);
+    Some(if index == 0 {
+        format!("local{slot}")
+    } else {
+        format!("local{slot}_{}", index + 1)
+    })
+}
+
+/// The descriptor the debug metadata gives one local slot at one offset.
+///
+/// This is the local counterpart of a field's constant-pool descriptor: the row
+/// states the type the source wrote, which the verification type of the same
+/// slot does not (`byte[]` is `int[]` to the verifier, JVMS 2.3.6, 4.7.13). A
+/// `LocalVariableTypeTable` row is skipped because its text is a generic
+/// signature and not a descriptor, so it parses under a different rule.
+pub(crate) fn local_descriptor(
+    input: &MethodSemanticInput,
+    slot: u16,
+    offset: Option<u32>,
+) -> Option<String> {
+    let offset = offset?;
+    input
+        .debug_name_for(slot, offset)
+        .filter(|fact| !fact.from_type_table)
+        .map(|fact| fact.descriptor.clone())
 }
 
 /// The one local slot every arm of a merge wrote, when there is one (§7.4).
@@ -3269,6 +3327,15 @@ fn boolean_evidence(input: &MethodSemanticInput, ssa: &SsaFunction, value: u32) 
             which: BlockParamSource::Local(index),
             ..
         } => slot_boolean_evidence(input, *index),
+        // `arraylength` is not arithmetic, so the lifting files it with the array
+        // family rather than as an `Algebraic` operation (JVMS 6.5). Its result is
+        // an `int` whatever the array holds - even a `boolean[]`, whose elements
+        // the source reads as `boolean` - so `ifeq` on it is the author writing
+        // `x.length == 0` and never `!x.length` (§8.3).
+        IrOperation::Array {
+            kind: ArrayOpKind::Length,
+            ..
+        } => BooleanEvidence::NotBoolean,
         // A call or a field read used to be reported as lacking evidence, but
         // only the *verification type* collapses `boolean` into `int` (JVMS
         // 2.3.6): the constant pool descriptor keeps `Z` distinct from `I` (JVMS
@@ -3519,6 +3586,47 @@ fn conversion_pair(opcode: u8) -> Option<(PrimitiveType, PrimitiveType)> {
         0x93 => (P::Int, P::Short),
         _ => return None,
     })
+}
+
+/// The numeric family one arithmetic, shift, bitwise or comparison opcode
+/// computes in (§8.2).
+///
+/// Java takes the type of these expressions from their operands (JLS 15.17,
+/// 15.19, 15.22) rather than from the context, so the family the bytecode
+/// names is the family the printed operands have to add up to: what one of
+/// them owes the recovery when the bytecode converted it to get there (§9.4).
+fn numeric_family_of_operation(opcode: u8) -> Option<PrimitiveType> {
+    use PrimitiveType as P;
+    if (0x60..=0x73).contains(&opcode) {
+        // The numeric types run in blocks of four (JVMS 6.5): add, sub, mul,
+        // div, rem, each one int, long, float, double.
+        return Some(match (opcode - 0x60) % 4 {
+            0 => P::Int,
+            1 => P::Long,
+            2 => P::Float,
+            _ => P::Double,
+        });
+    }
+    match opcode {
+        // The shifts and the bit operations pair their types instead of
+        // grouping them: ishl, lshl, ishr, lshr, iushr, lushr, then
+        // iand, land, ior, lor, ixor, lxor (JVMS 6.5) - so the even opcode
+        // of a pair is the `int` form and the odd one the `long` form.
+        opcode if (0x78..=0x83).contains(&opcode) => {
+            Some(if opcode % 2 == 0 { P::Int } else { P::Long })
+        }
+        // lcmp, fcmpl/fcmpg, dcmpl/dcmpg.
+        0x94 => Some(P::Long),
+        0x95 | 0x96 => Some(P::Float),
+        0x97 | 0x98 => Some(P::Double),
+        _ => None,
+    }
+}
+
+/// Whether an opcode shifts, so that only its left operand carries the type
+/// (JLS 15.19: the shift distance is an `int` however the source spelled it).
+fn is_shift_opcode(opcode: u8) -> bool {
+    (0x78..=0x7d).contains(&opcode)
 }
 
 /// Whether an opcode computes a value without any observable effect.
@@ -5131,20 +5239,32 @@ impl<'a> Resolver<'a> {
     /// one and from the lifted result type otherwise (§9.1).
     fn type_of_value(&mut self, value: u32) -> JavaTypeRef {
         let context = self.context;
-        // A field read carries the descriptor the constant pool recorded, and
-        // that descriptor is more precise than anything the type analysis can
-        // give back: the verifier folds boolean/byte/char/short into `int`
-        // (JVMS 2.3.6), so a `[[B` field would otherwise type as `int[][]` and
-        // the source it feeds would refuse to assign (§4.4).
-        let field_descriptor = match self.ssa.value(ValueId(value)).map(|p| &p.operation) {
+        // A field read carries the descriptor the constant pool recorded, and a
+        // local read carries the one the `LocalVariableTable` recorded, and
+        // either is more precise than anything the type analysis can give back:
+        // the verifier folds boolean/byte/char/short into `int` (JVMS 2.3.6), so
+        // a `[[B` field or parameter would otherwise type as `int[][]` and the
+        // source it feeds would refuse to assign (§4.4). A parameter reaches the
+        // recovery as the entry block's own local parameter rather than as a
+        // load, so both spellings of "read this slot" are asked (JRX-M4-007
+        // §6.2). A row sourced from the `LocalVariableTypeTable` holds a generic
+        // signature instead of a descriptor, so it is not this evidence.
+        let recorded = match self.ssa.value(ValueId(value)).map(|p| &p.operation) {
             Some(IrOperation::Field {
                 kind: FieldAccessKind::Get | FieldAccessKind::GetStatic,
                 access,
                 ..
             }) => Some(access.descriptor.clone()),
+            Some(IrOperation::LocalLoad { index }) => {
+                local_descriptor(self.input, *index, self.value_offset(value))
+            }
+            Some(IrOperation::BlockParam {
+                which: BlockParamSource::Local(index),
+                ..
+            }) => local_descriptor(self.input, *index, self.value_offset(value)),
             _ => None,
         };
-        if let Some(descriptor) = field_descriptor
+        if let Some(descriptor) = recorded
             && let Some(reference) = register_descriptor_ref(
                 self.types,
                 context,
@@ -5364,9 +5484,9 @@ impl<'a> Resolver<'a> {
     ///
     /// The arms cannot tell the two apart: `iconst_1` is how both `true` and `1`
     /// reach the stack, because only the verification type collapses `boolean`
-    /// into `int` while the source's own type survives in the debug row (JVMS
-    /// While the source's own type survives in the debug row (JVMS 2.3.6,
-    /// 4.7.13). So the question goes to where the value lands: a `boolean` local
+    /// into `int` (JVMS 2.3.6) while the source's own type survives in the debug
+    /// row (JVMS 4.7.13). So the question goes to where the value lands: a
+    /// `boolean` local
     /// means the source wrote the test and let the JVM materialise it, while
     /// `cond ? 1 : 0` handed to an `int` parameter has no such local and keeps
     /// its ternary (§8.3). Reads of that same local belong to the same lifetime;
@@ -5739,8 +5859,19 @@ impl<'a> Resolver<'a> {
                 ConversionKind::PrimitiveWidening | ConversionKind::NumericPromotion
             ) {
                 // §9.4 row 2: Java does not write an implicit widening,
-                // so the operand expression *is* the result expression.
-                return Plan::alias(ids[0]);
+                // so the operand expression *is* the result expression -
+                // wherever the surrounding expression asks for the wider
+                // type on its own. Where nothing else does, the widening
+                // is the source's own (§9.4 row 1).
+                if !self.widening_is_written(value, to) {
+                    return Plan::alias(ids[0]);
+                }
+                let target = self.primitive_ref(to);
+                return Plan::node(Spec::Cast {
+                    target,
+                    explicit: true,
+                    operand: Child::Ssa(ids[0]),
+                });
             }
             let target = self.primitive_ref(to);
             if kind.requires_explicit_cast() {
@@ -5859,6 +5990,82 @@ impl<'a> Resolver<'a> {
                 ),
                 codes::RCV_EXPR_001,
             ),
+        }
+    }
+
+    /// Whether a widening the bytecode performs is one the source wrote (§9.4).
+    ///
+    /// Java leaves a widening implicit where the surrounding expression asks for
+    /// the wider type on its own: `long total = (long) count + rest` needs no
+    /// cast, because binary numeric promotion widens `count` for the addition the
+    /// moment `rest` shows up as a `long`. Where no operand does, the printed
+    /// expression computes in the narrower type - `double rate = failures /
+    /// total` is a `long` division that assigns zero, source that compiles and
+    /// answers something else. Only an operation whose type Java derives from its
+    /// operands can force the cast; an assignment, an argument and a `return` all
+    /// carry the wider type themselves, so their conversions stay omitted.
+    fn widening_is_written(&self, result: u32, to: PrimitiveType) -> bool {
+        self.def_use.uses_of(ValueId(result)).iter().any(|site| {
+            let Some(user) = self.ssa.value(site.user) else {
+                return false;
+            };
+            let IrOperation::Algebraic { opcode, inputs, .. } = &user.operation else {
+                return false;
+            };
+            let operand = usize::try_from(site.operand).unwrap_or(usize::MAX);
+            // A shift takes its type from the value being shifted; the distance
+            // is an `int` however the source spelled it (JLS 15.19).
+            if is_shift_opcode(*opcode) && operand != 0 {
+                return false;
+            }
+            numeric_family_of_operation(*opcode) == Some(to)
+                && !inputs.iter().enumerate().any(|(index, input)| {
+                    index != operand && self.operand_supplies_family(input.0, to)
+                })
+        })
+    }
+
+    /// Whether the expression one value is printed as already supplies `to`, so
+    /// that a sibling conversion needs no cast of its own (§9.4).
+    ///
+    /// A widening this stage omits leaves no mark in the source, so the walk
+    /// steps over those conversions and asks the value underneath them. Reading
+    /// the conversion at its own type instead would let a pair of `i2d`/`l2d`
+    /// operands each vouch for the other, which is how both disappeared from
+    /// `failures / total`. Anything the walk cannot type supplies nothing.
+    fn operand_supplies_family(&self, value: u32, to: PrimitiveType) -> bool {
+        let Some(producer) = self.ssa.value(ValueId(value)) else {
+            return false;
+        };
+        if let IrOperation::Algebraic { opcode, inputs, .. } = &producer.operation
+            && inputs.len() == 1
+            && conversion_pair(*opcode).is_some_and(|(from, target)| {
+                matches!(
+                    classify_conversion(Some(from), Some(target)),
+                    ConversionKind::PrimitiveWidening | ConversionKind::NumericPromotion
+                )
+            })
+        {
+            return self.operand_supplies_family(inputs[0].0, to);
+        }
+        if let IrOperation::Constant(constant) = &producer.operation {
+            let kind = match constant {
+                IrConstant::Int(_) => PrimitiveType::Int,
+                IrConstant::Long(_) => PrimitiveType::Long,
+                IrConstant::Float(_) => PrimitiveType::Float,
+                IrConstant::Double(_) => PrimitiveType::Double,
+                _ => return false,
+            };
+            return kind == to;
+        }
+        let state = self
+            .input
+            .type_state(value)
+            .map(|state| state.ty.clone())
+            .or_else(|| producer.result_type.clone());
+        match state {
+            Some(state) => primitive_matches_verification(to, &state),
+            None => false,
         }
     }
 
@@ -9251,6 +9458,69 @@ mod tests {
             kinds(&graph)
         );
         assert_eq!(graph.nodes.len(), 1, "{:?}", kinds(&graph));
+    }
+
+    #[test]
+    fn widening_the_operands_owe_is_written() {
+        // `(double) i / l`: nothing brings `double` to the division, so
+        // dropping the conversions would print an `int` division that
+        // assigns zero (§9.4 read with JLS 15.17.1).
+        let graph = graph_of(&[0x1A, 0x87, 0x1F, 0x8A, 0x6F, 0xAF], "(IJ)D");
+        let casts: Vec<&ExpressionNode> = graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.expression_kind, JavaExpressionKind::Cast { .. }))
+            .collect();
+        assert_eq!(
+            casts.len(),
+            2,
+            "both operands need their cast: {:?}",
+            kinds(&graph)
+        );
+        assert!(
+            casts.iter().all(|node| matches!(
+                node.expression_kind,
+                JavaExpressionKind::Cast { explicit: true, .. }
+            )),
+            "a cast Java has to write is explicit: {:?}",
+            kinds(&graph)
+        );
+    }
+
+    #[test]
+    fn widening_a_promoted_operand_stays_unwritten() {
+        // `(long) i + l` is `i + l`: the sibling already supplies `long`, so
+        // binary numeric promotion performs the widening for us (§9.4 row 2).
+        let graph = graph_of(&[0x1A, 0x85, 0x1F, 0x61, 0xAD], "(IJ)J");
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|node| !matches!(node.expression_kind, JavaExpressionKind::Cast { .. })),
+            "{:?}",
+            kinds(&graph)
+        );
+    }
+
+    #[test]
+    fn widening_the_shifted_value_carries_is_written() {
+        // `(long) i << 3` (lshl, 0x79): the shift distance is an `int` however
+        // the source spelled it, so only the left operand can bring `long`
+        // (JLS 15.19). Printing `i << 3` shifts in `int` and overflows.
+        let graph = graph_of(&[0x1A, 0x85, 0x08, 0x79, 0xAD], "(I)J");
+        let cast = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.expression_kind, JavaExpressionKind::Cast { .. }))
+            .unwrap_or_else(|| panic!("the shifted value keeps its cast: {:?}", kinds(&graph)));
+        assert!(
+            matches!(
+                cast.expression_kind,
+                JavaExpressionKind::Cast { explicit: true, .. }
+            ),
+            "{:?}",
+            kinds(&graph)
+        );
     }
 
     #[test]

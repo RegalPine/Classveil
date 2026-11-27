@@ -2163,6 +2163,7 @@ fn build_method(
                 &body_index(model, &body.method_id),
             );
             hoist_escapes(builder, node);
+            fold_array_seeds(builder, node);
             node
         })
     });
@@ -2608,10 +2609,58 @@ fn build_statement(
                 .first()
                 .map(|child| build_statement(builder, child, method_id, index))
                 .unwrap_or_else(|| builder.unknown_stmt("try body"));
+            // 每一个后续 child 是一个 handler 块。handler 的第一条语句把
+            // 异常值存进它的参数，而 Java 把这个声明写在 `catch` 头上而非体内：
+            // 该语句因此变成 `(Type name)`，其余留在 body（JRX-M4-006 §9.2，
+            // 名字由 M4-007 §7 定）。
+            let mut catches = Vec::new();
+            for child in statement.children.iter().skip(1) {
+                let Some(handler) = index.statements.get(child) else {
+                    continue;
+                };
+                if !matches!(handler.statement_kind, JavaStatementKind::Block) {
+                    continue;
+                }
+                let statements = handler.children.clone();
+                let Some(head) = statements.first().and_then(|id| index.statements.get(id)) else {
+                    continue;
+                };
+                if !matches!(head.statement_kind, JavaStatementKind::VariableDeclaration) {
+                    continue;
+                }
+                let Some(parameter) = head
+                    .declared
+                    .first()
+                    .and_then(|var| index.variables.get(var))
+                else {
+                    continue;
+                };
+                let catch_type = build_type_ref(builder, &parameter.variable_type);
+                let parameter_name = parameter.name.clone();
+                let children = statements[1..]
+                    .iter()
+                    .map(|id| build_statement(builder, id, method_id, index))
+                    .collect();
+                let handler_body = builder.push(
+                    AstNodeKind::Block(children),
+                    status_from_node(handler.status),
+                    AstProvenance::from_statement(handler, method_id),
+                );
+                let clause = builder.push(
+                    AstNodeKind::Catch(CatchPayload {
+                        catch_type,
+                        parameter_name,
+                        body: handler_body,
+                    }),
+                    status_from_node(handler.status),
+                    AstProvenance::from_statement(handler, method_id),
+                );
+                catches.push(clause);
+            }
             AstNodeKind::Try(TryPayload {
                 resources: Vec::new(),
                 body,
-                catches: Vec::new(),
+                catches,
                 finally: None,
             })
         }
@@ -3037,6 +3086,294 @@ fn replace_kind(builder: &mut Builder, node: AstNodeId, kind: AstNodeKind) {
     {
         at.kind = kind;
     }
+}
+
+/// A declaration that opens an array the source filled with a literal.
+struct Seed {
+    /// The local the creation is stored into.
+    name: String,
+    /// The constant length the creation states.
+    size: usize,
+    /// The creation node, whose element type the folded literal reuses.
+    creation: AstNodeId,
+    /// The declared type, carried over untouched.
+    declared_type: AstNodeId,
+}
+
+/// Reads javac's array-initializer desugaring back into the element list the
+/// source wrote.
+///
+/// `new Object[] {metadata, copied}` compiles to an allocation, one
+/// `dup`/`iconst_k`/`aastore` triple per element, and only then the `astore` that
+/// binds the reference (JVMS 6.5, JLS 10.6). A scope opens at the store (§9 of
+/// JRX-M4-004), so the walk published
+///
+/// ```java
+/// replay[0] = metadata;
+/// replay[1] = copied;
+/// Object[] replay = new Object[2];
+/// ```
+///
+/// where the two writes name an array no statement has declared yet - a
+/// `cannot find symbol` rather than a fidelity loss. The triples are the
+/// initializer, so they move into the creation and the statements go away.
+///
+/// Only that spelling folds: a one-dimension creation of a constant size, a
+/// contiguous run of `name[k] = v;` stores sitting directly above the declaration
+/// and covering every index `0..size` in order, and the name mentioned nowhere
+/// above the run. A compound assignment, a computed index, a value that reads the
+/// array itself, or a creation bigger than its seeds leaves the level alone.
+fn fold_array_seeds(builder: &mut Builder, node: AstNodeId) {
+    let mut visited: BTreeSet<AstNodeId> = BTreeSet::new();
+    fold_scope(builder, node, &mut visited);
+}
+
+/// Folds one statement level, then everything it nests.
+fn fold_scope(builder: &mut Builder, node: AstNodeId, visited: &mut BTreeSet<AstNodeId>) {
+    if !visited.insert(node) {
+        return;
+    }
+    let members = level_members(builder, node);
+    let mut current = members.clone();
+    if let Some(children) = members {
+        let folded = fold_level(builder, &children);
+        if folded != children {
+            rewrite_level(builder, node, &folded);
+            current = Some(folded);
+        }
+    }
+    for child in current.unwrap_or_default() {
+        fold_scope(builder, child, visited);
+    }
+    // A loop body, an `if` arm or a switch case is not a member of the level it
+    // belongs to, so the nesting has to be walked on its own.
+    let scopes = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+        .map(|slot| nested_scopes(builder, &slot.kind))
+        .unwrap_or_default();
+    for scope in scopes {
+        fold_scope(builder, scope, visited);
+    }
+}
+
+/// The direct statements of one foldable level.
+fn level_members(builder: &Builder, node: AstNodeId) -> Option<Vec<AstNodeId>> {
+    let at = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))?;
+    match &at.kind {
+        AstNodeKind::Block(children) => Some(children.clone()),
+        AstNodeKind::SwitchCase { body, .. } => Some(body.clone()),
+        _ => None,
+    }
+}
+
+/// Writes a folded level back, keeping whichever statement list it came from.
+fn rewrite_level(builder: &mut Builder, node: AstNodeId, children: &[AstNodeId]) {
+    let kind = usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
+        .and_then(|slot| match &slot.kind {
+            AstNodeKind::Block(_) => Some(AstNodeKind::Block(children.to_vec())),
+            AstNodeKind::SwitchCase {
+                labels,
+                falls_through,
+                ..
+            } => Some(AstNodeKind::SwitchCase {
+                labels: labels.clone(),
+                body: children.to_vec(),
+                falls_through: *falls_through,
+            }),
+            _ => None,
+        });
+    if let Some(kind) = kind {
+        replace_kind(builder, node, kind);
+    }
+}
+
+/// Walks one level, absorbing the seed stores a declaration below them takes
+/// over. Decisions are taken against the list as it has been written so far, so
+/// a fold cannot confuse what the level still has to judge.
+fn fold_level(builder: &mut Builder, children: &[AstNodeId]) -> Vec<AstNodeId> {
+    let mut out: Vec<AstNodeId> = Vec::with_capacity(children.len());
+    for child in children {
+        let seed = node_slot(builder, *child).and_then(|slot| seed_of(builder, slot));
+        let values = seed
+            .as_ref()
+            .and_then(|seed| seed_elements(builder, &out, seed));
+        match (seed, values) {
+            (Some(seed), Some(values)) => {
+                out.truncate(out.len() - seed.size);
+                fold_seed(builder, *child, &seed, values);
+                out.push(*child);
+            }
+            _ => out.push(*child),
+        }
+    }
+    out
+}
+
+/// Gives one declaration the element list its seeds spelled out and drops the
+/// statements that were writing it.
+fn fold_seed(builder: &mut Builder, node: AstNodeId, seed: &Seed, values: Vec<AstNodeId>) {
+    let planned = node_slot(builder, seed.creation).and_then(|slot| match &slot.kind {
+        AstNodeKind::NewArray { element, .. } => {
+            Some((*element, slot.header.status, slot.header.provenance.clone()))
+        }
+        _ => None,
+    });
+    let Some((element, status, provenance)) = planned else {
+        return;
+    };
+    // `new T[] { a, b }` states its length through the elements, so the size the
+    // creation carried is dropped and one trailing `[]` takes its place.
+    let folded = builder.push(
+        AstNodeKind::NewArray {
+            element,
+            dimensions: Vec::new(),
+            empty_dimensions: 1,
+            initializer: values,
+        },
+        status,
+        provenance,
+    );
+    replace_kind(
+        builder,
+        node,
+        AstNodeKind::LocalVariableDeclaration(LocalVariablePayload {
+            declared_type: seed.declared_type,
+            declarators: vec![VariableDeclarator {
+                name: seed.name.clone(),
+                initializer: Some(folded),
+            }],
+        }),
+    );
+}
+
+/// The element list one declaration absorbs, with the seeds it needs.
+fn seed_elements(builder: &mut Builder, out: &[AstNodeId], seed: &Seed) -> Option<Vec<AstNodeId>> {
+    let start = out.len().checked_sub(seed.size)?;
+    let mut values = Vec::with_capacity(seed.size);
+    for (index, statement) in out[start..].iter().enumerate() {
+        values.push(seed_store(builder, *statement, &seed.name, index)?);
+    }
+    // Above the first seed the array does not exist yet, so a name met there is
+    // another local sharing the slot rather than this seed's array.
+    if out[..start]
+        .iter()
+        .any(|earlier| mentions(builder, *earlier, &seed.name))
+    {
+        return None;
+    }
+    Some(values)
+}
+
+/// A declaration opening a sized array creation, ready to absorb its seeds.
+fn seed_of(builder: &Builder, slot: &AstNode) -> Option<Seed> {
+    let AstNodeKind::LocalVariableDeclaration(local) = &slot.kind else {
+        return None;
+    };
+    let [declarator] = local.declarators.as_slice() else {
+        return None;
+    };
+    if declarator.name == UNNAMED_LOCAL {
+        return None;
+    }
+    let initializer = declarator.initializer?;
+    let created = node_slot(builder, initializer)?;
+    let AstNodeKind::NewArray {
+        dimensions,
+        empty_dimensions,
+        initializer: elements,
+        ..
+    } = &created.kind
+    else {
+        return None;
+    };
+    if !elements.is_empty() || *empty_dimensions != 0 || dimensions.len() != 1 {
+        return None;
+    }
+    let size = literal_index(builder, *dimensions.first()?)?;
+    Some(Seed {
+        name: declarator.name.clone(),
+        size,
+        creation: initializer,
+        declared_type: local.declared_type,
+    })
+}
+
+/// The value one `name[index] = value;` seed writes, if the statement is that
+/// exact store.
+fn seed_store(builder: &Builder, node: AstNodeId, name: &str, index: usize) -> Option<AstNodeId> {
+    let statement = node_slot(builder, node)?;
+    let AstNodeKind::ExpressionStatement(expression) = &statement.kind else {
+        return None;
+    };
+    let assignment = node_slot(builder, *expression)?;
+    let AstNodeKind::Assignment {
+        target,
+        operator,
+        value,
+    } = &assignment.kind
+    else {
+        return None;
+    };
+    if operator != "=" {
+        return None;
+    }
+    let access = node_slot(builder, *target)?;
+    let AstNodeKind::ArrayAccess { array, index: at } = &access.kind else {
+        return None;
+    };
+    let base = node_slot(builder, *array)?;
+    let AstNodeKind::Name(payload) = &base.kind else {
+        return None;
+    };
+    if payload.name != name || literal_index(builder, *at)? != index {
+        return None;
+    }
+    // A seed that reads the array it is filling is not a literal element.
+    if mentions(builder, *value, name) {
+        return None;
+    }
+    Some(*value)
+}
+
+/// The number one integer literal states.
+fn literal_index(builder: &Builder, node: AstNodeId) -> Option<usize> {
+    let AstNodeKind::Literal(literal) = &node_slot(builder, node)?.kind else {
+        return None;
+    };
+    literal.text.parse().ok()
+}
+
+/// Whether `name` is spelled anywhere under `root`.
+fn mentions(builder: &Builder, root: AstNodeId, name: &str) -> bool {
+    let mut stack = vec![root];
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.0) {
+            continue;
+        }
+        let Some(at) = node_slot(builder, id) else {
+            continue;
+        };
+        if let AstNodeKind::Name(payload) = &at.kind
+            && payload.name == name
+        {
+            return true;
+        }
+        stack.extend(referenced_children(&at.kind));
+    }
+    false
+}
+
+/// The arena slot behind one id.
+fn node_slot(builder: &Builder, node: AstNodeId) -> Option<&AstNode> {
+    usize::try_from(node.0)
+        .ok()
+        .and_then(|at| builder.nodes.get(at))
 }
 
 /// Grafts a synthetic `lambda$*` method body as an [`AstNodeKind::Lambda`] node.

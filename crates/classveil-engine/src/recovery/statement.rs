@@ -57,8 +57,8 @@ use crate::analysis::dominance::{DominatorTree, PostDominatorTree, compute_post_
 use crate::classfile::descriptor::{BaseType, FieldType, ReturnType, parse_method_descriptor};
 
 use super::adapter::{
-    ArrayOpKind, BasicBlockId, DefUseInfo, FieldAccessKind, IrOperation, IrTerminator, Lifted,
-    MethodIR, MethodSemanticInput, SsaBlock, SsaFunction, ValueId,
+    ArrayOpKind, BasicBlockId, BlockParamSource, DefUseInfo, FieldAccessKind, IrOperation,
+    IrTerminator, Lifted, MethodIR, MethodSemanticInput, SsaBlock, SsaFunction, ValueId,
 };
 use super::expression::{
     ExpressionGraph, ExpressionNode, ExpressionRecoveryStatus, InliningDecision,
@@ -912,6 +912,10 @@ struct SlotFacts {
     /// slot: the write that declares something is the first write of the
     /// lifetime a store sits in, not the first write of the slot (§9.3).
     stores: BTreeMap<u16, Vec<(u32, BasicBlockId, u32)>>,
+    /// Every read of the slot in offset order: (offset, block). A read is what
+    /// a declaration has to stay above, and it is recorded per slot because the
+    /// value a store writes can serve several lifetimes at once (§9.3).
+    reads: BTreeMap<u16, Vec<(u32, BasicBlockId)>>,
     /// SSA values a real local store writes. Such a value already has a
     /// variable binding (the assignment names it), so §9.6 must not also mint a
     /// synthetic temporary for it — that duplicates the expression under an
@@ -1665,6 +1669,26 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
                         .or_default()
                         .push((offset, block.id, current.0));
                 }
+                IrOperation::LocalLoad { index } => {
+                    facts
+                        .reads
+                        .entry(*index)
+                        .or_default()
+                        .push((producer.source.bytecode_offset, block.id));
+                }
+                // The entry block's local parameter is the method reading an
+                // argument, and a later block's is a slot whose value arrives
+                // from several arms; either way the block touches the slot.
+                IrOperation::BlockParam {
+                    which: BlockParamSource::Local(index),
+                    ..
+                } => {
+                    facts
+                        .reads
+                        .entry(*index)
+                        .or_default()
+                        .push((producer.source.bytecode_offset, block.id));
+                }
                 _ => {}
             }
         }
@@ -1673,6 +1697,9 @@ fn scan_slots(ir: &MethodIR, ssa: &SsaFunction) -> SlotFacts {
     // the "first store of a lifetime" query independent of it.
     for stores in facts.stores.values_mut() {
         stores.sort_by_key(|(offset, block, _)| (*offset, block.0));
+    }
+    for reads in facts.reads.values_mut() {
+        reads.sort_by_key(|(offset, block)| (*offset, block.0));
     }
     facts
 }
@@ -2438,13 +2465,31 @@ impl StatementRun<'_> {
         else {
             return DeclarationPlan::NotADeclaration;
         };
-        if first_offset != site.bytecode_offset || first_block != site.block {
-            // Not the first write of the lifetime: this is an assignment
-            // inside an already declared variable's scope (§9.4).
+        let changed_hands = first_offset != site.bytecode_offset || first_block != site.block;
+        if changed_hands
+            && !self
+                .request_input
+                .starts_slot_fragment(slot, site.bytecode_offset)
+        {
+            // Not the first write of the lifetime: an assignment inside a
+            // variable the slot already carries (§9.4). A write that opens a
+            // new lifetime does declare, and the adapter's lifetime table says
+            // which writes do - naming and declaring read the same table, so
+            // the declaration and every read of the slot inside it agree on the
+            // name (§8.10).
             return DeclarationPlan::NotADeclaration;
         }
+        // A slot that changed hands carries a different variable from here on,
+        // so the two questions below - is the stored value a merge, and does
+        // this write dominate the uses of what it stores - belong to this write
+        // and not to the one that opened the slot (§9.3).
+        let definition = match (changed_hands, self.stored_value_at(slot, site)) {
+            (true, Some(value)) => value,
+            (true, None) => return DeclarationPlan::NotADeclaration,
+            (false, _) => first_value,
+        };
         let merged = matches!(
-            self.ssa.value(ValueId(first_value)).map(|p| &p.operation),
+            self.ssa.value(ValueId(definition)).map(|p| &p.operation),
             Some(IrOperation::Phi { .. })
         );
         if merged {
@@ -2467,13 +2512,18 @@ impl StatementRun<'_> {
                     .to_string(),
             };
         };
-        // The unit the dominance question belongs to is the value, not the
-        // slot: javac hands a slot to the next local as soon as this one's
-        // scope ends (JLS 6.4), so a later lifetime's accesses sit in blocks
-        // this write was never expected to dominate, and the slot reading made
-        // every reused slot look like an escaping variable. Def-use already
-        // knows which accesses this definition owns (§9.3).
-        let accesses = self.value_access_blocks(first_value, site.block, &dominance.dominators);
+        // The unit the dominance question belongs to is the variable, not the
+        // slot and not the value it was initialised from. For the first
+        // lifetime of a slot the two coincide, and the definition's own uses are
+        // the accesses (JLS 6.4). Where the slot changed hands they do not: the
+        // stored value can be a source variable this lifetime merely copies, so
+        // the accesses are the ones the slot sees before it is handed on again
+        // (§9.3).
+        let accesses = if changed_hands {
+            self.lifetime_access_blocks(slot, site.bytecode_offset)
+        } else {
+            self.value_access_blocks(definition, site.block, &dominance.dominators)
+        };
         let dominates = accesses
             .iter()
             .all(|access| dominance.dominators.dominates(site.block, *access));
@@ -2487,7 +2537,14 @@ impl StatementRun<'_> {
         }
         DeclarationPlan::WithStatement {
             evidence: DeclarationEvidence::FirstWriteInMethod,
-            placement: self.placement_for(slot, bound),
+            placement: self.placement_for(
+                slot,
+                if changed_hands {
+                    bound.max(site.bytecode_offset)
+                } else {
+                    bound
+                },
+            ),
             variable: self.variable_id(slot, site.bytecode_offset),
             value,
         }
@@ -2576,6 +2633,65 @@ impl StatementRun<'_> {
                 .any(|(from, arm)| *arm != value && !dominators.dominates(*from, site)),
             _ => true,
         }
+    }
+
+    /// Where the lifetime opened at `from` gives the slot to the next variable.
+    ///
+    /// Two events end a lifetime: the adapter's table handing the slot to the
+    /// next anonymous local, and a `LocalVariableTable` row beginning, since the
+    /// write before that row belongs to a variable the metadata names (§9.3,
+    /// JLS 6.4).
+    fn lifetime_end(&self, slot: u16, from: u32) -> u32 {
+        if !self.options.preserve_debug_variables || !self.has_debug_metadata {
+            return u32::MAX;
+        }
+        let fragment = self
+            .request_input
+            .slot_fragment_starts(slot)
+            .iter()
+            .copied()
+            .find(|start| *start > from);
+        let named = self
+            .request_input
+            .debug_variables
+            .iter()
+            .filter(|fact| fact.slot == slot)
+            .map(|fact| fact.start_offset)
+            .filter(|start| *start > from)
+            .min();
+        fragment.into_iter().chain(named).min().unwrap_or(u32::MAX)
+    }
+
+    /// The blocks that touch `slot` inside the lifetime opening at `from`.
+    ///
+    /// This is the access set §9.3 asks about: the variable a write declares is
+    /// the one the slot holds between this write and the next hand-over, so
+    /// neither a later lifetime's reads nor the reads of the value stored belong
+    /// to it. The value in particular can be a source variable several
+    /// lifetimes copy - a parameter read by two loops' array temporaries - and
+    /// its uses then name blocks this write was never expected to dominate,
+    /// which suppressed the declaration and left the store a bare assignment to
+    /// an undeclared name.
+    fn lifetime_access_blocks(&self, slot: u16, from: u32) -> BTreeSet<BasicBlockId> {
+        let end = self.lifetime_end(slot, from);
+        let inside = |offset: &u32| *offset >= from && *offset < end;
+        self.facts
+            .stores
+            .get(&slot)
+            .into_iter()
+            .flat_map(|stores| stores.iter())
+            .filter(|(offset, _, _)| inside(offset))
+            .map(|(_, block, _)| *block)
+            .chain(
+                self.facts
+                    .reads
+                    .get(&slot)
+                    .into_iter()
+                    .flat_map(|reads| reads.iter())
+                    .filter(|(offset, _)| inside(offset))
+                    .map(|(_, block)| *block),
+            )
+            .collect()
     }
 
     /// Where the lifetime containing `offset` begins, for the structural

@@ -24,7 +24,10 @@ use super::control_flow::{
     StructuredControlFlow, StructuredRegion, SwitchLabel, TransferResolutionKind,
     recover_control_flow,
 };
-use super::exception::{ExceptionRecoveryRequest, recover_exceptions};
+use super::exception::{
+    ExceptionRecoveryRequest, JavaExceptionStructure, JavaExceptionStructureKind,
+    recover_exceptions,
+};
 use super::expression::{ExpressionRecoveryRequest, recover_expressions};
 use super::generator::{
     SourceGenerationOptions, SourceGenerationRequest, SourceGenerationResult,
@@ -33,10 +36,11 @@ use super::generator::{
 use super::limits::CancellationToken;
 use super::model::{
     ControlTransferKind, JavaClassKind, JavaControlId, JavaControlKind, JavaControlSemantic,
-    JavaControlTransfer, JavaExpressionId, JavaMethodBodySemantic, JavaMethodId, JavaModifier,
-    JavaScopeSemantic, JavaSemanticModel, JavaStatementId, JavaStatementKind,
-    JavaStatementSemantic, JavaTypeTable, JavaVariableKind, JavaVariableSemantic,
-    SemanticNodeStatus, SemanticOrigin, Visibility,
+    JavaControlTransfer, JavaExpressionId, JavaExpressionKind, JavaExpressionSemantic,
+    JavaMethodBodySemantic, JavaMethodId, JavaModifier, JavaOperator, JavaScopeSemantic,
+    JavaSemanticModel, JavaStatementId, JavaStatementKind, JavaStatementSemantic, JavaTypeRef,
+    JavaTypeTable, JavaVariableKind, JavaVariableSemantic, SemanticNodeStatus, SemanticOrigin,
+    Visibility,
 };
 use super::quality::{
     EvaluationScope, EvaluationTarget, QualityAssessmentRequest, QualityAssessmentResult,
@@ -840,7 +844,7 @@ pub fn recover_method(
     let variable_diagnostics = variables.diagnostics.clone();
 
     // Expressions recovered by the SSA pass feed the expression pool.
-    let expressions: Vec<super::model::JavaExpressionSemantic> = graph
+    let mut expressions: Vec<super::model::JavaExpressionSemantic> = graph
         .nodes
         .iter()
         .map(|node| node.to_model_expression())
@@ -858,13 +862,17 @@ pub fn recover_method(
                 .iter()
                 .map(|region| (region.region_id.clone(), region))
                 .collect();
-            Some(materialize_region(
+            let mut minted = Vec::new();
+            let root = materialize_region(
                 &forest,
                 &structured.root,
                 &graph.folded_branches,
                 &mut dropped,
                 &mut structural,
-            ))
+                &mut minted,
+            );
+            expressions.extend(minted);
+            Some(root)
         }
         None => statements.body.as_ref().map(|block| {
             let id = JavaStatementId::from(format!("stmt-region:{}:body", method_id.as_str()));
@@ -879,6 +887,14 @@ pub fn recover_method(
             id
         }),
     };
+
+    // JRX-M4-006 恢复了 try/catch 的语句 id 集合，但 M4-005 只按正常边结构化
+    // (§5.1)，所以这些 id 从来没被翻译回源码：受保护语句平铺在主序列里，
+    // handler 块根没有正常前驱、干脆不出现在输出中。这里把两段语句各自收成
+    // 块，配成 `try` / `catch`（M4-011 §5.1）。
+    if let Some(exception) = exception.result.as_ref() {
+        project_try_catch(&exception.structures, &mut structural);
+    }
 
     let mut all_statements = statements.statements.clone();
     if let Some(structured) = &structure {
@@ -1327,6 +1343,7 @@ fn ordered_items(
     folded: &BTreeSet<u32>,
     dropped: &mut BTreeSet<String>,
     out: &mut Vec<JavaStatementSemantic>,
+    exprs: &mut Vec<JavaExpressionSemantic>,
 ) -> Vec<JavaStatementId> {
     let mut keyed: Vec<(u64, usize, JavaStatementId)> = Vec::new();
     for (index, statement) in region.statements.iter().enumerate() {
@@ -1345,7 +1362,7 @@ fn ordered_items(
             collect_subtree(forest, child, MAX_REGION_DEPTH, dropped);
             continue;
         }
-        let id = materialize_region(forest, child, folded, dropped, out);
+        let id = materialize_region(forest, child, folded, dropped, out, exprs);
         keyed.push((id_bytecode_offset(child.as_str()), base + index, id));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1428,12 +1445,15 @@ fn carries_nothing(
 }
 
 /// Recursively turns one region (and its subtree) into a structural statement.
+/// `exprs` collects the guard nodes this pass mints (§8.6 inversion);
+/// the caller appends them to the expression arena.
 fn materialize_region(
     forest: &BTreeMap<RegionId, &StructuredRegion>,
     region_id: &RegionId,
     folded: &BTreeSet<u32>,
     dropped: &mut BTreeSet<String>,
     out: &mut Vec<JavaStatementSemantic>,
+    exprs: &mut Vec<JavaExpressionSemantic>,
 ) -> JavaStatementId {
     let Some(region) = forest.get(region_id) else {
         return JavaStatementId::from(format!("stmt-region-missing:{region_id}"));
@@ -1442,7 +1462,7 @@ fn materialize_region(
     // `ordered_items` run first would publish each arm region a second time.
     let mut items = Vec::new();
     if !matches!(region.kind, RegionKind::Switch) {
-        items = ordered_items(forest, region, folded, dropped, out);
+        items = ordered_items(forest, region, folded, dropped, out, exprs);
     }
     let items = items;
     let status = region_node_status(region.status);
@@ -1467,6 +1487,28 @@ fn materialize_region(
         }
         RegionKind::Conditional => {
             let body = block_body(&items, region_id, status, out);
+            // §8.6 消费点：唯一臂落在 branch target 侧，而守卫节点按 §8.3 惯例
+            // 是 fall-through 读法——包一层 `!`，臂才取该取的条件。
+            let condition = match (condition.as_slice(), region.condition.as_ref()) {
+                ([node], Some(ControlCondition::Simple { negated: true, .. })) => {
+                    let not_id = JavaExpressionId::from(format!("expr-not:{}", region_id.as_str()));
+                    let mut not_node = JavaExpressionSemantic::new(
+                        not_id.clone(),
+                        JavaExpressionKind::Unary {
+                            operator: JavaOperator::LogicalNot,
+                        },
+                        JavaTypeRef::unknown(),
+                        vec![node.clone()],
+                        SemanticOrigin::from_analysis(Vec::new()),
+                        status,
+                    );
+                    not_node.properties.has_side_effect = Some(false);
+                    not_node.properties.may_throw = Some(false);
+                    exprs.push(not_node);
+                    vec![not_id]
+                }
+                _ => condition,
+            };
             push_statement(
                 id,
                 JavaStatementKind::If { has_else: false },
@@ -1492,7 +1534,7 @@ fn materialize_region(
             // with the default arm last (§10.4).
             let Some(switch) = region.switch_region.as_ref() else {
                 // No jump table to walk: the arms are published in region order.
-                let items = ordered_items(forest, region, folded, dropped, out);
+                let items = ordered_items(forest, region, folded, dropped, out, exprs);
                 return push_statement(
                     id,
                     JavaStatementKind::Switch {
@@ -1532,7 +1574,9 @@ fn materialize_region(
                             collect_subtree(forest, child, MAX_REGION_DEPTH, dropped);
                             None
                         } else {
-                            Some(materialize_region(forest, child, folded, dropped, out))
+                            Some(materialize_region(
+                                forest, child, folded, dropped, out, exprs,
+                            ))
                         }
                     });
                 let body = match body {
@@ -1589,6 +1633,193 @@ fn materialize_region(
         | RegionKind::Unknown => {
             push_statement(id, JavaStatementKind::Block, items, Vec::new(), status, out)
         }
+    }
+}
+
+/// `id` 的子树是否整体由 try 体承接（§16.1）：叶子必须是 `want` 中的语句，
+/// region 节点带着自己的子树递归判定；悬空引用或空块返回 false，宁可不
+/// 投影也不虚构。同一条语句在子树里重复出现时不要求 `want` 含两份，
+/// 但 arena 里 statement id 唯一、不会重复挂树。
+fn subtree_within(
+    id: &JavaStatementId,
+    want: &BTreeSet<String>,
+    out: &[JavaStatementSemantic],
+) -> bool {
+    if want.contains(id.as_str()) {
+        return true;
+    }
+    match out
+        .iter()
+        .find(|node| node.statement_id.as_str() == id.as_str())
+    {
+        Some(node) => {
+            !node.children.is_empty()
+                && node
+                    .children
+                    .iter()
+                    .all(|child| subtree_within(child, want, out))
+        }
+        None => false,
+    }
+}
+
+/// 收集 `id` 子树里落在 `want` 中的 try 体叶语句，供认领前的全覆盖比对。
+fn collect_within(
+    id: &JavaStatementId,
+    want: &BTreeSet<String>,
+    out: &[JavaStatementSemantic],
+    acc: &mut BTreeSet<String>,
+) {
+    if want.contains(id.as_str()) {
+        acc.insert(id.as_str().to_string());
+        return;
+    }
+    if let Some(node) = out.iter().find(|n| n.statement_id.as_str() == id.as_str()) {
+        for child in &node.children {
+            collect_within(child, want, out, acc);
+        }
+    }
+}
+
+/// 把 M4-006 的异常结构投影回语句树（JRX-M4-011 §5.1）。
+///
+/// 只处理已恢复完整的单 catch 形状：finally、multi-catch、资源清理的边界
+/// §9 尚未证明，宁可保留半平铺的输出也不虚构结构（ADR-053）。
+///
+/// javac 会把一个源码级 try 因控制流拆成连续的同 handler 表项（getConfig 的
+/// 97-147/148-405/406-422 都跳 @423），所以先按 handler 归组、把各段 try 体
+/// 按表序并成一次投影；匹配不再要求同父连续段——region 节点子树整体属于
+/// try 体时（if 的一臂、嵌套块）可以整棵被区间收编。
+fn project_try_catch(structures: &[JavaExceptionStructure], out: &mut Vec<JavaStatementSemantic>) {
+    let mut groups: BTreeMap<&str, Vec<&JavaExceptionStructure>> = BTreeMap::new();
+    for structure in structures {
+        let JavaExceptionStructureKind::TryCatch = structure.kind else {
+            continue;
+        };
+        let [catch] = structure.catches.as_slice() else {
+            continue;
+        };
+        if catch.catch_types.len() != 1 || catch.body.is_empty() || structure.try_body.is_empty() {
+            continue;
+        }
+        groups
+            .entry(catch.handler_id.as_str())
+            .or_default()
+            .push(structure);
+    }
+    let mut plans: Vec<TryProjection> = Vec::new();
+    for (_handler, members) in groups {
+        let mut members = members;
+        members.sort_by_key(|member| member.catches[0].table_order);
+        let head = members[0];
+        let want: BTreeSet<String> = members
+            .iter()
+            .flat_map(|member| member.try_body.iter())
+            .map(|id| id.as_str().to_string())
+            .collect();
+        let catch_body = members
+            .iter()
+            .map(|member| &member.catches[0].body)
+            .max_by_key(|body| body.len())
+            .cloned()
+            .unwrap_or_default();
+        plans.push(TryProjection {
+            identity: head.structure_id.as_str().to_string(),
+            provenance: head.provenance.clone(),
+            status: head.status,
+            want,
+            catch_body,
+        });
+    }
+    // 小体先投：真嵌套（内层 try 在外层 try 体内）时，内层投影后的 try 节点
+    // 子树仍全部由外层 want 覆盖，外层能把整棵收进自己的区间。
+    plans.sort_by_key(|plan| plan.want.len());
+    for plan in plans {
+        let Some((parent, start, stop)) = plan.find(out) else {
+            continue;
+        };
+        plan.commit(out, parent, start, stop);
+    }
+}
+
+/// 一次 try/catch 投影的输入：并段后的 try 体集合与共用 catch 体。
+struct TryProjection {
+    identity: String,
+    provenance: SemanticOrigin,
+    status: SemanticNodeStatus,
+    want: BTreeSet<String>,
+    catch_body: Vec<JavaStatementId>,
+}
+
+impl TryProjection {
+    /// 在 `out` 里找能整体承接 try 体的父节点：首个与末个可用 child 之间的
+    /// 区间必须全部可用（直接命中或子树整体属于 try 体），且 try 体的每条
+    /// 语句都被该区间承接；否则语句散在多个父节点，不能虚拼成一个 try。
+    fn find(&self, out: &[JavaStatementSemantic]) -> Option<(usize, usize, usize)> {
+        out.iter()
+            .enumerate()
+            .find_map(|(parent, node)| self.find_in(parent, node, out))
+    }
+
+    fn find_in(
+        &self,
+        parent: usize,
+        node: &JavaStatementSemantic,
+        out: &[JavaStatementSemantic],
+    ) -> Option<(usize, usize, usize)> {
+        let covers: Vec<bool> = node
+            .children
+            .iter()
+            .map(|id| subtree_within(id, &self.want, out))
+            .collect();
+        let start = covers.iter().position(|covered| *covered)?;
+        let stop = covers.iter().rposition(|covered| *covered)? + 1;
+        if !covers[start..stop].iter().all(|covered| *covered) {
+            return None;
+        }
+        let mut acc: BTreeSet<String> = BTreeSet::new();
+        for id in &node.children[start..stop] {
+            collect_within(id, &self.want, out, &mut acc);
+        }
+        (acc.len() == self.want.len()).then_some((parent, start, stop))
+    }
+
+    /// 把区间原样搬进新建的 try 体块，handler 语句接上 catch 体，原位替换。
+    fn commit(
+        self,
+        out: &mut Vec<JavaStatementSemantic>,
+        parent: usize,
+        start: usize,
+        stop: usize,
+    ) {
+        let span = out[parent].children[start..stop].to_vec();
+        let identity = self.identity;
+        let body_id = JavaStatementId::from(format!("stmt-try-body:{identity}"));
+        let mut body = JavaStatementSemantic::new(
+            body_id.clone(),
+            JavaStatementKind::Block,
+            self.provenance.clone(),
+            self.status,
+        );
+        body.children = span;
+        let handler_id = JavaStatementId::from(format!("stmt-catch-body:{identity}"));
+        let mut handler = JavaStatementSemantic::new(
+            handler_id.clone(),
+            JavaStatementKind::Block,
+            self.provenance.clone(),
+            self.status,
+        );
+        handler.children = self.catch_body;
+        let try_id = JavaStatementId::from(format!("stmt-try:{identity}"));
+        let mut try_statement = JavaStatementSemantic::new(
+            try_id.clone(),
+            JavaStatementKind::Try,
+            self.provenance,
+            self.status,
+        );
+        try_statement.children = vec![body_id, handler_id];
+        out[parent].children.splice(start..stop, [try_id]);
+        out.extend([body, handler, try_statement]);
     }
 }
 

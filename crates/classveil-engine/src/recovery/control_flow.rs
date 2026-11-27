@@ -111,6 +111,11 @@ use super::{
 /// expression and statement stages' per-item charge.
 const REGION_COST_BYTES: u64 = 256;
 
+/// Blocks the shared-continuation search may look at for one branch (§8.4).
+/// A branch whose arms never reconverge is decided by a walk over the arm, so
+/// the walk needs a bound of its own rather than the region budget's.
+const REJOIN_SCAN_LIMIT: usize = 64;
+
 /// Identity of a control-flow region: the model's control-structure
 /// identity (§6.1, see the module doc for the recorded deviation).
 pub type RegionId = JavaControlId;
@@ -1392,7 +1397,7 @@ impl<'a> ControlFlowRun<'a> {
                     fall_through,
                     ..
                 } => {
-                    let join = self.branch_join(cur, target, fall_through, stops);
+                    let join = self.branch_join(built, cur, target, fall_through, stops);
                     let arm = self.make_conditional(built, budget, cur, join, &rid, depth);
                     if let Some(child) = arm {
                         items.push(SequenceItem::Child(child));
@@ -1450,27 +1455,125 @@ impl<'a> ControlFlowRun<'a> {
         Some(rid)
     }
 
-    /// The block a branch rejoins: its immediate post-dominator, falling
-    /// back to the enclosing stop when the paths never reconverge (§8.3).
+    /// The block a branch rejoins: its immediate post-dominator, the edge both
+    /// arms reach when post-dominance only runs to the end of the method,
+    /// falling back to the enclosing stop when the paths never reconverge
+    /// (§8.3, §8.4).
     fn branch_join(
         &self,
+        built: &Built,
         cur: BasicBlockId,
         target: BasicBlockId,
         fall_through: BasicBlockId,
         stops: &BTreeSet<BasicBlockId>,
     ) -> BasicBlockId {
-        if let Some(join) = self.ipdom(cur) {
+        let exit = self.ir.cfg.exit();
+        // The end of the method is not a place the two arms meet; it only
+        // says one of them leaves. Asking the post-dominator alone there
+        // makes the edge the branch fell through to the `else` arm, and where
+        // the other arm reaches that same block as well - an arm that returns
+        // on some paths only - the block ends up inside the arm it was
+        // supposed to follow, so the path into it has nothing to run.
+        if let Some(join) = self.ipdom(cur).filter(|join| *join != exit) {
             return join;
         }
         // No reconvergence: the region ends at the enclosing stop, so each
-        // arm runs to the stop of the parent (§8.3 rule 3).
-        if stops.contains(&target) {
-            target
-        } else if stops.contains(&fall_through) {
-            fall_through
-        } else {
-            stops.iter().next().copied().unwrap_or(cur)
+        // arm runs to the stop of the parent (§8.3 rule 3). An arm that can
+        // only leave the method is not such a place either: it is the side the
+        // branch takes, and making it the join buries it (§12.1 reads it as a
+        // transfer, which is right for `break` and wrong for `return`).
+        if stops.contains(&target) && !self.leaves_method(target) {
+            return target;
         }
+        if stops.contains(&fall_through) && !self.leaves_method(fall_through) {
+            return fall_through;
+        }
+        // Neither edge is the stop and the arms part ways for good as far as
+        // post-dominance goes. Still, an arm that runs into the edge the
+        // branch jumped to means that edge is shared, not an alternative: the
+        // structure is `if (guard) { arm }` and the shared block follows it in
+        // the parent sequence (§8.4). The javac spelling of
+        // `if (a) { if (b) return true; } return x;` is exactly this, and an
+        // `else` there is source that never runs `x` after the arm.
+        //
+        // Only that direction is asked, because it is the only one the guard
+        // can be spelled for: the condition a branch carries reads the
+        // fall-through edge (§8.6), so a body reached by the jump would be
+        // printed with the opposite test.
+        //
+        // A chain head is left alone entirely. The condition a `&&`/`||` chain
+        // carries selects whichever edge the chain walk found first, and that
+        // is not the same reading as the head's own branch (§9.1): moving the
+        // join under a `||` head hands the body to a condition that describes
+        // the path it skips, which is source that runs the opposite branch.
+        let stop = stops.iter().next().copied().unwrap_or(cur);
+        if self
+            .chains
+            .get(&cur)
+            .is_some_and(|members| !members.is_empty())
+        {
+            return stop;
+        }
+        if self.arm_flows_into(built, cur, fall_through, target, stops) {
+            return target;
+        }
+        stop
+    }
+
+    /// Whether a block's terminator can only leave the method (§8.3). Nothing
+    /// runs after it, so it cannot be where two arms meet again.
+    fn leaves_method(&self, block: BasicBlockId) -> bool {
+        matches!(
+            self.term(block),
+            Some(IrTerminator::Return { .. }) | Some(IrTerminator::Throw { .. })
+        )
+    }
+
+    /// Whether ordinary control leads from `from` to `to` without leaving the
+    /// branch's own scope (§8.4, read with §6.4 rule 3).
+    ///
+    /// The walk stays narrow on purpose. It crosses only blocks the branch
+    /// dominates that no region has claimed, never passes a loop header or an
+    /// enclosing stop, follows normal successors alone (an exception edge does
+    /// not reconverge a condition), and gives up past `REJOIN_SCAN_LIMIT`
+    /// blocks. Where any of that is unclear the answer is `false`, which leaves
+    /// the branch to the stop fallback it has always used.
+    fn arm_flows_into(
+        &self,
+        built: &Built,
+        cur: BasicBlockId,
+        from: BasicBlockId,
+        to: BasicBlockId,
+        stops: &BTreeSet<BasicBlockId>,
+    ) -> bool {
+        if from == to || to == cur {
+            return false;
+        }
+        if !self.dominates(cur, to) || self.loop_at(to).is_some() || stops.contains(&to) {
+            return false;
+        }
+        let mut seen: BTreeSet<BasicBlockId> = BTreeSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if id == to {
+                return true;
+            }
+            if !seen.insert(id) || seen.len() > REJOIN_SCAN_LIMIT {
+                return false;
+            }
+            if id != from && (stops.contains(&id) || self.assigned(built, id)) {
+                continue;
+            }
+            if !self.dominates(cur, id) || (id != from && self.loop_at(id).is_some()) {
+                continue;
+            }
+            stack.extend(
+                self.succs(id)
+                    .into_iter()
+                    .filter(|next| *next != id && *next != cur),
+            );
+        }
+        false
     }
 
     /// Structures an `if` / `if-else` (§8.4). The branch block stays owned
@@ -1534,9 +1637,11 @@ impl<'a> ControlFlowRun<'a> {
         } else {
             RegionKind::Conditional
         };
-        // §8.6: when only the fall-through runs, the guard is the negation
-        // of the branch condition.
-        let negated = !then_present && else_present;
+        // §8.6 消费侧：expression 阶段按 fall-through 读法 mint 守卫节点
+        // (§8.3)，而本函数的臂序把 branch target 排在首位。单臂落在 target
+        // 侧（then 跑、fall 就是 join）时，渲染必须把节点读法取反；臂落在
+        // fall 侧或双臂时，节点读法原样成立。循环形状仍只记录不消费（§11）。
+        let negated = then_present && !else_present;
         let cid = self.new_region(built, budget, kind, cur, Some(parent.clone()))?;
         let mut arm_stops = BTreeSet::new();
         arm_stops.insert(join);
@@ -1825,7 +1930,21 @@ impl<'a> ControlFlowRun<'a> {
             .unwrap_or(false);
         let body_set: BTreeSet<BasicBlockId> = loop_info.blocks.iter().copied().collect();
         let exit_set: BTreeSet<BasicBlockId> = loop_info.exits.iter().copied().collect();
-        let join = self.ipdom(header).filter(|j| *j != header);
+        // The block the parent sequence resumes at after the loop (§11.2). A
+        // body that can also leave the method (a `return` inside the loop)
+        // has no post-dominator inside the method - the virtual exit answers
+        // there, and taking it as the continuation drops every block laid out
+        // after the loop. The header's own exit edge is where the structured
+        // loop ends, so that block is the fallback.
+        let exit_block = self.ir.cfg.exit();
+        let join = self
+            .ipdom(header)
+            .filter(|j| *j != header && *j != exit_block)
+            .or_else(|| {
+                self.succs(header)
+                    .into_iter()
+                    .find(|s| *s != header && *s != exit_block && !body_set.contains(s))
+            });
         // Shape from the header's own decision (§11.3-§11.6).
         let successors = self.succs(header);
         let (shape, cond_block, negated) = match self.term(header) {
@@ -2200,7 +2319,13 @@ impl<'a> ControlFlowRun<'a> {
                         continue;
                     }
                     // The edge leaves this loop's subtree.
-                    let natural = *src == header || latches.contains(src);
+                    let natural = *src == header
+                        || latches.contains(src)
+                        // A block that returns or throws has already left the
+                        // method; the statement carries that, and minting a
+                        // transfer beside it adds a jump the source never had
+                        // (§12.1, §12.3).
+                        || self.leaves_method(*src);
                     if natural {
                         if let Some(entry) = classes.get_mut(&(*src, dst)) {
                             entry.0 = Some(EdgeClass::LoopExit);

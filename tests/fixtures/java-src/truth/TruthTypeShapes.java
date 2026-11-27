@@ -18,6 +18,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code AtomicReference<State>}, not {@code AtomicReference}.</li>
  *   <li>a varargs parameter must render {@code String...}, not
  *       {@code String[]}.</li>
+ *   <li>a widening cast the source had to write must survive, and one the
+ *       surrounding expression supplies must not be repeated: {@code (double)
+ *       failures / total} divides in {@code double}, {@code (long) count + rest}
+ *       is plain {@code count + rest}.</li>
  * </ul>
  * No {@code switch} here on purpose: case-label recovery is out of scope for
  * this roadmap and would only add noise to the yardstick.
@@ -82,5 +86,33 @@ public class TruthTypeShapes<T extends Comparable<T>> {
         state.set(next);
         notes.add(next.name());
         return true;
+    }
+
+    /**
+     * A widening no operand supplies. Dropping the cast prints {@code failures /
+     * total}, which is a {@code long} division assigning zero to a double.
+     */
+    public static double rate(int failures, long total) {
+        return (double) failures / total;
+    }
+
+    /** A widening the other operand supplies, so Java writes it implicitly. */
+    public static long merged(int count, long rest) {
+        return (long) count + rest;
+    }
+
+    /** A widening both operands owe the multiplication. */
+    public static long spans(int from, int to) {
+        return (long) from * to;
+    }
+
+    /** A widening the comparison consumes: `over` answers in `double`. */
+    public static boolean over(int share, int whole) {
+        return (double) share > (double) whole;
+    }
+
+    /** A widening only the shifted value carries: the distance stays an `int`. */
+    public static long moved(int amount) {
+        return (long) amount << 3;
     }
 }

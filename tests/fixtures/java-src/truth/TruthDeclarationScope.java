@@ -1,3 +1,4 @@
+import java.io.ByteArrayOutputStream;
 import java.util.Map;
 
 /**
@@ -32,6 +33,14 @@ import java.util.Map;
  * other truth fixture.
  */
 public class TruthDeclarationScope {
+    /**
+     * An array field, so the enhanced {@code for} below reads its temporaries
+     * from a descriptor the class file states exactly: a verification type
+     * collapses {@code byte[]} into {@code int[]} (JVMS 2.3.6), and a temporary
+     * fed from a local read would therefore be declared with the wrong type.
+     */
+    private byte[][] tables;
+
     /**
      * A named local opened by a merge store. The declaration is what the author
      * wrote, and the read below it must name the variable rather than repeat the
@@ -80,5 +89,50 @@ public class TruthDeclarationScope {
     public static boolean chainLocal(String text) {
         boolean present = text != null && !text.isEmpty();
         return present;
+    }
+
+    /**
+     * One slot, two loops' temporaries. Each enhanced {@code for} over an array
+     * keeps the array, its length and its counter in slots the
+     * {@code LocalVariableTable} never names, and declaring a local between the
+     * two loops moves the second one's temporaries up by a slot: the slot that
+     * held the first loop's {@code int} length goes on to hold the array. Read
+     * as one variable, that store is {@code local2 = tables} on an {@code int}
+     * local - source javac rejects. Read as lifetimes, the second loop declares
+     * its own temporary and every read inside it names that one.
+     */
+    public int assemble() {
+        for (byte[] row : tables) {
+            if (row == null) {
+                return -1;
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] row : tables) {
+            out.write(row, 0, row.length);
+        }
+        return out.size();
+    }
+
+    /**
+     * The same pair of loops fed from a <em>parameter</em> instead of a field, so
+     * the type of the temporaries can only come out of the debug row: what the
+     * verifier reports for a {@code byte[][]} local is {@code int[][]} (JVMS
+     * 2.3.6), and reading the temporary's type off the operand stack therefore
+     * declares it {@code int[][] local1 = chunks;} - source javac rejects. The
+     * {@code LocalVariableTable} row of {@code chunks} says {@code [[B}, and that
+     * is the evidence the declaration has to use (JRX-M4-007 §6.2).
+     */
+    public static int assembleInto(byte[][] chunks) {
+        for (byte[] row : chunks) {
+            if (row == null) {
+                return -1;
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] row : chunks) {
+            out.write(row, 0, row.length);
+        }
+        return out.size();
     }
 }
