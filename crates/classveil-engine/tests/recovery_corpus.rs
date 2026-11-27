@@ -2846,3 +2846,37 @@ fn truth_an_inner_class_reads_a_private_member_back_from_its_bridge() {
         "a lambda body desugars into the declaring class, which needs no bridge:\n{bridge}"
     );
 }
+
+/// Where the accessing class declares a member of the same name, the bare spelling answers to
+/// that one, so the author had to name the enclosing instance and the recovery owes the reader
+/// that name back (JLS 6.5.2, 15.8.4). Neither of the two wrong answers is harmless: keeping
+/// `access$000(this$0)` names a synthetic member §5.4 never prints, and dropping the receiver to
+/// a bare `hidden` silently returns a different field than the source did.
+#[test]
+fn truth_an_obscured_name_keeps_the_instance_the_source_named() {
+    let bridge = truth_group_sources("TruthBridge", &["Inner", "Sister"]);
+    let inner = bridge
+        .split("public class Inner {")
+        .nth(1)
+        .unwrap_or_default();
+    for spelling in [
+        "return TruthBridge.this.hidden;",
+        "TruthBridge.this.hidden = value;",
+        "return TruthBridge.this.shared;",
+        "TruthBridge.this.shared = value;",
+        "return TruthBridge.this.reveal(tail);",
+    ] {
+        assert!(
+            inner.contains(spelling),
+            "the obscured member was not spelled the way the source reached it: `{spelling}`\n{inner}"
+        );
+    }
+    assert!(
+        !inner.contains("this$0") && !inner.contains("access$"),
+        "neither the link nor its bridge may be left standing where the name is obscured:\n{inner}"
+    );
+    assert!(
+        inner.contains("return hidden + shared + reveal(1);"),
+        "this class's own members are obscured by nothing and have to stay bare:\n{inner}"
+    );
+}

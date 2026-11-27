@@ -38,16 +38,32 @@
  * means the enclosing method; dropping the link is right in both. Guarding the
  * drop on the other namespace instead would leave the two bridges standing.
  * <p>
+ * The sixth control is the name the namespaces cannot settle. {@code hidden},
+ * {@code shared} and {@code reveal} exist in both classes, so the bare spelling
+ * answers to {@code Inner} and the author had to write the instance out
+ * ({@code TruthBridge.this.hidden}, JLS 6.5.2, 15.8.4). Dropping the link there
+ * would silently read a different member, while leaving it prints {@code this$0} -
+ * so the only correct output names the enclosing instance the source named.
+ * <p>
  * Compiled with {@code javac -g} (Java 8 target, no {@code -parameters}).
  */
 public class TruthBridge {
     private static int stat;
     private String priv;
+    /** Obscured inside {@link Inner} by a field of the same name, so it needs {@code Outer.this}. */
+    private String hidden;
     /** Package-private: reachable without a bridge, yet still via {@code this$0}. */
     String pkg;
+    /** Obscured the same way, and needing no bridge either. */
+    String shared;
 
     private String shout(String tail) {
         return priv + tail + stat;
+    }
+
+    /** Obscured in {@link Inner} by a method of the same name in the same namespace. */
+    private String reveal(String tail) {
+        return hidden + tail;
     }
 
     private static int twice(int n) {
@@ -67,6 +83,14 @@ public class TruthBridge {
         }
         /** The crossing control: a variable does not obscure a method either. */
         private int shout;
+        /** Takes the outer {@code hidden} out of the bare name's reach (JLS 6.5.2). */
+        private String hidden;
+        /** The same for a member no bridge exists for. */
+        String shared;
+        /** A method, so it obscures the outer {@code reveal} and nothing else. */
+        private String reveal(int n) {
+            return "n" + n;
+        }
 
         public String readPriv() {
             return priv;
@@ -118,6 +142,34 @@ public class TruthBridge {
 
         public String shoutOf(TruthBridge other, String tail) {
             return other.shout(tail);
+        }
+
+        /** The outer field is out of the bare name's reach, so the instance is named. */
+        public String readOuter() {
+            return TruthBridge.this.hidden;
+        }
+
+        public void writeOuter(String value) {
+            TruthBridge.this.hidden = value;
+        }
+
+        /** A package-private outer member: no bridge, but the same qualifier is due. */
+        public String readOuterShared() {
+            return TruthBridge.this.shared;
+        }
+
+        public void writeOuterShared(String value) {
+            TruthBridge.this.shared = value;
+        }
+
+        /** The outer method is obscured by a method, which is the only thing that can. */
+        public String callOuter(String tail) {
+            return TruthBridge.this.reveal(tail);
+        }
+
+        /** {@link #readOuter}'s control: these three are this class's own members. */
+        public String ownObscured() {
+            return hidden + shared + reveal(1);
         }
     }
 

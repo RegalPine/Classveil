@@ -1030,7 +1030,10 @@ impl<'a> Generator<'a> {
         match &node.kind {
             AstNodeKind::Literal(literal) => literal.text.clone(),
             AstNodeKind::Name(name) => name.name.clone(),
-            AstNodeKind::This => "this".to_string(),
+            AstNodeKind::This { qualifier } => match qualifier {
+                Some(owner) => format!("{owner}.this"),
+                None => "this".to_string(),
+            },
             AstNodeKind::Super => "super".to_string(),
             AstNodeKind::PrimitiveType(text)
             | AstNodeKind::NamedType(text)
@@ -1419,7 +1422,7 @@ fn is_strongly_bound(kind: &AstNodeKind) -> bool {
         kind,
         AstNodeKind::Literal(_)
             | AstNodeKind::Name(_)
-            | AstNodeKind::This
+            | AstNodeKind::This { .. }
             | AstNodeKind::MethodInvocation(_)
             | AstNodeKind::ArrayAccess { .. }
             | AstNodeKind::Parenthesized(_)
@@ -1823,7 +1826,7 @@ mod tests {
             name: "matrix".to_string(),
             symbol: None,
         }));
-        let this_ = arena.add(AstNodeKind::This);
+        let this_ = arena.add(AstNodeKind::This { qualifier: None });
         let super_ = arena.add(AstNodeKind::Super);
         let field_ref = arena.add(AstNodeKind::FieldAccess {
             receiver: Some(this_),
@@ -1834,6 +1837,16 @@ mod tests {
             receiver: Some(super_),
             name: "base".to_string(),
             is_super: true,
+        });
+        // An obscured outer member is reached by naming the instance (JLS 15.8.4),
+        // which is the one spelling `this` carries a qualifier for.
+        let outer_this = arena.add(AstNodeKind::This {
+            qualifier: Some("Outer".to_string()),
+        });
+        let outer_ref = arena.add(AstNodeKind::FieldAccess {
+            receiver: Some(outer_this),
+            name: "total".to_string(),
+            is_super: false,
         });
         let element_ref = arena.add(AstNodeKind::ArrayAccess {
             array: count,
@@ -1936,6 +1949,7 @@ mod tests {
         let expression_stmt = arena.add(AstNodeKind::ExpressionStatement(assigned));
         let plain_stmt = arena.add(AstNodeKind::ExpressionStatement(call));
         let misc_stmt = arena.add(AstNodeKind::ExpressionStatement(super_ref));
+        let qualified_stmt = arena.add(AstNodeKind::ExpressionStatement(outer_ref));
         let element_stmt = arena.add(AstNodeKind::ExpressionStatement(element_ref));
         let ternary_stmt = arena.add(AstNodeKind::ExpressionStatement(ternary));
         let cast_stmt = arena.add(AstNodeKind::ExpressionStatement(cast));
@@ -2109,6 +2123,7 @@ mod tests {
             array_local,
             neg_stmt,
             element_stmt,
+            qualified_stmt,
             ternary_stmt,
             cast_stmt,
             tested_stmt,
@@ -2270,6 +2285,7 @@ mod tests {
             "long deep = (count + 1);",
             "count[1];",
             "super.base;",
+            "Outer.this.total;",
             "flag ? 1 : 2;",
             "(int) count;",
             "count instanceof String;",

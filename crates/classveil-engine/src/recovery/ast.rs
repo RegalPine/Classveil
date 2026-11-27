@@ -9,8 +9,9 @@
 //! 表示的结构落 [`AstNodeKind::UnknownExpression`]/`UnknownStatement` 等
 //! Unknown 节点（ADR-076：Unknown 是正式模型，绝不静默丢弃）。构建过程不做
 //! 常量折叠/死代码删除/内联等转换（§17.4），转换独立于构建。唯一的例外是把
-//! 编译器自己写进 class 的文本换回作者写的文本：内部类构造器的链接形参、以及
-//! `access$NNN` 合成访问器的调用点（§12、JLS 6.6.1、8.5.1）。那些符号带
+//! 编译器自己写进 class 的文本换回作者写的文本：内部类构造器的链接形参、
+//! `access$NNN` 合成访问器的调用点，以及链接字段读点在被同名成员遮蔽时
+//! 需要的 `Outer.this`（§12、JLS 6.6.1、8.5.1、15.8.4）。那些符号带
 //! `ACC_SYNTHETIC`，§5.4 从不输出其声明，留着它们等于引用未声明的成员。
 //!
 //! 遵循冻结决策 11：AST 为独立语言模型；节点引用用稳定 ID；确定性
@@ -366,8 +367,8 @@ pub enum AstNodeKind {
     Literal(LiteralPayload),
     /// 名字（变量引用）。
     Name(NamePayload),
-    /// `this`。
-    This,
+    /// `this`, or an enclosing class's `this` spelled `Outer.this` (JLS 15.8.4).
+    This { qualifier: Option<String> },
     /// `super`。
     Super,
     /// 字段访问。
@@ -1116,7 +1117,7 @@ fn referenced_children(kind: &AstNodeKind) -> Vec<AstNodeId> {
         | AstNodeKind::UnknownExpression(_)
         | AstNodeKind::UnknownStatement(_)
         | AstNodeKind::EmptyStatement
-        | AstNodeKind::This
+        | AstNodeKind::This { .. }
         | AstNodeKind::Super
         | AstNodeKind::Modifiers(_)
         | AstNodeKind::Literal(_)
@@ -1518,6 +1519,22 @@ impl Builder {
         self.spell(name);
         self.needs_type(reference);
         Some(name.to_string())
+    }
+
+    /// A node naming the enclosing instance the source had to spell out, `Outer.this`
+    /// (JLS 15.8.4). A member reached through the link is normally written bare, but where
+    /// the accessing class carries one of the same name the bare spelling resolves to that
+    /// one instead, so naming the instance is the only reading left (JLS 6.5.2). `None`
+    /// when the model leaves the owner unspelled, because `this.this` is no reading at all.
+    fn enclosing_this(&mut self, owner: Option<&JavaTypeRef>) -> Option<AstNodeId> {
+        let name = self.foreign_owner(owner)?;
+        Some(self.push(
+            AstNodeKind::This {
+                qualifier: Some(name),
+            },
+            AstNodeStatus::Complete,
+            AstProvenance::synthetic(),
+        ))
     }
 
     /// Turns the names collected for one unit into `import` nodes.
@@ -2958,7 +2975,7 @@ fn link_of(
             let base = build_expression(builder, target, method_id, index);
             if matches!(
                 node_slot(builder, base).map(|slot| &slot.kind),
-                Some(AstNodeKind::This)
+                Some(AstNodeKind::This { qualifier: None })
             ) {
                 LinkTrace::This
             } else {
@@ -2970,8 +2987,8 @@ fn link_of(
 
 /// Whether a *field* named `name` is still reachable with no receiver once the link drops
 /// (JLS 6.5.2). A field declared here, or a variable in scope, answers to the bare spelling
-/// first, and the one spelling that would not be a guess - `Outer.this.name`, JLS 15.8.4 - is
-/// not a node this model can emit, so such an access is left exactly as it was read.
+/// first, and then the instance has to be named instead - [`Builder::enclosing_this`] carries
+/// that reading (JLS 15.8.4).
 /// Methods are not consulted: they sit in a namespace of their own, so a nested class may
 /// declare `priv()` and still read the enclosing `priv` through the bare name
 /// (JLS 6.5.6.1).
@@ -3005,7 +3022,7 @@ fn inline_access(
 ) -> Option<AstNodeKind> {
     match access {
         Access::Read { receiver, field } => {
-            let target = match receiver {
+            let mut target = match receiver {
                 // A static member of another class keeps its owner: bare `stat` would
                 // resolve to nothing here (§8.5).
                 None => builder.owner_node(owner),
@@ -3013,8 +3030,9 @@ fn inline_access(
             };
             // An implicit receiver is the bare name the source spelled, which has to
             // still reach this member rather than one of the same name here (JLS 6.5).
+            // Where it does not, the source can only have named the instance (JLS 15.8.4).
             if receiver.is_some() && target.is_none() && !outer_field_visible(index, &field) {
-                return None;
+                target = Some(builder.enclosing_this(owner)?);
             }
             Some(AstNodeKind::FieldAccess {
                 receiver: target,
@@ -3027,13 +3045,13 @@ fn inline_access(
             field,
             value,
         } => {
-            let left = match receiver {
+            let mut left = match receiver {
                 None => builder.owner_node(owner),
                 Some(slot) => builder.bridge_target(actuals.get(slot)?, method_id, index),
             };
             let right = build_expression(builder, actuals.get(value)?, method_id, index);
             if receiver.is_some() && left.is_none() && !outer_field_visible(index, &field) {
-                return None;
+                left = Some(builder.enclosing_this(owner)?);
             }
             let target = builder.push(
                 AstNodeKind::FieldAccess {
@@ -3060,7 +3078,7 @@ fn inline_access(
                 let id = actuals.get(*slot)?;
                 forwarded.push(build_expression(builder, id, method_id, index));
             }
-            let (recv, qualifier) = match receiver {
+            let (mut recv, qualifier) = match receiver {
                 None => (None, builder.foreign_owner(owner)),
                 Some(slot) => (
                     builder.bridge_target(actuals.get(slot)?, method_id, index),
@@ -3068,7 +3086,7 @@ fn inline_access(
                 ),
             };
             if receiver.is_some() && recv.is_none() && !outer_method_visible(index, &name) {
-                return None;
+                recv = Some(builder.enclosing_this(owner)?);
             }
             Some(AstNodeKind::MethodInvocation(MethodInvocationPayload {
                 receiver: recv,
@@ -5681,7 +5699,7 @@ fn strip_this_qualifiers(
         && !obscured.contains(name)
         && matches!(
             node_slot(builder, *receiver).map(|slot| &slot.kind),
-            Some(AstNodeKind::This)
+            Some(AstNodeKind::This { qualifier: None })
         )
     {
         replace_kind(
@@ -5866,7 +5884,7 @@ fn build_expression(
             name: name.clone().unwrap_or_else(|| "?".to_string()),
             symbol: None,
         }),
-        JavaExpressionKind::ThisReference => AstNodeKind::This,
+        JavaExpressionKind::ThisReference => AstNodeKind::This { qualifier: None },
         JavaExpressionKind::SuperReference => AstNodeKind::Super,
         JavaExpressionKind::FieldAccess {
             target,
@@ -5878,18 +5896,26 @@ fn build_expression(
             // JLS 8.5.1, 8.1.3: a member reached through the enclosing instance's link is
             // one the source wrote without naming that instance. The link field is
             // `ACC_SYNTHETIC` and §5.4 never prints it, so the receiver leaves with it -
-            // but only while the bare name still reaches the member.
+            // unless the name is obscured here, which leaves only the instance spelled out.
             let link = match target {
                 Some(target) => link_of(builder, index, target, method_id),
                 None => LinkTrace::NotALink,
             };
-            if !matches!(link, LinkTrace::NotALink) && outer_field_visible(index, name) {
+            let linked = match link {
+                LinkTrace::NotALink => None,
+                // A receiver the source named resolves by that instance's type, so a
+                // member of the same name here cannot obscure it (JLS 6.5.2).
+                LinkTrace::Through(receiver) => Some(Some(receiver)),
+                LinkTrace::This if outer_field_visible(index, name) => Some(None),
+                // The bare name answers to a member of this class, so the only reading
+                // left is the enclosing instance spelled out; where even that cannot be
+                // named the access stays exactly as the compiler wrote it.
+                LinkTrace::This => builder.enclosing_this(owner.as_ref()).map(Some),
+            };
+            if let Some(receiver) = linked {
                 return builder.push(
                     AstNodeKind::FieldAccess {
-                        receiver: match link {
-                            LinkTrace::Through(receiver) => Some(receiver),
-                            _ => None,
-                        },
+                        receiver,
                         name: name.clone(),
                         is_super: false,
                     },
@@ -6025,7 +6051,7 @@ fn build_expression(
                         if is_super {
                             AstNodeKind::Super
                         } else {
-                            AstNodeKind::This
+                            AstNodeKind::This { qualifier: None }
                         },
                         AstNodeStatus::Complete,
                         AstProvenance::synthetic(),
@@ -6647,6 +6673,11 @@ mod tests {
         builder.push(kind, AstNodeStatus::Complete, AstProvenance::synthetic())
     }
 
+    /// The bare `this`, which is what the model carries for an implicit receiver.
+    fn this_node() -> AstNodeKind {
+        AstNodeKind::This { qualifier: None }
+    }
+
     fn literal(builder: &mut Builder, text: &str) -> AstNodeId {
         put(
             builder,
@@ -7169,7 +7200,7 @@ mod tests {
     #[test]
     fn a_read_nothing_shadows_loses_the_receiver_a_write_keeps() {
         let mut builder = test_builder();
-        let this_ = put(&mut builder, AstNodeKind::This);
+        let this_ = put(&mut builder, this_node());
 
         // `this.tenant = seed;` - no variable is named `tenant`, but a write is the
         // one place the qualifier is not free.
@@ -7244,6 +7275,35 @@ mod tests {
         );
     }
 
+    /// A qualified `this` is the one receiver that carries meaning of its own: it names the
+    /// instance the source had to spell out because a member here obscures the outer one
+    /// (JLS 6.5.2, 15.8.4). Collapsing it to the bare name would read a different field.
+    #[test]
+    fn a_named_instance_is_never_read_as_the_implicit_one() {
+        let mut builder = test_builder();
+        let outer = put(
+            &mut builder,
+            AstNodeKind::This {
+                qualifier: Some("Outer".to_string()),
+            },
+        );
+        let read_back = field(&mut builder, outer, "limit");
+        let returned = put(
+            &mut builder,
+            AstNodeKind::Return {
+                value: Some(read_back),
+            },
+        );
+        let root = put(&mut builder, AstNodeKind::Block(vec![returned]));
+
+        drop_redundant_this(&mut builder, root, &[]);
+
+        assert!(
+            receiver_of(&builder, read_back).is_some(),
+            "`Outer.this.limit` is not the bare `limit` a source would have written"
+        );
+    }
+
     /// A lambda formal is a variable of the code written in the lambda body, and the
     /// body is reached through an expression rather than through a scope the walk
     /// descends by default. Missing it would print `state` where the body means the
@@ -7251,7 +7311,7 @@ mod tests {
     #[test]
     fn a_lambda_formal_obscures_the_field_it_is_named_after() {
         let mut builder = test_builder();
-        let this_ = put(&mut builder, AstNodeKind::This);
+        let this_ = put(&mut builder, this_node());
         let hidden = field(&mut builder, this_, "state");
         let used = put(
             &mut builder,
