@@ -246,6 +246,7 @@ Artifact 存储。
 | 计时对象 | 一次 UI pass 的 CPU 时间：egui 侧取 `eframe::App::update()` 首尾，gpui 侧取 `Render::render()` 首尾 |
 | RSS 与总 CPU | `/usr/bin/time -l` 的 maximum resident set size / user / sys |
 | 重复 | 每侧每状态 3 次，取中位 |
+| 构建形态 | 两侧同为 `cargo build --release`；候选侧本机只能带 `--features runtime-shaders`（宿主缺 Metal 工具链，见 §10.5） |
 
 ### 10.2 gpui 侧的一个取数前提
 
@@ -289,6 +290,14 @@ services、字体/图像链与运行时，gpui 只占其中一小块）。迁移
   在 ±100 ms 量级，1.2× 这类紧阈值只能给出「同量级」的判断。
 - 因此 §10 只用于回答「迁移后是否比迁移前更差」，不构成绝对性能承诺；「P95 ≤ 基线 40%」与
   「RSS ≤ 基线 80%」两条按实测未成立，已按计划 R 项交回决策，不以「绝对值很小」替代达标。
+- **构建形态口径**：采集机上 `xcode-select -p` 指向 Command Line Tools，且未安装 Xcode 16 起
+  独立的 Metal Toolchain 组件，`xcrun -sdk macosx metal` 不存在，gpui 的 `build.rs` 因此走不通
+  默认的 `compile_metal_shaders` 分支，只能用 `runtime-shaders` 逃生舱把 `.metal` 源码内嵌、
+  运行期编译。整个 `target/` 下 `shaders.air` / `shaders.metallib` 计数为 0 即为此证——gpui 侧
+  数据全部来自运行期编译着色器的构建。其影响只落在冷启动：518 ms 含首次启动的 MSL 编译，
+  故 1.09× 相对「内嵌 metallib 的发布形态」是偏悲观的取值；UI pass 与峰值 RSS 属稳态口径，
+  不受该项影响。默认构建路径（内嵌 metallib）至今没有任何运行证据，已列入
+  `m6-crossplatform-checklist.md` §6.6 手测项。
 
 ### 10.6 判据修订（2026-11-28 决策）
 

@@ -10,6 +10,19 @@ rustup show active-toolchain
 rustc --version
 cargo --version
 
+# gpui's build script embeds its Metal shaders by invoking `xcrun metal`, which has been
+# a separate Xcode component since Xcode 16. Hosts without it -- typically ones whose
+# `xcode-select -p` still points at the Command Line Tools -- cannot build the default
+# path this script mirrors, so state the reason before cargo reports a bare
+# build-script failure. The warning changes nothing: CI keeps exercising the shipped path.
+if [ "$(uname -s)" = "Darwin" ] && ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+  echo "warning: no Metal toolchain on this host (xcrun -sdk macosx metal --version fails)."
+  echo "         Install it: sudo xcode-select -s /Applications/Xcode.app &&"
+  echo "                       xcodebuild -downloadComponent MetalToolchain"
+  echo "         Or build the desktop alone through the escape hatch:"
+  echo "         cargo <cmd> -p classveil-desktop --features runtime-shaders"
+fi
+
 echo "== format =="
 cargo fmt --all -- --check
 

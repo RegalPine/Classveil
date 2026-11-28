@@ -14,7 +14,7 @@
 | msrv | `cargo +1.89.0 check --workspace --locked`（与 workspace rust-version 同步） | 是 |
 | dependency | cargo deny check + cargo audit | 是 |
 | architecture | scripts/architecture-check.py（冻结依赖矩阵 + 循环检测） | 是 |
-| cross-platform | ubuntu / windows / macos 原生 Runner check + test | 是 |
+| cross-platform | ubuntu / windows / macos 原生 Runner check + test；Linux 前置 `pkg-config libfreetype-dev libfontconfig-dev`，macOS 前置 Metal 工具链（gpui `build.rs` 要 `xcrun metal`，镜像缺失时自动下载 Metal Toolchain 组件） | 是 |
 | fuzz-smoke | 22 个 cargo-fuzz target 短预算冒烟（schedule / workflow_dispatch） | 否 |
 | performance | `cargo test --workspace --release -- --ignored` + 两个 stability 套件 + `scripts/test/perf-report.sh --repeat 5`，上传 `target/perf/*.jsonl`（M7-WF-02，JRX-TECH-017 §18） | 否 |
 
@@ -40,6 +40,12 @@ Swatinem/rust-cache@v2，key 区分 Job/平台；缓存失效不影响构建正�
 ```
 
 与 CI quality + architecture 门禁等价。依赖治理本地执行：`cargo deny check`、`cargo audit`。
+
+本地 macOS 宿主若未安装 Metal Toolchain（`xcrun -sdk macosx metal --version` 无输出，常见于
+`xcode-select -p` 指向 Command Line Tools），任何触及 gpui 的命令（build / check / test / clippy）
+都会被其 `build.rs` 以 `metal shader compilation failed` 拦下：加 `--features runtime-shaders`
+可绕过（运行期编译内嵌着色器）。该特性只影响本地构建形态，CI 与发布产物仍走默认路径，
+因此默认路径的运行证据属于手测项（`m6-crossplatform-checklist.md` §6.6）。
 
 ## 安全
 

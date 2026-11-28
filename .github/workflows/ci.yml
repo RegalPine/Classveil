@@ -161,12 +161,32 @@ jobs:
           key: ${{ matrix.target }}
 
       # Only the Linux runner needs system libraries: macOS talks to CoreText and
-      # Windows to DirectWrite/Direct2D, both shipped with the SDK.
+      # Windows to DirectWrite/Direct2D, both shipped with the SDK. macOS does need a
+      # compiler though: gpui's build.rs embeds its Metal shaders by shelling out to
+      # `xcrun metal`, and since Xcode 16 that lives in a separately downloadable
+      # Metal Toolchain component which not every runner image ships.
       - name: Install Linux system libraries
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y pkg-config libfreetype-dev libfontconfig-dev
+
+      # Guarded by a probe so images that already have the toolchain pay nothing. The
+      # failure this prevents is `gpui@x.y.z: metal shader compilation failed`, thrown
+      # by the build script before any of our own code is compiled. Local macOS hosts
+      # without the component build the desktop with `--features runtime-shaders`
+      # instead; CI must keep exercising the default (shipped) path.
+      - name: Ensure macOS Metal toolchain
+        if: matrix.os == 'macos-latest'
+        run: |
+          set -euo pipefail
+          if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "Metal toolchain already available: $(xcrun -sdk macosx metal --version | head -1)"
+            exit 0
+          fi
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal --version
 
       - name: Check
         run: cargo check --workspace --locked

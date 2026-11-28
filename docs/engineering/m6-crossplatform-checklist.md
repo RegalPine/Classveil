@@ -132,6 +132,7 @@
 - [ ] ⌘/Ctrl 快捷键与 Settings 页帮助面板文案逐条一致（§3 表）。
 - [ ] 关闭主窗口后进程干净退出（0.2.2 需显式 `quit`，见 `main.rs`）：`pgrep classveil-desktop` 无残留。
 - [ ] 直接 exec 二进制（非 `.app` bundle）时确认窗口正常连续刷新：gpui 的帧由 CVDisplayLink 驱动，而 display link 只在窗口上报可见时启动，进程未被激活就会停在首帧（基线采集时实测到，见 `m7-performance-baseline.md` §10.2）。
+- [ ] macOS 默认构建路径跑一次：在装有 Metal Toolchain 的宿主上（`xcode-select -p` 指向完整 Xcode 且 `xcrun -sdk macosx metal --version` 有输出）**不带** `runtime-shaders` 执行 `cargo run -p classveil-desktop`，确认内嵌 `shaders.metallib` 的首帧与滚动正常。迁移期的本机全部编译、测试与 §10 性能数据均取自 `runtime-shaders` 构建（见 `m7-performance-baseline.md` §10.5），发布形态实际使用的默认路径尚无运行证据；`ci.yml` 的 cross-platform macOS job 已加条件式工具链 preflight，它只保证能编译，不代替本项对像素的确认。
 
 ## 7. 复核记录
 
