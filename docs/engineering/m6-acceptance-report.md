@@ -1,5 +1,10 @@
 # JRX-M6-ACCEPTANCE-001 — Classveil Product Experience 阶段验收报告
 
+> 迁移顶注（2026-11-28）：本报告记录该里程碑当时的验收事实，其 Desktop 渲染后端为
+> egui/eframe；该后端已在后续里程碑整体迁移为 gpui `=0.2.2`（决策见 JRX-TECH-013
+> ADR-013，复跑证据见 `m6-crossplatform-checklist.md` §7）。迁移不改变本报告关于状态层、
+> 呈现层与集成契约的判定，仅使其中「渲染正确」类结论的后端名称失效。
+
 > 规范依据：`JRX-PLAN-001` §10.4 Exit Criteria（六条）、`JRX-TECH-020` §10.6 验收标准（八条）。
 > 范围：M6 Product Experience（M6-WF-01 … M6-WF-07）——Desktop 体验完善、CLI 契约冻结、
 > Agent Skill 完善、跨平台 UI 验证、三形态一致性验收与对外契约归档。

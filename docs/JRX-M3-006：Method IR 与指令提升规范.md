@@ -1394,7 +1394,7 @@ flowchart TD
 1. IR Core 不依赖 Desktop。
 2. IR Core 不依赖 CLI。
 3. IR Core 不依赖 SQLite。
-4. IR Core 不依赖 egui。
+4. IR Core 不依赖 gpui。
 5. IR Core 不依赖 LLM。
 6. IR Lifter 不执行目标程序。
 7. IR Lifter 不直接访问文件系统。

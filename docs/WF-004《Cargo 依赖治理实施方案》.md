@@ -116,7 +116,7 @@ Classveil 的 Java 反编译核心引擎必须完全自研。
 | Engine Support | 引擎基础支持 | 位操作、数据结构 |
 | Application Support | 应用服务支持 | 任务和配置 |
 | Infrastructure | 持久化与存储 | SQLite、文件处理 |
-| Presentation | 用户交互 | egui、clap |
+| Presentation | 用户交互 | gpui、clap |
 | Development | 开发和测试 | 测试、基准、检查工具 |
 
 每个依赖必须归属于明确类别。
@@ -133,7 +133,7 @@ Classveil 的 Java 反编译核心引擎必须完全自研。
 | Infrastructure | 存储、日志、文件系统适配 | 反编译算法 |
 | Platform | 操作系统适配 | 领域业务逻辑 |
 | CLI | clap、Application API | 独立业务实现 |
-| Desktop | egui/eframe、Application API | 独立业务实现 |
+| Desktop | gpui、futures、rfd、Application API | 独立业务实现 |
 
 具体依赖是否允许，应同时满足对应 Crate 的职责定义。
 
@@ -171,7 +171,8 @@ clap = {
 }
 
 # Desktop
-eframe = "0.33"
+gpui = "=0.2.2"
+futures = "0.3"
 
 # Persistence
 rusqlite = {
@@ -200,7 +201,7 @@ tempfile = "3"
 | M1 | byteorder 等必要基础库 | Class 文件解析实施时 |
 | M1 | serde | 确定需要结构化模型序列化时 |
 | 后续 | clap | CLI 正式实施时 |
-| 后续 | egui / eframe | Desktop 正式实施时 |
+| 后续 | gpui / futures | Desktop 渲染层正式实施时（M7 落地，替代原 egui / eframe 计划） |
 | 后续 | rusqlite | SQLite 持久化实施时 |
 
 不要为了建立依赖清单而提前下载所有依赖。
@@ -575,6 +576,37 @@ cargo audit
 ```
 
 安全检查需要定期执行，并在依赖更新时重新执行。
+
+### 13.5 大型 GUI 依赖树的实测治理（M7）
+
+§13.2 的初始基线在渲染后端迁移时受到首次真实压力测试：gpui 一个直接依赖带来
+`Cargo.lock` 从 470 包增长到 771 包。该增量不是治理失效，而是「直接渲染、自带平台
+面」的 GUI 框架的固有形态（Metal/OpenGL/Blade 后端、wgpu/naga 着色器链、字体栈、
+剪贴板、D-Bus portal）。据此确认以下五条，作为后续任何大型依赖入图的判例：
+
+1. **许可证白名单按实测扩展，不按预告扩展。** 新增条目只有 `CC0-1.0`（全局，义务
+   等级低于已在白名单内的 MIT/BSD/ISC），按 crate 例外四项：cbindgen 与 dwrote
+   （MPL-2.0）、ar_archive_writer（Apache-2.0 WITH LLVM-exception）、libfuzzer-sys
+   （NCSA）。判据一律取 `cargo deny check licenses` 的实际拒绝列表，而不是上游自述。
+2. **既有例外的归因必须复核。** `BSL-1.0` 原为 error-code（clipboard-win → arboard →
+   egui-winit）而放行；egui 链退出后三平台实测唯一持有者只剩 `ryu`，例外保留但重新
+   归因。同理 `epaint_default_fonts` 的 OFL-1.1 + Ubuntu-font-1.0 例外随该 crate 退出
+   依赖图而撤销。例外不是永久资产，依赖变更时必须重算。
+3. **`multiple-versions` 维持 warn 的理由要写下来。** `cargo deny check bans` 对 gpui 树报出
+   68 条 duplicate（ashpd、bitflags、cocoa、core-graphics、digest 系列等），结论仍是
+   `bans ok`。升级判据是「多版本是否带来不同许可证或已知公告」，而不是版本重复的数量；
+   本轮实测两条均不成立，故不升级为 error，也不强制合并。
+4. **`wildcards = "deny"` 与 `unknown-git = "deny"` 不为 GUI 依赖放宽。** gpui 全链来自
+   crates.io，因此选型阶段直接排除 git 依赖方案，避免在 `sources` 上开口子——这是
+   §13.2 基线在本轮唯一被「考验但未突破」的约束。
+5. **锁文件增长要登记净增数与原因。** 见 `docs/engineering/dependency-registry.md`
+   审计记录 2026-11-28 两条：一条记 deny 结果与例外变更，一条记 MSRV 闸门取证——
+   gpui 0.2.2 未声明 `rust-version`，`cargo +1.88.0 check --workspace --locked` 因
+   rusqlite 0.41.1 要求 1.89.0 而失败（迁移前既有红灯），故其 1.88 兼容性目前无证据。
+   属于必须交回决策的开放项，不能以「CI 绿」替代——已决策抬 MSRV 至 1.89（全图实测唯一
+   高于 1.88 的需求就是 rusqlite 的 1.89.0，gpui 树未抬高任何需求），见 toolchain.md 变更记录。
+
+本轮未量化 CI 构建时长与产物体积的增量，留待打包阶段（JRX-TECH-018）复测。
 
 ## 14. 依赖升级策略
 

@@ -444,7 +444,7 @@ and decompilation workbench built with Rust.
 ## Technology
 
 - Rust
-- egui / eframe
+- egui / eframe（M7 起改为 gpui，见 JRX-TECH-013 ADR-013）
 - clap
 - SQLite
 

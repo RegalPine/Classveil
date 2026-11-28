@@ -10,7 +10,7 @@
 | 上位规范 | JRX-ARCH-001、JRX-ARCH-002 |
 | 产品名称 | Classveil |
 | 核心语言 | Rust |
-| GUI 框架 | egui / eframe |
+| GUI 框架 | gpui（`=0.2.2`） |
 | CLI 框架 | clap |
 | 数据存储 | SQLite |
 
@@ -39,8 +39,7 @@
 
 引擎不得依赖：
 
-- egui。
-- eframe。
+- gpui。
 - clap。
 - SQLite。
 - Agent Skill。
@@ -115,7 +114,7 @@ Engine Layer 是产品的核心计算能力层。它在逻辑上独立于应用�
 ```mermaid
 flowchart TB
     subgraph P["L1 Presentation Layer"]
-        GUI["Classveil Desktop<br/>egui / eframe"]
+        GUI["Classveil Desktop<br/>gpui"]
         CLI["Classveil CLI<br/>clap"]
         SKILL["Agent Skill"]
     end
@@ -208,7 +207,7 @@ Presentation Layer 不实现反编译算法和程序分析算法。
 
 | 模块 | 技术 | 职责 |
 |---|---|---|
-| Desktop | egui / eframe | 桌面交互 |
+| Desktop | gpui | 桌面交互 |
 | CLI | clap | 命令行交互 |
 | Agent Skill | Markdown Skill | Agent 使用指导 |
 | Output Renderer | Rust | 格式化输出 |
@@ -357,7 +356,7 @@ Domain Layer 定义 Classveil 的核心领域对象、业务规则、领域服�
 
 领域模型不得包含：
 
-- egui 类型。
+- gpui 类型。
 - clap 类型。
 - SQLite 连接对象。
 - 操作系统文件句柄。
@@ -589,7 +588,7 @@ Result Model
    |
 GUI ViewModel
    |
-egui Rendering
+gpui Rendering
 ```
 
 ### 10.3 CLI 执行流程

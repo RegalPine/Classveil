@@ -324,8 +324,7 @@ flowchart BT
 Engine 禁止依赖：
 
 ```text
-egui
-eframe
+gpui
 clap
 SQLite
 Workspace

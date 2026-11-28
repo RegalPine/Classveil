@@ -1,25 +1,32 @@
 //! Font fallback chain (M6-WF-06, JRX-TECH-019 §10.5).
 //!
-//! egui ships bundled Latin fonts only, so CJK and other non-Latin glyphs would
-//! render as tofu on every platform. The rule this module encodes:
-//! **never assume a platform font exists**. Candidates are probed in a declared
-//! order through injected predicates, the first readable one is appended to
-//! egui's fallback families, and when nothing is found the bundled defaults are
-//! kept — a degraded glyph set, never a panic and never a guessed path (§10.5).
+//! gpui registers *one* family by default — the platform UI font — and ships no
+//! CJK face, so Chinese labels would render as tofu on every platform. The rule
+//! this module encodes: **never assume a platform font exists**. Candidates are
+//! probed in a declared order through injected predicates, the first readable one
+//! is handed to the text system, and when nothing is found the defaults are kept
+//! — a degraded glyph set, never a panic and never a guessed path (§10.5).
 //!
-//! [`resolve`] and [`candidates`] are pure and unit-tested with fake
-//! predicates; only [`install`] touches egui, and it takes the file reader as a
-//! parameter so its failure paths are testable too.
-//!
-//! This module is the **registered exception** to the crate rule "only `app`
-//! uses egui" (see the crate docs): handling a `FontDefinitions` chain is a
-//! tested decision rather than rendering. The boundary stays narrow — no
-//! windowing backend, no widget, no frame — and a unit test guards it.
+//! The module is split along that line:
+//! * [`candidates`], [`resolve`], [`bundled`] and [`mono_family`] are pure
+//!   decisions, unit-testable on a headless host with fake predicates;
+//! * [`install`] is the crate's *only* text-system contact point — it hands the
+//!   bytes to the text system and verifies the registration.
+
+use std::borrow::Cow;
+
+use gpui::TextSystem;
+
+/// The family name gpui reserves for the platform UI font.
+///
+/// Every face this module falls back to when a platform-specific name would be a
+/// guess uses it, because it is the one family that always resolves.
+pub const SYSTEM_UI_FONT: &str = ".SystemUIFont";
 
 /// One fallback candidate: a family label plus an absolute font path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
-    /// Human-readable family name, also the egui font-data key.
+    /// Human-readable family name, which is also the name gpui registers under.
     pub family: &'static str,
     /// Absolute path as shipped by that platform.
     pub path: &'static str,
@@ -90,7 +97,7 @@ pub fn candidates(os: &str) -> &'static [Candidate] {
 pub enum Resolution {
     /// A candidate was found; its index into [`candidates`] is given.
     Found(usize),
-    /// Nothing readable exists → keep egui's bundled defaults.
+    /// Nothing readable exists → keep the framework defaults.
     Builtin,
 }
 
@@ -110,51 +117,50 @@ pub fn resolve(os: &str, mut readable: impl FnMut(&Candidate) -> bool) -> Resolu
 /// The outcome of installing the fallback chain, reportable in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installed {
-    /// A system font was added to the fallback families.
+    /// A system font was registered with the text system.
     Extended {
         /// The family that was added.
         family: &'static str,
     },
-    /// egui's bundled fonts stay in charge, with the reason.
+    /// The framework's default faces stay in charge, with the reason.
     Builtin {
         /// Why nothing was added (`no-candidate`, `unreadable`, …).
         reason: &'static str,
     },
 }
 
-/// Appends one family to the fallback list of both text families.
-///
-/// The bundled fonts stay primary — the fallback is *appended*, so Latin
-/// rendering is unchanged and only glyphs the bundled set lacks are resolved
-/// (§10.5). Idempotent: a family already present is not listed twice.
-pub fn apply(definitions: &mut egui::FontDefinitions, family: &str, bytes: Vec<u8>) {
-    let name = family.to_string();
-    definitions.font_data.insert(
-        name.clone(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        let list = definitions.families.entry(family).or_default();
-        if !list.iter().any(|existing| existing == &name) {
-            list.push(name.clone());
-        }
-    }
+/// What the platform has to offer as a display face, decided without gpui.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A readable font: the family it declares and its bytes.
+    Font {
+        /// The family name to register under.
+        family: &'static str,
+        /// The file contents.
+        bytes: Vec<u8>,
+    },
+    /// Nothing usable exists, with the reason to report.
+    Builtin {
+        /// Why nothing was found.
+        reason: &'static str,
+    },
 }
 
-/// Installs the fallback chain into an egui context.
+/// Resolves the fallback font for one platform: the first candidate that exists
+/// *and* reads.
 ///
-/// `exists` / `read` are injected so the failure paths (missing file, unreadable
-/// file, unknown platform) are testable without touching the host filesystem.
-/// A font that cannot be read degrades to the bundled defaults instead of
-/// failing the frame (§10.5).
-pub fn install(
-    ctx: &egui::Context,
+/// Pure by construction — `exists` / `read` are injected, so the missing-file and
+/// unreadable-file branches are covered on any host without touching a filesystem
+/// (§10.5). This is the decision half of the chain; [`install`] is the only
+/// consumer that needs a text system.
+#[must_use]
+pub fn bundled(
     os: &str,
     mut exists: impl FnMut(&str) -> bool,
     mut read: impl FnMut(&str) -> Option<Vec<u8>>,
-) -> Installed {
+) -> Source {
     let Resolution::Found(index) = resolve(os, |candidate| exists(candidate.path)) else {
-        return Installed::Builtin {
+        return Source::Builtin {
             reason: "no system CJK font found; using bundled fonts",
         };
     };
@@ -167,16 +173,85 @@ pub fn install(
             font = candidate.family,
             "font fallback candidate is unreadable"
         );
-        return Installed::Builtin {
+        return Source::Builtin {
             reason: "font fallback candidate could not be read",
         };
     };
-    let mut definitions = egui::FontDefinitions::default();
-    apply(&mut definitions, candidate.family, bytes);
-    ctx.set_fonts(definitions);
-    Installed::Extended {
+    Source::Font {
         family: candidate.family,
+        bytes,
     }
+}
+
+/// The monospace family to request on one platform.
+///
+/// gpui exposes no monospace face of its own, so a code listing has to name one.
+/// The same §10.5 discipline applies: only families the named OS ships are
+/// listed, and an unknown host gets the system UI font instead of a guess.
+#[must_use]
+pub fn mono_family(os: &str) -> &'static str {
+    if os.eq_ignore_ascii_case("macos") {
+        "Menlo"
+    } else if os.eq_ignore_ascii_case("windows") {
+        "Consolas"
+    } else if os.eq_ignore_ascii_case("linux") {
+        "DejaVu Sans Mono"
+    } else {
+        SYSTEM_UI_FONT
+    }
+}
+
+/// Registers the fallback font with gpui's text system.
+///
+/// The one framework contact point of this module. A font that cannot be read,
+/// cannot be registered or does not show up under the expected family name
+/// degrades to [`Installed::Builtin`] instead of failing the frame — a missing
+/// display face is a glyph-quality problem, never a reason to lose the window
+/// (§10.5).
+///
+/// Registration is verified against the text system's font list because
+/// font-kit keys a face by the name *inside* the file: a `.ttc` whose declared
+/// family differs from our label would otherwise silently buy nothing.
+pub fn install(
+    text_system: &TextSystem,
+    os: &str,
+    exists: impl FnMut(&str) -> bool,
+    read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Installed {
+    // `bundled` already logged and named the reason; report it verbatim.
+    let (family, bytes) = match bundled(os, exists, read) {
+        Source::Font { family, bytes } => (family, bytes),
+        Source::Builtin { reason } => return Installed::Builtin { reason },
+    };
+    let bytes: Cow<'static, [u8]> = Cow::Owned(bytes);
+    if let Err(error) = text_system.add_fonts(vec![bytes]) {
+        tracing::warn!(
+            event_category = "ui",
+            component = "desktop",
+            font = family,
+            %error,
+            "font fallback could not be registered"
+        );
+        return Installed::Builtin {
+            reason: "font fallback could not be registered",
+        };
+    }
+    let registered = text_system
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(family));
+    if !registered {
+        tracing::warn!(
+            event_category = "ui",
+            component = "desktop",
+            font = family,
+            "font fallback registered under an unexpected family name"
+        );
+        return Installed::Builtin {
+            reason: "font fallback registered under a different family name",
+        };
+    }
+    Installed::Extended { family }
 }
 
 #[cfg(test)]
@@ -184,25 +259,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_egui_surface_stays_confined_to_the_font_pipeline() {
-        // lib.rs registers this module as the one egui exception; the guard keeps
-        // it an exception instead of a second `app`. Only the code above the test
-        // module is scanned — the forbidden list below is itself a mention of them.
+    fn the_framework_surface_stays_confined_to_font_registration() {
+        // This module used to be a *registered exception* (it configured an egui
+        // `Context`). It is no longer: it may name `TextSystem` at exactly one
+        // contact point and must not be able to name a window, an element or a
+        // frame at all — the boundary is now structural, not permitted.
         let source = include_str!("fonts.rs");
         let code = source
             .split("#[cfg(test)]")
             .next()
             .expect("the module body precedes its tests");
+        // Literals are blanked first: `C:\Windows\Fonts` is the *point* of this
+        // module, and the guard is about names the code can call, not text it
+        // carries.
+        let code = strip_string_literals(code);
         for forbidden in [
             "eframe",
-            "egui::Ui",
-            "egui::Response",
-            "CentralPanel",
-            "TopBottomPanel",
-            "SidePanel",
+            "egui",
+            "gpui::Window",
+            "Window",
+            "div(",
+            "fn render",
+            "Context<",
             ".button(",
-            ".label(",
-            "fn update",
         ] {
             assert!(
                 !code.contains(forbidden),
@@ -210,9 +289,40 @@ mod tests {
             );
         }
         assert!(
-            source.contains("egui::FontDefinitions"),
-            "installing the fallback chain is the point of this module"
+            code.contains("TextSystem"),
+            "registering the fallback chain is the point of this module"
         );
+        assert_eq!(
+            code.matches("add_fonts").count(),
+            1,
+            "exactly one framework contact point is allowed"
+        );
+    }
+
+    /// The source with every string literal's contents removed, keeping the
+    /// quotes so the rest of the text stays aligned.
+    fn strip_string_literals(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut inside = false;
+        let mut escaped = false;
+        for ch in source.chars() {
+            if inside {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    inside = false;
+                    out.push('"');
+                }
+                continue;
+            }
+            if ch == '"' {
+                inside = true;
+            }
+            out.push(ch);
+        }
+        out
     }
 
     #[test]
@@ -276,61 +386,74 @@ mod tests {
     }
 
     #[test]
-    fn apply_appends_the_fallback_without_losing_the_bundled_fonts() {
-        let mut definitions = egui::FontDefinitions::default();
-        let before = definitions
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        assert!(!before.is_empty(), "egui ships a default chain");
-
-        apply(&mut definitions, "Test Fallback", vec![0u8; 8]);
-
-        let after = definitions
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        assert_eq!(&after[..before.len()], &before[..], "primary order kept");
-        assert_eq!(after.last().map(String::as_str), Some("Test Fallback"));
-        assert!(
-            definitions.font_data.contains_key("Test Fallback"),
-            "font data must be registered under the family name"
+    fn bundled_reads_the_first_candidate_and_keeps_the_family_label() {
+        // The decision half is testable with no filesystem and no text system.
+        let declared = candidates("macos")
+            .iter()
+            .find(|candidate| candidate.path.ends_with("PingFang.ttc"))
+            .expect("PingFang is offered on macOS")
+            .path
+            .to_owned();
+        let source = bundled(
+            "macos",
+            |path| path.ends_with("PingFang.ttc"),
+            |path| Some(vec![b'x'; path.len()]),
         );
-
-        // Idempotent: applying twice does not duplicate the entry.
-        apply(&mut definitions, "Test Fallback", vec![0u8; 8]);
-        let twice = definitions
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        assert_eq!(twice, after);
+        match source {
+            Source::Font { family, bytes } => {
+                assert_eq!(family, "PingFang SC");
+                // The bytes come from reading *that* path: what the existence
+                // predicate accepted is what `read` is handed, not a neighbour.
+                assert_eq!(bytes.len(), declared.len(), "read {declared}");
+            }
+            Source::Builtin { reason } => unreachable!("expected a font, got {reason}"),
+        }
+        // Preference order wins: the second candidate is picked only when the
+        // first is absent.
+        let second = bundled(
+            "windows",
+            |path| path.contains("simhei"),
+            |_| Some(vec![0u8; 4]),
+        );
+        assert_eq!(
+            second,
+            Source::Font {
+                family: "SimHei",
+                bytes: vec![0u8; 4]
+            }
+        );
     }
 
     #[test]
-    fn install_degrades_to_builtin_for_unreachable_platforms() {
-        // No display, no readable font, unknown OS — all three must return a
-        // Builtin report and must not touch egui (headless-safe path).
-        let ctx = egui::Context::default();
-        let nothing = |_: &str| false;
-        let unreadable = |_: &str| None;
-        for os in ["freebsd", "linux", "macos"] {
-            let outcome = install(&ctx, os, nothing, unreadable);
-            assert!(
-                matches!(outcome, Installed::Builtin { .. }),
-                "{os}: {outcome:?}"
-            );
-        }
-        // Present but unreadable → the second Builtin reason.
-        let present = |_: &str| true;
-        let outcome = install(&ctx, "macos", present, |_: &str| None);
+    fn bundled_degrades_to_builtin_on_every_miss() {
+        // Unknown platform, nothing present, present but unreadable — each must
+        // name its own reason so the UI can report why CJK may look plain.
         assert_eq!(
-            outcome,
-            Installed::Builtin {
+            bundled("freebsd", |_| true, |_| Some(vec![1])),
+            Source::Builtin {
+                reason: "no system CJK font found; using bundled fonts"
+            }
+        );
+        assert_eq!(
+            bundled("linux", |_| false, |_| Some(vec![1])),
+            Source::Builtin {
+                reason: "no system CJK font found; using bundled fonts"
+            }
+        );
+        assert_eq!(
+            bundled("macos", |_| true, |_| None),
+            Source::Builtin {
                 reason: "font fallback candidate could not be read"
             }
         );
+    }
+
+    #[test]
+    fn mono_family_names_only_what_the_os_ships() {
+        assert_eq!(mono_family("macos"), "Menlo");
+        assert_eq!(mono_family("windows"), "Consolas");
+        assert_eq!(mono_family("linux"), "DejaVu Sans Mono");
+        // §10.5: no assumption for an unlisted host, so the system face is used.
+        assert_eq!(mono_family("freebsd"), SYSTEM_UI_FONT);
     }
 }

@@ -8,9 +8,9 @@
 //! (DT-020) — and never fabricates progress: real counts are forwarded, absent
 //! ones stay `None` (§7.4, DT-006).
 
+use futures::channel::mpsc::UnboundedSender;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -58,12 +58,15 @@ impl DecompileHandle {
 /// (§7.2). Cheap to clone-share: it holds only `Arc`/`Sender` handles.
 pub struct TaskRunner {
     services: Arc<ApplicationServices>,
-    sender: Sender<DesktopMessage>,
+    sender: UnboundedSender<DesktopMessage>,
 }
 
 impl TaskRunner {
     /// Binds a runner to the shared services and the UI message channel.
-    pub fn new(services: Arc<ApplicationServices>, sender: Sender<DesktopMessage>) -> Self {
+    pub fn new(
+        services: Arc<ApplicationServices>,
+        sender: UnboundedSender<DesktopMessage>,
+    ) -> Self {
         Self { services, sender }
     }
 
@@ -79,12 +82,16 @@ impl TaskRunner {
 
 /// The worker body. Every failure becomes an [`DesktopMessage::ActionFailed`]
 /// with a shared user-facing message, so no error is silently swallowed (§9.1).
-fn run(services: Arc<ApplicationServices>, sender: Sender<DesktopMessage>, spec: DecompileSpec) {
+fn run(
+    services: Arc<ApplicationServices>,
+    sender: UnboundedSender<DesktopMessage>,
+    spec: DecompileSpec,
+) {
     let project_id = ProjectId::from(spec.project_id.as_str());
     match drive(&services, &sender, &project_id, spec) {
         Ok(()) => {}
         Err(error) => {
-            let _ = sender.send(DesktopMessage::ActionFailed {
+            let _ = sender.unbounded_send(DesktopMessage::ActionFailed {
                 message: error.display(),
             });
         }
@@ -93,7 +100,7 @@ fn run(services: Arc<ApplicationServices>, sender: Sender<DesktopMessage>, spec:
 
 fn drive(
     services: &Arc<ApplicationServices>,
-    sender: &Sender<DesktopMessage>,
+    sender: &UnboundedSender<DesktopMessage>,
     project_id: &ProjectId,
     spec: DecompileSpec,
 ) -> Result<(), ViewError> {
@@ -112,7 +119,7 @@ fn drive(
         options: spec.options,
     })?;
     let task_id = submission.task_id;
-    let _ = sender.send(DesktopMessage::TaskSubmitted {
+    let _ = sender.unbounded_send(DesktopMessage::TaskSubmitted {
         task_id: task_id.to_string(),
     });
 
@@ -130,7 +137,7 @@ fn drive(
             && Some(&snapshot) != last_reported.as_ref()
         {
             last_reported = Some(snapshot.clone());
-            let _ = sender.send(DesktopMessage::TaskProgress {
+            let _ = sender.unbounded_send(DesktopMessage::TaskProgress {
                 task_id: task_id.to_string(),
                 stage: snapshot.0,
                 completed: snapshot.1,
@@ -141,7 +148,7 @@ fn drive(
             break task;
         }
         if Instant::now() >= deadline {
-            let _ = sender.send(DesktopMessage::ActionFailed {
+            let _ = sender.unbounded_send(DesktopMessage::ActionFailed {
                 message: ViewError::new("CV-APP-OPS-003", "task did not finish in time").display(),
             });
             return Ok(());
@@ -157,7 +164,7 @@ fn drive(
         partial: r.partial_class_count,
         failed: r.failed_class_count,
     });
-    let _ = sender.send(DesktopMessage::TaskFinished(TaskOutcome {
+    let _ = sender.unbounded_send(DesktopMessage::TaskFinished(TaskOutcome {
         task_id: task_id.to_string(),
         status: final_task.status,
         summary,

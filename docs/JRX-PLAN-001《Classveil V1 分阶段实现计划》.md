@@ -7,7 +7,7 @@
 | 版本 | 1.0 |
 | 状态 | Baseline |
 | 适用产品 | Classveil — Java Reverse Engineering & Decompilation Workbench |
-| 技术栈 | Rust、egui/eframe、clap、SQLite |
+| 技术栈 | Rust、gpui、clap、SQLite |
 | 上位依据 | JRX-TECH-020《工程路线图与里程碑规范》 |
 | 架构基线 | JRX-ARCH-001～006、JRX-CORE-001～012、JRX-TECH-001～020 |
 
@@ -101,7 +101,7 @@ flowchart LR
 | Java Corpus 语料建设 | M0 期间启动，M1 起持续扩充 | 不阻塞引擎主线；分层语料按 TECH-017 |
 | 测试基础设施（Golden/Fuzz 框架） | M1 起与引擎开发并行 | 测试代码与产品代码同门禁 |
 | CLI 基础框架（clap 骨架、输出格式） | M4 后期可并行 | 命令契约以 TECH-014 为准，业务接线在 M5 |
-| Desktop 基础界面骨架（eframe 窗口、导航） | M5 期间与 Application Services 并行 | 不得直接依赖 Engine 内部实现 |
+| Desktop 基础界面骨架（gpui 窗口、导航） | M5 期间与 Application Services 并行 | 不得直接依赖 Engine 内部实现 |
 | Skill 文档编写 | CLI 契约稳定后（M5-WF-109 验收后） | 仅工作流指导，不含业务逻辑 |
 | 发布自动化（打包脚本、CI Release 流水线） | M5 期间提前建设 | 正式验证在 M7 |
 

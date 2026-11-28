@@ -58,7 +58,7 @@ M0 不实施以下功能：
 - Java AST 构建。
 - Java 源码生成。
 - 反编译 Pipeline。
-- egui 桌面界面。
+- gpui 桌面界面。
 - 完整 CLI 命令体系。
 - SQLite 业务数据模型。
 - Agent Skill 工作流。

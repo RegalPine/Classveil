@@ -641,7 +641,7 @@ pub use api::{
 | 类别 | 示例 | 治理要求 |
 |---|---|---|
 | Core Utility | serde、thiserror | 控制版本和使用范围 |
-| GUI | egui、eframe | 限定 Desktop |
+| GUI | gpui、futures | 限定 Desktop |
 | CLI | clap | 限定 CLI |
 | Persistence | rusqlite | 限定 Infrastructure |
 | Diagnostics | tracing | 统一日志接口 |
@@ -669,7 +669,7 @@ pub use api::{
 例如：
 
 - `clap` 仅由 CLI 使用。
-- `egui` 和 `eframe` 仅由 Desktop 使用。
+- `gpui` 及其事件泵 `futures` 仅由 Desktop 使用。
 - SQLite 驱动仅由 Infrastructure 使用。
 - Engine 不得因为需要输出 JSON 而依赖 GUI 或 CLI。
 - Domain 不得依赖数据库驱动。

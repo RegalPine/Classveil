@@ -10,7 +10,7 @@
 | 文档状态 | 正式基线 |
 | 所属规范系列 | JRX-ARCH |
 | 核心技术 | Rust |
-| 桌面框架 | egui / eframe |
+| 桌面框架 | gpui（`=0.2.2`；M7 之前为 egui / eframe） |
 | CLI | classveil |
 | Agent Skill | classveil-java-analysis |
 | 数据存储 | SQLite |
@@ -49,7 +49,7 @@ Classveil 不仅提供 Java 反编译能力，还提供面向程序理解、程�
 
 产品通过三种使用形态提供服务：
 
-1. Desktop：基于 egui 的桌面交互式分析工作台。
+1. Desktop：基于 gpui 的桌面交互式分析工作台。
 2. CLI：面向自动化任务的命令行工具。
 3. Agent Skill：面向 AI Agent 的专业 Java 逆向分析技能。
 
@@ -281,8 +281,7 @@ Classveil 在此基础上增加：
 技术实现：
 
 - Rust。
-- egui。
-- eframe。
+- gpui。
 
 主要职责：
 
@@ -340,7 +339,7 @@ Agent 对 Classveil 的能力调用通过 CLI 完成。
 
 反编译引擎必须独立于 GUI、CLI 和 Agent。
 
-核心引擎不得依赖 egui、终端输出或 Agent 框架。
+核心引擎不得依赖 gpui、终端输出或 Agent 框架。
 
 ### 9.2 自主研发原则
 

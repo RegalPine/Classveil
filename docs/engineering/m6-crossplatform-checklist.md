@@ -6,25 +6,30 @@
 
 ## 1. 分层与可测边界
 
-`classveil-desktop` 只有 `app.rs` 进行 egui 渲染。跨平台决策全部下沉为纯层，因此三平台分支在同一台宿主上即可全部执行：
+`classveil-desktop` 的渲染面是 gpui（`app.rs` / `widgets.rs` / `pages.rs` / `input.rs`），跨平台决策全部下沉为纯层，因此三平台分支在同一台宿主上即可全部执行：
 
 | 层 | 职责 | 自动化门禁 |
 |---|---|---|
-| `commands.rs` | 快捷键绑定表、平台标签、剪贴板事件映射 | `commands` 单测 7 项 + DT-027 |
-| `fonts.rs` | 三平台字体候选表、探测顺序、降级语义 | `fonts` 单测 7 项（含 egui 边界守卫）+ DT-027 |
+| `commands.rs` | 快捷键绑定表（框架无关）、平台标签、到 gpui keymap 的投影 | `commands` 单测 9 项 + DT-027 |
+| `fonts.rs` | 三平台字体候选表、探测顺序、降级语义 | `fonts` 单测 8 项（含框架边界守卫）+ DT-027 |
 | `filedialog.rs` | 对话框标题/过滤/起始目录决策、rfd 调用包装 | `filedialog` 单测 4 项 + DT-027 |
 | `state.rs` | `PickTarget` 路由、`PathFields`、`cycle_tab` | `state` 单测 14 项 + DT-027 / DT-028 |
 | `classveil-platform::filesystem` | 路径 join/读写/错误语义 | 本轮新增 3 项（空格+Unicode 深层路径、大小写变体、缺失/父为文件），共 8 项 |
-| `app.rs` | egui 投影、剪贴板读写、焦点请求、缩放读取 | 不在自动化范围（需显示器） |
+| `app.rs` / `input.rs` / `widgets.rs` / `pages.rs` | 元素树投影、剪贴板读写、焦点请求、缩放读取 | 决策层自动化（`app` 5 项、`input` 6 项、`widgets` 8 项）+ `tests/gpui_smoke.rs` 5 项；像素级仍需显示器 |
 
-**egui 边界例外登记**：`fonts.rs` 允许构造 `egui::FontDefinitions` 并调用 `Context::set_fonts`（回退链是被测试的决策，不是渲染），但禁止创建 widget、读取 frame 或使用窗口后端；该边界由 `fonts::tests::the_egui_surface_stays_confined_to_the_font_pipeline` 静态扫描自身源码守护，`lib.rs` 与 `app.rs` 文档同步说明了这一条例外。
+**框架边界（迁移后收紧）**：`fonts.rs` 只允许向 `TextSystem` 注册字体字节并复核注册结果（回退链是被测试的决策，不是渲染），不得构造元素、着色器、窗口或任何绘制对象；该边界由 `fonts::tests::the_framework_surface_stays_confined_to_font_registration` 静态扫描自身源码守护，`lib.rs` 与 `app.rs` 文档同步说明了这条例外。旧登记中为 egui 开口子（构造 `FontDefinitions`、调用 `Context::set_fonts`）的两条例外随框架一并撤销。
 
 ## 2. 已知限制（登记）
 
-- **无显示器 CI 不出图**：`cross-platform` Job 仅运行 `cargo check` / `cargo test`，egui 渲染、原生对话框面板、拖放手势、剪贴板内容、DPI 缩放量均无法断言。这是 M6 的自动化下限，图像级验证留待 V1 打包阶段（JRX-TECH-018）随附手测。
+- **无显示器 CI 不出图**：`cross-platform` Job 仅运行 `cargo check` / `cargo test`，真实渲染、原生对话框面板、拖放手势、剪贴板内容、DPI 缩放量均无法断言。gpui 的 `TestAppContext` 允许 headless 打开窗口并绘制一帧，故自动化覆盖到「首帧不 panic + 键位/输入/失效链路可达 + 空闲不重绘」，但不断言像素。这是迁移后的自动化上限，图像级验证仍留待 V1 打包阶段（JRX-TECH-018）随附手测。
+- **文件系统用例覆盖不全**：只读目录、无访问权限目录、符号链接环、磁盘空间不足 4 项 §15.3 要求未自动化（宿主权限与 CI 缓存影响不确定），列于 §6 手测。
+- **Linux 需要 GUI 系统库**：CI 的三个 ubuntu Job 都必须安装 `libfreetype-dev` 与 `libfontconfig-dev`（gpui 文本后端经 zed-font-kit 链接系统库），详见 JRX-TECH-019 §10.3.1。
 - **`rfd` 平台后端可用性**：`pick()` 用 `catch_unwind` 包裹，后端初始化失败（如无 XDG portal 的 Linux 会话）降级为 `PickOutcome::Unavailable` 并提示"改为手动输入路径"，不 panic、不静默取消。真实面板显示与否属手测项。
 - **字体不随包分发**：仅只读探测系统字体文件，因此无字体许可证审查项（TECH-019 §10.5 第 2 条不适用）；若后续内嵌字体，须补登记许可证。
-- **文件系统用例覆盖不全**：只读目录、无访问权限目录、符号链接环、磁盘空间不足 4 项 §15.3 要求未自动化（宿主权限与 CI 缓存影响不确定），列于 §6 手测。
+- **跨平台检查只能由 CI 完成**：开发机 `rustup target list --installed` 仅有
+  `aarch64-apple-darwin`，因此三平台各自的 `cargo check --workspace --locked` 不在本机取证
+  范围内（Linux / Windows 目标未安装）；本节其余自动化结论均来自 macOS 宿主，平台分支由
+  `cross-platform` Job 的矩阵覆盖。
 
 ## 3. 快捷键契约（TECH-019 §10.6）
 
@@ -40,18 +45,18 @@
 | PrevTab 上一个标签 | ⌘⇧Tab | Ctrl+Shift+Tab | 按键 |
 | Refresh 重载当前页 | F5 | F5 | 按键 |
 | CancelTask 取消运行中任务 | Esc | Esc | 按键 |
-| CopyPath 复制本页路径 | ⌘C | Ctrl+C | Copy 事件 |
-| PastePath 粘贴到本页路径 | ⌘V | Ctrl+V | Paste 事件 |
+| CopyPath 复制本页路径 | ⌘C | Ctrl+C | 按键 |
+| PastePath 粘贴到本页路径 | ⌘V | Ctrl+V | 按键 |
 
 规则（由测试固化，改动须同步本表）：
 
-1. **一律使用 `i.modifiers.command`**，macOS 解析为 ⌘、其余平台为 Ctrl，不做 `cfg!(target_os)` 分支。
+1. **一律声明 `Modifiers { command: true, .. }`**，`keystroke()` 在 macOS 生成 `cmd-…`、其余平台生成 `ctrl-…`，绑定表本身不做 `cfg!(target_os)` 分支。
 2. **字母键必须带 command 修饰键**，裸字母不绑定，避免抢占文本输入。
 3. **修饰键精确匹配**：多出的 Alt/Shift 使绑定不触发，而不是触发近似动作。
-4. **剪贴板两项走事件流而非按键**：egui-winit 在按键送达前将 ⌘/Ctrl+C、+V、+X 转为 `Event::Copy`/`Paste`/`Cut`，因此 `⌘C` 型按键绑定在任何平台都不可能观测到。`Cut` 有意不绑定——路径不应被"剪切"。
-5. **文本框优先**：任一 widget 持有焦点时剪贴板事件归该 widget，desktop 不抢夺；有 popup 打开时跳过按键动作（Esc 归 popup）。
+4. **剪贴板两项是普通按键绑定**：gpui 的键位表直接命中 `cmd-c` / `ctrl-c`，不再需要旧框架（egui-winit 把 ⌘/Ctrl+C 提前转成 `Event::Copy`）的特殊通道。`Cut` 仍有意不绑定——路径不应被"剪切"。
+5. **文本框优先**：焦点落在 `TextInput` 时，其 `EntityInputHandler` 先消费按键，desktop 不抢夺；根节点的 key context 随浮层切换为 `OVERLAY_CONTEXT`，此时工作台区绑定不生效（Esc 归浮层）。
 6. 与 §10.6 标准表的偏差：全选（Ctrl/⌘+A）与保存（Ctrl/⌘+S）无对应动作——desktop 无编辑区全选语义，导出/持久化统一由 Application Services 完成，不做"保存"动作，故不注册该两个按键。
-7. macOS 的 ⌘Q 由系统级 Quit 处理（winit 默认应用菜单），与 ⌘W 关闭标签互不影响。
+7. macOS 的 ⌘Q 由系统级 Quit 处理（gpui 安装的应用菜单），与 ⌘W 关闭标签互不影响；关闭最后一个窗口不保证进程退出，故 `main` 用 `on_window_closed` 在 `windows().is_empty()` 时显式 `quit`（见 §6.6）。
 
 ## 4. 字体回退（TECH-019 §10.5）
 
@@ -63,15 +68,15 @@
 | Windows | Microsoft YaHei → SimHei |
 | Linux | Noto Sans CJK SC（`opentype/noto`）→ Noto Sans CJK SC（`google-noto-cjk`）→ WenQuanYi Micro Hei → Droid Sans Fallback |
 
-语义：首个"存在且可读"的候选被**追加**到 `Proportional` 与 `Monospace` 家族尾部（bundled 字体保持主位，Latin 渲染不变）；无候选或读取失败 → 保留 egui 内置字体并在状态栏报告原因，不 panic、不猜路径。首帧结果写入状态栏（`font_report`），手测时以该文本为判据。
+语义：`bundled()` 先确定随框架分发的拉丁字体家族（主位不变），`install()` 再把首个"存在且可读"的候选注册进 `TextSystem` 作为回退，并用 `all_font_names()` 复核**是否真的注册成功**——报告只写文本系统承认的事实；无候选或读取失败 → 只保留内置字体并在状态栏报告原因，不 panic、不猜路径。首帧结果写入状态栏（`font_report`），手测时以该文本为判据。
 
 ## 5. 对话框与拖放（rfd 决策登记）
 
-- **决策变更**：M6 计划原定为"FileDialogPort trait + 原生接入留 M7"。实施现场已存在可用的原生对话框接入，经评审（2026-11-24）**保留 `rfd` 0.17**（`default-features=false` + `xdg-portal`，锁 0.17.2；0.18 需 rustc 1.92 超 MSRV 1.88），trait 抽象随之取消。登记见 `docs/engineering/dependency-registry.md` 运行表与审计记录。
+- **决策变更**：M6 计划原定为"FileDialogPort trait + 原生接入留 M7"。实施现场已存在可用的原生对话框接入，经评审（2026-11-24）**保留 `rfd` 0.17**（`default-features=false` + `xdg-portal`，锁 0.17.2；0.18 需 rustc 1.92，超出当时 MSRV 1.88（现 1.89，结论不变）），trait 抽象随之取消。登记见 `docs/engineering/dependency-registry.md` 运行表与审计记录。
 - 目标路由：`PickTarget::{InputFile, InputDirectory, DecompileFile, DecompileDirectory, ProjectDirectory, ExportDirectory}`；`for_drop(page, is_dir)` 决定拖放落点，目录型页面忽略拖入的文件，无路径字段的页面拒绝并提示（不猜意图）。
 - 文件过滤固定为 `class` 与 `jar/zip/war/ear`，恰为 `runtime::detect_input_source` 能判定的类型集合。
 - 起始目录取字段现值的父目录；空值/相对名/父目录不存在 → 交系统默认，不伪造位置。
-- 拖放经 `ctx.input(|i| i.raw.dropped_files)`，由 winit 提供绝对路径，未引入额外依赖。
+- 拖放经根节点的 `on_drop::<FileDropEvent>`，由 gpui 提供路径（未引入额外依赖）；路径仍走同一 `PickTarget::for_drop` 决策表，框架事件不进决策层。
 
 ## 6. 手测清单
 
@@ -116,10 +121,22 @@
 - [ ] 符号链接输入（class 与目录两种）：扫描与反编译按链接目标处理且不越出根目录。
 - [ ] 磁盘空间不足时导出：报告失败并保留已发布产物一致性。
 
+## 6.6 渲染面迁移（egui → gpui）手测项
+
+- [ ] 三平台逐一核对 23 个 `Mark` 图标形状（`widgets::Mark` 由 `mark_prims()` 展开为 `Prim` 图元、经 `mark_element()` 成元素）：箭头、勾选、叉、点、状态形状与迁移前一致，无缺失或错位。
+- [ ] 悬停提示缺口确认：工具栏 chip 与行内 marker 的 `on_hover_text` 在 gpui 0.2.2 无轻量等价物（tooltip 需 `AnyView` 层），迁移后只保留文本截断（`fit_text`），不做悬停说明。手测时确认这一降级可接受，否则按 TECH-013 §3.2 的约束另立任务。
+- [ ] 固定栏高：工具栏 44px、状态栏 28px 在缩放后仍不塌陷、不溢出（`flex_none()` + 显式高度）。
+- [ ] CJK 回退：含中文注释/标识符的产物不乱码，且内置拉丁字体仍是主位（Latin 字形不变）。
+- [ ] 明暗主题切换：色值取自 `style.rs` 令牌，切换后工具栏/源码区/状态栏对比度与迁移前一致。
+- [ ] 拖放 `.jar` 落到 Inputs / Decompile 的路径框，路径写入后立即可反编译。
+- [ ] ⌘/Ctrl 快捷键与 Settings 页帮助面板文案逐条一致（§3 表）。
+- [ ] 关闭主窗口后进程干净退出（0.2.2 需显式 `quit`，见 `main.rs`）：`pgrep classveil-desktop` 无残留。
+
 ## 7. 复核记录
 
 | 日期 | 环境 | 命令/结论 |
 |---|---|---|
 | 2026-11-24 | macOS（Apple Silicon，无显示器 CI 等价 headless） | `cargo test -p classveil-desktop`：61 lib + 28 集成 + 2 version 全通过；`cargo test -p classveil-platform`：19 通过；`cargo clippy --workspace --all-targets -- -D warnings` 干净。三平台字体/快捷键/对话框分支均在 mac 宿主上经注入谓词覆盖。 |
 | 2026-11-24 | 同上 | 遗留 rfd 改动经评审保留（§5 决策登记）；`cargo deny check licenses bans sources` 与 `cargo audit --no-fetch` 复核通过，锁文件净增 rfd / block2 0.6.2 / pollster 三包。 |
+| 2026-11-28 | macOS（Apple Silicon，`--features runtime-shaders`） | 渲染后端由 egui/eframe 迁移至 gpui `=0.2.2` 后的等价复跑：`cargo test -p classveil-desktop --features runtime-shaders` → 125 lib + 28 集成（DT-001~028 无回退）+ 5 gpui 冒烟 + 3 version 全通过；`cargo clippy -p classveil-desktop --all-targets` 干净；`cargo deny check licenses bans sources` ok（新增 cbindgen/dwrote/ar_archive_writer/libfuzzer-sys 四项例外与 CC0-1.0 全局放行，撤销 epaint_default_fonts 例外，BSL-1.0 重新归因到 ryu）；egui/eframe/epaint/egui-winit/winit/arboard/clipboard-win/error-code 已全部退出 `Cargo.lock`。新增自动化：首帧渲染不 panic、keystroke→action→notify、TextInput 输入回读、两套 keymap 可解析、fonts 适配器只声明文本系统认可的族、空闲 60 秒渲染次数为 0。§6.6 为迁移新增的三平台手测项，待执行。本轮另按计划的量化判据补了两项 headless 断言：`an_idle_shell_repaints_never`（虚拟推进 60 秒重绘次数不变）与 `the_last_page_of_a_thirty_thousand_line_file_lexes_only_its_own_window`——后者当场打出一个真缺陷：`SourceBody::spans()` 的 `anchors` 是逐行连续推进的，直接跳末页会把前 29 999 行全部送入着色器。修法是利用「跨行状态只剩 `in_block_comment`」这一事实把状态推进（`highlight::block_comment_tail()`，纯字符扫描）与完整着色解耦，再加行级 span 缓存；末页单帧 lexing 由 29 999 行降到 150 行（≤ 可见行 + 8），两个函数的状态等价性由 `block_comment_tail_matches_the_colorer_state` 逐行守死（含藏在行注释/字符串/字符字面量/转义符后的注释标记）。全 workspace 串行复跑：1358 passed / 0 failed、clippy `--locked -D warnings` 干净、`cargo doc --no-deps` 与 doc tests 通过、`scripts/architecture-check.py` PASS、truth-check（fixture 语料）15/15 导出 / javac 0 / 占位符全 0 / methods 129/129，与迁移前基线数值完全一致（迁移不触碰引擎，此项为回归护栏）。 |
 | — | Windows / Linux 真实桌面 | §6 手测项待执行人填写。 |

@@ -605,7 +605,7 @@ jobs:
 2. Action 的版本必须按供应链策略固定；正式环境优先使用经过审查的完整 Commit SHA。
 3. 示例中的 macOS Runner 需要确认实际架构与 target 一致。
 4. Linux、Windows、macOS 应在原生 Runner 上验证。
-5. 后续引入 SQLite、egui 和平台相关依赖后，需要重新验证系统依赖。
+5. 后续引入 SQLite、GUI 和平台相关依赖后，需要重新验证系统依赖。（M7 已复验：渲染后端 gpui 使三个 ubuntu Job 必须安装 `pkg-config libfreetype-dev libfontconfig-dev`，判据是依赖图的 `links=` 字段，见 JRX-TECH-019 §10.3.1。）
 6. PR 来自 Fork 时，不能向不可信工作流暴露 Secrets。
 
 ## 15. CI 缓存策略

@@ -616,7 +616,7 @@ flowchart TD
 
 ### 13.4 架构要求
 
-- egui/eframe 仅承担展示和交互。
+- gpui 仅承担展示和交互。
 - UI State 不作为业务持久化模型。
 - 长任务不得阻塞 UI 主线程。
 - UI 通过 Application Services 查询和提交任务。

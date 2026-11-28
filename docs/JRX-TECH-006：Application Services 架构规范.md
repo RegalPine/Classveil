@@ -319,7 +319,7 @@ application/
 - 不应让一个 Application Service 承担所有产品功能。
 - 不应在服务中实现反编译算法。
 - 不应直接访问 SQLite。
-- 不应直接操作 egui 状态。
+- 不应直接操作 gpui 视图状态。
 - 不应直接格式化 CLI 输出。
 
 ### 7.3 服务之间的依赖

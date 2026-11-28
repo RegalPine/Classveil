@@ -7,7 +7,7 @@
 | 所属产品 | Classveil |
 | 所属阶段 | M5 — Application Ready |
 | 工作包 | WF-110 |
-| 桌面技术 | Rust + egui + eframe |
+| 桌面技术 | Rust + gpui（`=0.2.2`，见 JRX-TECH-013 ADR-013） |
 | 依赖工作包 | WF-101 至 WF-108 |
 | 关联规范 | JRX-TECH-002、003、006、013、017、019 |
 | 文档状态 | 实施方案 |
@@ -173,7 +173,7 @@ sequenceDiagram
     Boot->>Boot: Assemble Application Services
     Boot-->>Ctx: ApplicationContext
     Ctx-->>Main: Ready
-    Main->>UI: Launch eframe
+    Main->>UI: Launch gpui Application
     UI->>Ctx: Use Application Services
 ```
 
@@ -703,7 +703,7 @@ UI Message
     ↓
 UI State Update
     ↓
-egui Repaint
+Context::notify 标记窗口脏 → gpui 只重绘受影响节点
 ```
 
 业务操作成功与否必须由 Application Service 的真实返回结果决定。
@@ -714,11 +714,11 @@ egui Repaint
 
 ### 7.1 基本原则
 
-反编译、输入扫描、Artifact 导出、结果查询等耗时操作不得阻塞 egui UI 线程。
+反编译、输入扫描、Artifact 导出、结果查询等耗时操作不得阻塞 gpui 主线程。
 
 特别禁止：
 
-- 在 `eframe::App::update()` 中执行完整反编译。
+- 在 `Workbench::render`（实现 `gpui::Render`）中执行完整反编译。
 - 在 UI 帧循环中同步读取大型 Artifact。
 - 在 UI 帧循环中执行复杂结果聚合。
 - 在 UI 帧循环中执行大规模目录扫描。
@@ -920,7 +920,7 @@ classveil-desktop
     ├── classveil-application
     ├── classveil-domain
     ├── classveil-ui-components
-    └── egui / eframe
+    └── gpui / futures
 
 classveil-application
     ├── classveil-domain
@@ -942,37 +942,54 @@ Desktop 不得依赖：
 ### 12.1 Desktop Application
 
 ```rust
-pub struct ClassveilDesktop {
-    pub application: std::sync::Arc<ApplicationContext>,
-    pub state: DesktopState,
-    pub message_receiver:
-        std::sync::mpsc::Receiver<DesktopMessage>,
+pub struct Workbench {
+    pub(crate) context: Arc<ApplicationContext>,
+    pub(crate) state: DesktopState,
+    pub(crate) runner: TaskRunner,
+    // `futures` 的 unbounded 通道而不是 `std::sync::mpsc`：读取端是 foreground
+    // executor 上被 `await` 的 Stream，生产者一发送就唤醒主循环，故不需要
+    // 定时轮询重绘。
+    pub(crate) loaded_tx: UnboundedSender<Loaded>,
 }
 
-impl eframe::App for ClassveilDesktop {
-    fn update(
+impl Render for Workbench {
+    fn render(
         &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
-    ) {
-        self.consume_messages(ctx);
-
-        self.render_navigation(ctx);
-        self.render_active_page(ctx);
-        self.render_status_bar(ctx);
-
-        ctx.request_repaint_after(
-            std::time::Duration::from_millis(250)
-        );
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("workbench")
+            .track_focus(&self.focus_handle)
+            .key_context(if self.state.overlay_open {
+                commands::OVERLAY_CONTEXT
+            } else {
+                commands::CONTEXT
+            })
+            // 十条命令各接一个 `on_action`；命令本身是框架无关的 `Command`
+            .on_action(cx.listener(|this, _: &commands::FindFocus, _window, cx| {
+                this.apply_action(Command::FindFocus, cx);
+                cx.notify();
+            }))
+            /* … FindNext / FindPrev / CloseTab / NextTab / PrevTab /
+               Refresh / CancelTask / CopyPath / PastePath 同形 … */
+            .child(self.render_toolbar(cx))
+            .child(self.render_body(cx))
+            .child(self.render_statusbar())
     }
 }
 ```
+
+与旧方案的结构性差别：不再有「每帧重新执行一遍全部逻辑」的 `update`，也没有每 250 ms 一次的空闲轮询。视图只在 `cx.notify()` 声明失效后的下一帧重绘，后台消息由被 `await` 的 Stream 到达时唤醒主循环，因此空闲状态的渲染次数为 0（由 `app::tests::an_idle_shell_repaints_never` 断言）。`main` 侧改为 `Application::new().run(...)` 打开窗口，并用 `on_window_closed` 在 `windows().is_empty()` 时显式 `quit`——0.2.2 关闭最后一个窗口不保证进程退出。
 
 该示例仅展示结构。实际异步 Runtime、消息通道和线程安全边界应遵循 JRX-TECH-007、009、013。
 
 ### 12.2 页面接口
 
 ```rust
+// 页面不是对象而是枚举：当前页由 Presentation State 决定，渲染入口 `render_body`
+// 是 `impl Workbench` 的方法而实现体在 `src/pages.rs`（同一类型的 impl 块允许
+// 分布在多个模块），返回 gpui 元素而不是往借用式 `Ui` 上画。
 pub trait DesktopPage {
     fn title(&self) -> &'static str;
 
@@ -983,9 +1000,9 @@ pub trait DesktopPage {
 
     fn render(
         &mut self,
-        ui: &mut egui::Ui,
+        cx: &mut Context<Workbench>,
         context: &DesktopPageContext,
-    );
+    ) -> AnyElement;
 
     fn on_leave(
         &mut self,

@@ -508,7 +508,7 @@ Desktop 负责：
 
 - 创建 BootstrapOptions。
 - 调用 Bootstrap。
-- 启动 egui/eframe。
+- 启动 gpui `Application`。
 - 处理退出事件。
 - 触发优雅关闭。
 

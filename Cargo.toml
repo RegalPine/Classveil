@@ -18,7 +18,7 @@ exclude = ["fuzz"]
 # `build_info` reports as channel `preview` until the V1 gate promotes it.
 version = "1.0.0-rc.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -58,12 +58,35 @@ tempfile = "3"
 # CLI argument parsing (JRX-M5-WF-109 §3).
 clap = { version = "4", features = ["derive"] }
 
+# Desktop render backend (JRX-TECH-013 §3.2, migrated from egui/eframe in M7).
+# Pinned exactly: gpui declares no `rust-version`, and it asks for its platform
+# bindings with carets (ashpd "0.11", core-text "21"), so a semver range on gpui
+# itself would let `cargo update` swap both the renderer and the OS bindings it
+# talks to underneath a green build. Default features are [font-kit, wayland,
+# x11, windows-manifest] — see the rfd note below for what that does to the
+# Linux system-library story.
+gpui = "=0.2.2"
+# Channel primitives for the render shell's event pump: gpui's foreground
+# executor is `!Send`, so worker threads can only hand results to the UI
+# thread through a `Stream`, which `std::sync::mpsc` is not.
+futures = "0.3"
+
 # Native file / folder dialogs for the desktop workbench (JRX-M5-WF-110 §12).
 # default-features=false drops rfd's optional `wayland` backend, whose
 # wayland-backend `client_system` feature links the system libwayland; the
-# pure-Rust XDG portal (D-Bus) path is kept so Linux builds pull in no GUI
+# pure-Rust XDG portal (D-Bus) path is kept so rfd's *own* tree pulls in no GUI
 # system library (same rationale as `zip`'s trimmed features). macOS uses the
 # NSOpenPanel backend and Windows the COM shell backend regardless of features.
+# NOTE (M7): the crate-level invariant "a Linux build pulls in no GUI system
+# library" no longer holds for the desktop binary. The split matters: gpui's X11
+# and Wayland access goes through x11rb and wayland-backend, which dlopen
+# libX11/libxkbcommon/libwayland-client at *run* time, so those need no -dev
+# package to link against (a real desktop session always has them). What gpui
+# does link against at *build* time is its text stack -- font-kit pulls
+# freetype-sys (links=freetype) and yeslogic-fontconfig-sys (links=fontconfig),
+# which is exactly what the three ubuntu CI jobs install. rfd's trimming is still
+# worth keeping: it avoids a *second*, independently versioned
+# libwayland-client in the same process.
 # Pinned to 0.17: rfd 0.18 requires rustc 1.92, above the workspace MSRV 1.88.
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 

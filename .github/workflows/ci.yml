@@ -45,6 +45,17 @@ jobs:
         with:
           key: quality
 
+      # gpui's Linux text backend pulls freetype-sys (`links = "freetype"`) and
+      # yeslogic-fontconfig-sys (`links = "fontconfig"`) through zed-font-kit, so
+      # the desktop crate cannot even `cargo check` on a runner without the
+      # development packages. The X11 and Wayland halves of gpui are pure Rust or
+      # dlopen their client library at run time, so nothing else is needed to
+      # build (JRX-TECH-013 §平台依赖).
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libfreetype-dev libfontconfig-dev
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -73,10 +84,17 @@ jobs:
       # MSRV is governed separately from the build toolchain; keep in sync
       # with workspace rust-version (docs/engineering/toolchain.md).
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.88.0 --profile minimal
+        run: rustup toolchain install 1.89.0 --profile minimal
+
+      # Same reason as in the `quality` job: the MSRV check builds the desktop
+      # crate too, so gpui's FreeType/FontConfig build scripts need the headers.
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libfreetype-dev libfontconfig-dev
 
       - name: Check with MSRV
-        run: cargo +1.88.0 check --workspace --locked
+        run: cargo +1.89.0 check --workspace --locked
 
   dependency:
     name: Dependency Governance
@@ -141,6 +159,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+
+      # Only the Linux runner needs system libraries: macOS talks to CoreText and
+      # Windows to DirectWrite/Direct2D, both shipped with the SDK.
+      - name: Install Linux system libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libfreetype-dev libfontconfig-dev
 
       - name: Check
         run: cargo check --workspace --locked
@@ -209,6 +235,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: performance
+
+      # `cargo test --workspace` here builds and runs the desktop crate, whose
+      # Linux text backend needs the same two development packages.
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libfreetype-dev libfontconfig-dev
 
       - name: Stability and ignored perf suites (release)
         run: |

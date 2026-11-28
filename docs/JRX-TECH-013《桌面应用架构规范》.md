@@ -6,7 +6,7 @@
 - **版本**：1.0
 - **状态**：设计基线
 - **适用产品**：Classveil Desktop
-- **技术基线**：Rust + egui + eframe
+- **技术基线**：Rust + gpui（`=0.2.2`，crates.io 官方发布，Zed 出品；渲染后端与事件循环，见 ADR-013）
 - **前置规范**：
   - JRX-TECH-001《技术架构总体设计规范》
   - JRX-TECH-002《Rust Workspace 总体结构规范》
@@ -48,7 +48,7 @@ Classveil Desktop 是 Classveil 的图形化桌面应用。
 ### 1.2 设计目标
 
 1. 建立独立 Desktop Presentation Layer。
-2. 统一 egui/eframe 应用结构。
+2. 统一 gpui 应用结构。
 3. 建立视图、状态和事件管理机制。
 4. 建立 UI 与 Application Services 的调用边界。
 5. 支持长时间运行的分析任务。
@@ -135,15 +135,15 @@ flowchart TB
 | Presentation State | UI 状态 | 充当业务数据库 |
 | Application Adapter | 调用 Application API | 实现分析算法 |
 | Event Dispatcher | 应用事件转换 | 修改 Engine 内部状态 |
-| Application Services | 用例执行 | 依赖 egui |
+| Application Services | 用例执行 | 依赖 gpui |
 
 ### 2.3 核心原则
 
 - UI 只负责呈现和交互。
 - Application Services 是业务操作唯一入口。
 - Presentation State 只保存界面状态。
-- Domain 不依赖 egui。
-- Engine 不依赖 egui。
+- Domain 不依赖 gpui。
+- Engine 不依赖 gpui。
 - Infrastructure 不依赖 UI 组件。
 - Desktop 不得绕过 Application Services 访问数据库。
 
@@ -156,16 +156,17 @@ flowchart TB
 | 技术 | 职责 |
 |---|---|
 | Rust | 应用开发语言 |
-| egui | Immediate Mode GUI |
-| eframe | egui 应用框架 |
+| gpui | 保留模式（retained mode）GUI 框架，Zed 出品，Classveil 桌面的渲染后端 |
+| Entity / Context | gpui 的视图所有权单元（`Entity<T>`）与其读写上下文（`Context<T>`），失效由 `Context::notify` 声明 |
+| Element / Render | gpui 的绘制契约：视图实现 `Render`，返回 `impl IntoElement` 的元素树 |
 | Tokio 或受控线程执行器 | 后台异步任务 |
 | clap | 不属于 Desktop，供 CLI 使用 |
 | SQLite | 通过 Application/Infrastructure 访问 |
 | Filesystem | 通过 Artifact API 访问 |
 
-### 3.2 egui/eframe 选型原则
+### 3.2 gpui 选型原则
 
-egui 适合构建：
+gpui 适合构建：
 
 - 多面板桌面工具。
 - 代码分析工作台。
@@ -175,10 +176,18 @@ egui 适合构建：
 
 Classveil 的界面主要由工具栏、树形导航、代码编辑/浏览区域、分析面板、诊断面板和任务面板构成。
 
+选型约束（迁移后新增，均为 0.2.2 实测结论）：
+
+- **依赖形态**：只取 crates.io 官方发布的 `gpui = "=0.2.2"`（Apache-2.0）。不用 `gpui-ce`（其 MSRV 1.95 高于 workspace 的 1.89），不用 git 依赖（`deny.toml` 的 `unknown-git = "deny"`），不用第三方组件库（gpui-component / gpui-kit），避免第二套主题令牌体系。
+- **不提供输入控件**：0.2.2 的 `gpui` crate 内没有文本框（Zed 的 `ui_input` 在上层 crate），故 `src/input.rs` 自实现 `TextInput`，走 `EntityInputHandler` 接住 IME 与选区；表格同理由 `src/widgets.rs` 的 `uniform_list` 组合承担。
+- **不提供图标/形状库**：形状类绘制用官方 `canvas()`，图标形状集中在 `widgets::Mark`，色值真值仍锁在 `style.rs` 令牌层。
+- **平台前置**：Linux 需 FreeType 与 FontConfig 开发包（gpui 的文本后端经 zed-font-kit 链接系统库）；macOS 需 Metal 工具链编译内嵌着色器，或使用 `runtime-shaders` 特性改为运行期编译；Windows 需资源编译器（`embed-resource`）。
+- **不引入 `unsafe`**：本 crate 保持 `#![forbid(unsafe_code)]`，gpui 自身的 FFI 不在本 crate 边界内。
+
 ### 3.3 UI 框架约束
 
-- 不将 egui Context 传入 Domain。
-- 不将 egui Context 传入 Engine。
+- 不将 gpui 的 `Entity`/`Context` 传入 Domain。
+- 不将 gpui 的 `Entity`/`Context` 传入 Engine。
 - 不在 UI 渲染函数中执行阻塞式分析。
 - 不在 UI 帧循环中执行大型文件读取。
 - 不通过全局可变状态管理业务数据。
@@ -309,7 +318,7 @@ flowchart TD
     F --> G["Initialize Artifact Storage"]
     G --> H["Initialize Application Services"]
     H --> I["Build Dependency Container"]
-    I --> J["Initialize eframe"]
+    I --> J["Initialize gpui Application"]
     J --> K["Render Main Window"]
 ```
 
@@ -351,7 +360,7 @@ stateDiagram-v2
 6. 保存允许持久化的 UI 状态。
 7. 关闭后台任务接收通道。
 8. 关闭数据库和存储服务。
-9. 释放 eframe 资源。
+9. 释放 gpui 资源（`Application::on_window_closed` 中窗口清空后显式 `quit`；0.2.2 关闭最后一个窗口不保证进程退出）。
 
 不得在窗口关闭回调中无限等待任务完成。
 
@@ -533,7 +542,7 @@ flowchart TD
     PAGE["Page View"]
     PANEL["Panel View"]
     COMPONENT["Reusable Component"]
-    WIDGET["egui Widget"]
+    WIDGET["gpui Element"]
 
     APP --> SHELL
     SHELL --> PAGE
@@ -1142,8 +1151,8 @@ UI 测试主要验证：
 
 | 决策编号 | 决策事项 | 结论 |
 |---|---|---|
-| JRX-TECH-013-ADR-001 | GUI 框架 | egui |
-| JRX-TECH-013-ADR-002 | 桌面运行框架 | eframe |
+| JRX-TECH-013-ADR-001 | GUI 框架 | gpui（原为 egui，M6 渲染层迁移改判，见 ADR-013） |
+| JRX-TECH-013-ADR-002 | 桌面运行框架 | gpui `Application`（原为 eframe，见 ADR-013） |
 | JRX-TECH-013-ADR-003 | UI 架构 | Presentation Layer |
 | JRX-TECH-013-ADR-004 | 业务入口 | Application Services |
 | JRX-TECH-013-ADR-005 | 状态管理 | Presentation State |
@@ -1154,12 +1163,20 @@ UI 测试主要验证：
 | JRX-TECH-013-ADR-010 | 业务状态持久化 | Application/Infrastructure |
 | JRX-TECH-013-ADR-011 | UI 偏好持久化 | Desktop |
 | JRX-TECH-013-ADR-012 | 主题与国际化 | 统一管理 |
+| JRX-TECH-013-ADR-013 | 渲染后端迁移 | eframe/egui → gpui `=0.2.2` |
+
+### ADR-013：桌面渲染后端由 egui/eframe 迁移至 gpui
+
+- **决策**：`apps/classveil-desktop` 的渲染面与事件循环整体改用 `gpui = "=0.2.2"`，删除 `eframe`/`egui`/`egui-winit`/`arboard`/`winit` 依赖链，不保留双后端、不加 feature 开关；`style.rs`/`fonts.rs` 的框架映射段替换，`state.rs`/`view.rs`/`outline.rs`/`filedialog.rs`/`bootstrap.rs` 的决策逻辑不动。
+- **理由**：立即模式每帧重建全部 UI，空闲状态仍需轮询重绘（实测约 240 次/小时），源码浏览的逐帧 lexer 与列表重建成本随体量线性增长；gpui 的保留模式 + 脏标记使空闲渲染次数为 0，`uniform_list` 提供虚拟化，字体/DPI/剪贴板/键位由框架统一承担，且依赖是 crates.io 官方发布的 Apache-2.0 单 crate，与 `deny.toml` 的 `unknown-git = "deny"` 相容。
+- **被否选项**：`gpui-ce`（MSRV 1.95 打断 `msrv` job）；`gpui-component`/`gpui-kit`（再拉一棵大依赖树且带来第二套主题令牌）；git 依赖 `zed-industries/zed`（违反来源白名单且 API 漂移）；保留 egui 双后端逐页搬迁（用户明确否决，且本 crate 只有单屏三态，无可分阶段搬迁的边界）；自绘 `Vec<Prim>` 中间表示层（等于在保留模式上重做立即模式）。
+- **代价与边界**：文本输入控件与表格需在 crate 内自实现；渲染层不做像素级自动回归（无头 runner 无法真实渲染），改以 `body_plan()` 决策断言 + `#[gpui::test]` 冒烟 + 三平台手测清单覆盖，见 `docs/engineering/m6-crossplatform-checklist.md`。决策层不动是本次迁移的硬边界，实测只有三处必要偏差：`state.rs` 新增 `overlay_open: bool`（gpui 无可查询的 popup 注册表，「浮层持键时工作台区绑定不生效」必须成为显式状态，而不是从 widget 树推断）、`runtime.rs` 的消息发送端换成 `futures` channel（6 处类型，无逻辑改动）、`highlight.rs` 新增 `block_comment_tail()` 纯函数（把跨行状态推进与完整着色解耦，使 3 万行文件末页的单帧 lexing 从 29 999 行降到 150 行）。`view.rs` / `outline.rs` / `filedialog.rs` / `bootstrap.rs` 的 diff 为零。
 
 ---
 
 ## 21. 验收标准
 
-- [ ] egui/eframe 应用能够独立启动。
+- [ ] gpui 应用能够独立启动。
 - [ ] Bootstrap 能够正确初始化基础设施。
 - [ ] Desktop 不直接依赖 Engine 内部实现。
 - [ ] Desktop 不直接访问 SQLite。
@@ -1184,7 +1201,7 @@ UI 测试主要验证：
 
 ## 22. 本规范结论
 
-Classveil Desktop 采用 Rust + egui + eframe 构建，作为 Classveil 的独立 Presentation 应用。
+Classveil Desktop 采用 Rust + gpui 构建，作为 Classveil 的独立 Presentation 应用。
 
 桌面端采用以下架构原则：
 

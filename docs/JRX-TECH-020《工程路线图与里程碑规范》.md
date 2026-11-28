@@ -7,7 +7,7 @@
 - **状态**：设计基线
 - **适用产品**：Classveil
 - **产品定位**：Java Reverse Engineering & Decompilation Workbench
-- **技术栈**：Rust、egui/eframe、clap、SQLite
+- **技术栈**：Rust、gpui、clap、SQLite
 - **架构基础**：JRX-ARCH、JRX-CORE、JRX-TECH
 
 ---

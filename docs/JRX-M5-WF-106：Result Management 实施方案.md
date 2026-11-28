@@ -98,7 +98,7 @@ flowchart TD
 ### 2.2 架构约束
 
 - Result Domain 不依赖 SQLite。
-- Result Domain 不依赖 egui。
+- Result Domain 不依赖 gpui。
 - Result 不保存大型二进制内容。
 - Result 不重新计算 Quality Score。
 - Result 不修改 Engine 的原始分析结果。

@@ -575,6 +575,12 @@ pub struct DesktopState {
     pub selected_diagnostic: Option<String>,
     /// Selected class in the Result Explorer list.
     pub selected_class: Option<String>,
+    /// Whether a floating layer owns the keyboard right now (the native open
+    /// dialog, an error detail sheet). gpui has no queryable popup registry, so
+    /// the shell swaps its [`crate::commands::OVERLAY_CONTEXT`] in on this flag
+    /// and a workbench shortcut such as ⌘W stops acting behind the layer (§10.6).
+    /// Kept as explicit state, never inferred from a widget tree.
+    pub overlay_open: bool,
 }
 
 impl Default for DesktopState {
@@ -599,6 +605,7 @@ impl Default for DesktopState {
             selected_artifact: None,
             selected_diagnostic: None,
             selected_class: None,
+            overlay_open: false,
         }
     }
 }

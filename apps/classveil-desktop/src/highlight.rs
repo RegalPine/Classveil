@@ -222,6 +222,48 @@ pub fn highlight_line(line: &str, state: &mut LineState) -> Vec<Span> {
     spans
 }
 
+/// Advances the carry-over state across one line *without* producing spans.
+///
+/// Only block comments survive a line break, so this walks the line looking for
+/// comment and string boundaries and nothing else. It exists so a far page jump
+/// can seed [`LineState`] for the rows it is about to paint at character-scan
+/// cost instead of paying for a full lexical colouring of every row above them
+/// (M6 render budget: one frame's lexing must stay `O(rows it paints)`). The two
+/// functions must agree on the state, which
+/// `block_comment_tail_matches_the_colorer_state` asserts line by line.
+pub fn block_comment_tail(line: &str, state: &mut LineState) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.in_block_comment {
+            let (end, closed) = find_block_comment_end(&chars, i);
+            if !closed {
+                // The rest of the line is comment; still inside on the next one.
+                return;
+            }
+            state.in_block_comment = false;
+            i = (end + 2).min(chars.len());
+            continue;
+        }
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            // A line comment swallows the rest of the line, comment state aside.
+            return;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            state.in_block_comment = true;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            // Deliberately the same skip the colorer uses, so a `/*` written
+            // inside a string cannot open a comment here either.
+            i = find_literal_end(&chars, i, c);
+            continue;
+        }
+        i += 1;
+    }
+}
+
 /// Whether the digit at `i` continues an identifier (e.g. `x2`) rather than
 /// starting a numeric literal.
 fn starts_word(chars: &[char], i: usize) -> bool {
@@ -276,6 +318,45 @@ fn is_ident_part(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
+/// The byte ranges of a coloured line, ready for gpui's
+/// [`StyledText::with_runs`](gpui::StyledText::with_runs).
+///
+/// Two facts make this a real function rather than a cast: a `TextRun` measures
+/// **UTF-8 bytes** (not characters, not UTF-16 units), and the runs must tile the
+/// line with no gap and no overlap — the renderer debug-asserts both. So this owns
+/// the padding: a span sequence that skips text, or carries text the line does not
+/// contain, still yields a tileable run list instead of a broken frame. Text the
+/// caller left out becomes an ordinary-text run; text that cannot be located is
+/// dropped rather than guessed at.
+#[must_use]
+pub fn span_runs(line: &str, spans: &[Span]) -> Vec<(std::ops::Range<usize>, TokenKind)> {
+    let mut runs = Vec::with_capacity(spans.len() + 1);
+    let mut cursor = 0usize;
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let rest = &line[cursor..];
+        let offset = if rest.starts_with(&span.text) {
+            Some(0)
+        } else {
+            rest.find(&span.text)
+        };
+        let Some(offset) = offset else { continue };
+        let start = cursor + offset;
+        let end = start + span.text.len();
+        if start > cursor {
+            runs.push((cursor..start, TokenKind::Normal));
+        }
+        runs.push((start..end, span.kind));
+        cursor = end;
+    }
+    if cursor < line.len() {
+        runs.push((cursor..line.len(), TokenKind::Normal));
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +402,35 @@ mod tests {
                 .any(|(k, t)| *k == TokenKind::String && t == "\"if (class) { }\"")
         );
         assert_eq!(rejoin(&runs), "String s = \"if (class) { }\";");
+    }
+
+    #[test]
+    fn block_comment_tail_matches_the_colorer_state() {
+        // The cheap scan is only allowed to stand in for the colorer where it
+        // decides *state*, so the two must never disagree about whether a line
+        // ends inside a block comment — including comment markers hidden in a
+        // line comment, a string, a char literal or an escaped quote.
+        let corpus = [
+            "int a = 1;",
+            "// /* not an opening */",
+            "/* opens",
+            "still inside */ int b;",
+            "String s = \"/* in a string */\";",
+            "char c = '\\\"'; /* after an escaped quote */",
+            "/* one */ /* two */",
+            "/* unterminated",
+            "   */",
+            "a /* mid */ b /* tail",
+        ];
+        let mut scanned = LineState::default();
+        let mut coloured = LineState::default();
+        for line in corpus {
+            block_comment_tail(line, &mut scanned);
+            let mut probe = coloured;
+            let _ = highlight_line(line, &mut probe);
+            assert_eq!(scanned, probe, "state after {line:?}");
+            coloured = probe;
+        }
     }
 
     #[test]
@@ -397,5 +507,90 @@ mod tests {
                 .any(|(k, t)| *k == TokenKind::String && t == "\"oops")
         );
         assert_eq!(rejoin(&runs), "String s = \"oops");
+    }
+
+    /// The invariant `with_runs` debug-asserts: the runs tile the line exactly.
+    fn assert_tiles(line: &str, spans: &[Span]) {
+        let runs = span_runs(line, spans);
+        let mut cursor = 0;
+        for (range, _) in &runs {
+            assert_eq!(range.start, cursor, "gap or overlap at {cursor}");
+            assert!(
+                line.is_char_boundary(range.start) && line.is_char_boundary(range.end),
+                "run {range:?} splits a character"
+            );
+            cursor = range.end;
+        }
+        assert_eq!(cursor, line.len(), "the runs stop short of the line end");
+    }
+
+    #[test]
+    fn lexer_spans_tile_every_line_in_bytes() {
+        // Byte lengths, not character counts: a CJK line is where an off-by-3
+        // would appear.
+        let lines = [
+            "public class Foo {",
+            "    // 中文注释 with 数据",
+            "    String s = \"literal 值\";",
+            "    /* block\n * across */",
+            "",
+            "  ",
+            "42 /* tail",
+        ];
+        for line in lines {
+            let mut state = LineState::default();
+            let spans = highlight_line(line, &mut state);
+            assert_tiles(line, &spans);
+        }
+    }
+
+    #[test]
+    fn skipped_text_becomes_an_ordinary_run_and_not_a_panic() {
+        // A caller that reports only the coloured tokens must still tile.
+        let line = "a public b";
+        let spans = vec![Span {
+            text: "public".to_owned(),
+            kind: TokenKind::Keyword,
+        }];
+        let runs = span_runs(line, &spans);
+        assert_tiles(line, &spans);
+        assert_eq!(
+            runs,
+            vec![
+                (0..2, TokenKind::Normal),
+                (2..8, TokenKind::Keyword),
+                (8..10, TokenKind::Normal)
+            ]
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_in_the_line_is_dropped_not_placed() {
+        let line = "class Foo";
+        let spans = vec![
+            Span {
+                text: "class".to_owned(),
+                kind: TokenKind::Keyword,
+            },
+            Span {
+                text: "Bar".to_owned(),
+                kind: TokenKind::Type,
+            },
+        ];
+        let runs = span_runs(line, &spans);
+        assert_tiles(line, &spans);
+        assert_eq!(runs.len(), 2, "the phantom span contributes nothing");
+        assert_eq!(
+            runs[1],
+            (5..9, TokenKind::Normal),
+            "an unplaced span must not push `Foo` out of its own bytes"
+        );
+    }
+
+    #[test]
+    fn an_empty_line_and_an_empty_sequence_are_both_legal() {
+        assert!(span_runs("", &[]).is_empty());
+        let line = "x";
+        assert_eq!(span_runs(line, &[]), vec![(0..1, TokenKind::Normal)]);
     }
 }

@@ -7,7 +7,7 @@
 - **状态**：设计基线
 - **适用产品**：Classveil
 - **适用组件**：Classveil Desktop、Classveil CLI、Agent Skill
-- **技术栈**：Rust、egui/eframe、clap、SQLite
+- **技术栈**：Rust、gpui、clap、SQLite
 
 ---
 
@@ -349,7 +349,7 @@ Desktop 产品名称：
 
 **Classveil Desktop**
 
-采用 Rust + egui/eframe。
+采用 Rust + gpui。
 
 ### 6.2 平台分发格式
 

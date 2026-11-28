@@ -1,5 +1,10 @@
 # JRX-M5-ACCEPTANCE-001 — Classveil Application Ready 阶段验收报告
 
+> 迁移顶注（2026-11-28）：本报告记录该里程碑当时的验收事实，其 Desktop 渲染后端为
+> egui/eframe；该后端已在后续里程碑整体迁移为 gpui `=0.2.2`（决策见 JRX-TECH-013
+> ADR-013，复跑证据见 `m6-crossplatform-checklist.md` §7）。迁移不改变本报告关于状态层、
+> 呈现层与集成契约的判定，仅使其中「渲染正确」类结论的后端名称失效。
+
 > 规范：`JRX-M5-WF-112：Application Integration Testing 实施方案` §22–§23。
 > 范围：M5 Application Ready（WF-101 … WF-112）——Application Layer、Runtime、
 > Infrastructure、CLI、Desktop、Agent Skill 的产品级组合与集成验收。

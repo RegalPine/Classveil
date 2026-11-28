@@ -708,7 +708,7 @@ M0 实施阶段统一遵循以下决策：
 | Platform | 独立平台抽象 |
 | 构建元数据 | 统一 BuildInfo |
 | CLI | clap |
-| Desktop | egui/eframe |
+| Desktop | gpui |
 | Agent Skill | Markdown 工作流 + CLI |
 | 反编译引擎 | 完全自研 |
 

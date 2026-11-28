@@ -1944,7 +1944,7 @@ JRX-CORE 系列完成后，核心引擎规范不再继续拆分扩展。
 10. Cache & Persistence Architecture。
 11. SQLite 数据架构。
 12. Artifact Storage Architecture。
-13. Desktop Architecture（egui/eframe）。
+13. Desktop Architecture（gpui）。
 14. CLI Architecture（clap）。
 15. Agent Skill Integration。
 16. Logging & Diagnostics。

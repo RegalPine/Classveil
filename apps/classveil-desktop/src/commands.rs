@@ -2,23 +2,46 @@
 //!
 //! Shortcuts are a *contract*, not rendering: which key means which action and
 //! which modifier each platform advertises are decided here as pure data so
-//! headless CI can gate them (§11.1). `app` is the only module that turns an
-//! [`egui::Key`] into a [`Key`] and calls [`action_for`], and it always asks
-//! egui for the *platform-correct* command modifier (`Modifiers::command` is
-//! ⌘ on macOS and Ctrl on Windows/Linux), so one binding table serves all three.
+//! headless CI can gate them (§11.1). [`BINDINGS`] is framework-free; only
+//! [`key_bindings`] translates it into gpui [`KeyBinding`]s, which `app` hands to
+//! `App::bind_keys` once at startup. The translation is one-way and total — every
+//! row of the table must be expressible, and a test asserts it is.
 //!
 //! The deliberate rule: **no bare letter or digit bindings.** Every
 //! alphabetic action requires the command modifier, so typing into a path
 //! field, the find box or a note never triggers a command — the same hazard on
 //! every platform (§10.6).
 //!
-//! Clipboard actions are a special case and are resolved through
-//! [`action_for_event`] instead of the key table. The input backend turns
-//! ⌘X / ⌘C / ⌘V (and the Windows Shift+Insert variants) into [`Event::Cut`],
-//! [`Event::Copy`] and [`Event::Paste`] *before* any key event is delivered, so
-//! a `⌘C`-style binding can never be observed as a key press on any platform.
-//! Modelling them as events is what keeps this table a truthful contract, and
-//! it is also exactly the §10.6 mapping (复制 Ctrl/⌘+C, 粘贴 Ctrl/⌘+V).
+//! Clipboard actions are now key-bound (`⌘C` → [`Action::CopyPath`]), which egui
+//! could not do: its input backend converted ⌘X/⌘C/⌘V into copy/paste *events*
+//! before any key event was delivered, so the binding could never be observed and
+//! the table had to model them separately. gpui delivers a plain keystroke, so the
+//! contract is honest here. `⌘X` stays **unbound on purpose** — a path field is
+//! never *moved*, and an unrequested cut would delete text the user did not mean
+//! to remove. Typing into a focused field is safe because the field binds its own
+//! `TextInput` key context, which outranks `workbench` (§10.6).
+
+use gpui::KeyBinding;
+
+// The shell's action vocabulary, as gpui actions. Names match the [`Action`]
+// variants one-for-one so the keymap cannot drift from the contract table.
+gpui::actions!(
+    classveil,
+    [
+        FindFocus, FindNext, FindPrev, CloseTab, NextTab, PrevTab, Refresh, CancelTask, CopyPath,
+        PastePath
+    ]
+);
+
+/// The key context the workbench's own bindings live in.
+pub const CONTEXT: &str = "workbench";
+
+/// The context an open floating layer installs *instead of* [`CONTEXT`]. gpui
+/// has no `Popup::is_any_open` to ask, so the shell keys the swap off the
+/// explicit [`crate::state::DesktopState::overlay_open`] flag: while a layer owns
+/// the keyboard no workbench binding matches, so ⌘W cannot close a tab the user
+/// cannot see (§10.6).
+pub const OVERLAY_CONTEXT: &str = "overlay";
 
 /// The keys that appear in the binding table. Anything else is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +50,12 @@ pub enum Key {
     F,
     /// `W`.
     W,
+    /// `C`.
+    C,
+    /// `V`.
+    V,
+    /// `X`, listed so the table can state that it is *not* bound.
+    X,
     /// `Tab`.
     Tab,
     /// `F3`.
@@ -51,17 +80,6 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
-/// A clipboard event the backend delivers instead of a key press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// `Ctrl`/`⌘`+X, delivered as a cut request.
-    Cut,
-    /// `Ctrl`/`⌘`+C, delivered as a copy request.
-    Copy,
-    /// `Ctrl`/`⌘`+V with the clipboard text already resolved.
-    Paste,
-}
-
 /// An action the UI can perform without the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -81,9 +99,9 @@ pub enum Action {
     Refresh,
     /// Request cancellation of the running task.
     CancelTask,
-    /// Copy the active page's path field to the clipboard (`Copy` event).
+    /// Copy the active page's path field to the clipboard (`⌘C` / Ctrl+C).
     CopyPath,
-    /// Paste the clipboard into the active page's path field (`Paste` event).
+    /// Paste the clipboard into the active page's path field (`⌘V` / Ctrl+V).
     PastePath,
 }
 
@@ -160,6 +178,16 @@ const BINDINGS: &[Binding] = &[
         modifiers: NONE,
         action: Action::CancelTask,
     },
+    Binding {
+        key: Key::C,
+        modifiers: M,
+        action: Action::CopyPath,
+    },
+    Binding {
+        key: Key::V,
+        modifiers: M,
+        action: Action::PastePath,
+    },
 ];
 
 /// Resolves a key press to an action, or `None` when nothing is bound.
@@ -175,19 +203,6 @@ pub fn action_for(key: Key, modifiers: Modifiers) -> Option<Action> {
         .iter()
         .find(|binding| binding.key == key && binding.modifiers == modifiers)
         .map(|binding| binding.action)
-}
-
-/// Resolves a clipboard event to its path action.
-///
-/// `Cut` is deliberately unbound: a path field is never *moved*, and an
-/// unrequested cut would delete text the user did not mean to remove.
-#[must_use]
-pub fn action_for_event(event: Event) -> Option<Action> {
-    match event {
-        Event::Copy => Some(Action::CopyPath),
-        Event::Paste => Some(Action::PastePath),
-        Event::Cut => None,
-    }
 }
 
 /// The platform-specific shortcut label shown in the UI and the checklist:
@@ -221,8 +236,7 @@ pub fn shortcut_label(action: Action, os: &str) -> String {
 }
 
 /// Every action that has a binding, in table order (used by the shortcuts
-/// help panel so the UI cannot drift from the table). Clipboard actions are
-/// event-bound rather than key-bound, so they are appended from the event map.
+/// help panel so the UI cannot drift from the table).
 #[must_use]
 pub fn bound_actions() -> Vec<Action> {
     let mut seen: Vec<Action> = Vec::new();
@@ -231,14 +245,74 @@ pub fn bound_actions() -> Vec<Action> {
             seen.push(binding.action);
         }
     }
-    for event in [Event::Copy, Event::Paste] {
-        if let Some(action) = action_for_event(event)
-            && !seen.contains(&action)
-        {
-            seen.push(action);
-        }
-    }
     seen
+}
+
+/// The gpui keystroke spelling of one contract row, or `None` for a key the
+/// translation cannot name.
+///
+/// Lower-case letters are deliberate: gpui's keystroke parser reads an uppercase
+/// single letter as *Shift + that letter*, so `⌘C` must be written `cmd-c`.
+#[must_use]
+pub fn keystroke(key: Key, modifiers: Modifiers) -> Option<String> {
+    let name = match key {
+        Key::F => "f",
+        Key::W => "w",
+        Key::C => "c",
+        Key::V => "v",
+        Key::X => "x",
+        Key::Tab => "tab",
+        Key::F3 => "f3",
+        Key::F5 => "f5",
+        Key::Escape => "escape",
+        Key::Other => return None,
+    };
+    let mut out = String::new();
+    if modifiers.command {
+        out.push_str("cmd-");
+    }
+    if modifiers.alt {
+        out.push_str("alt-");
+    }
+    if modifiers.shift {
+        out.push_str("shift-");
+    }
+    out.push_str(name);
+    Some(out)
+}
+
+/// Translates [`BINDINGS`] into the gpui keymap the shell binds at startup.
+///
+/// Every row must translate: a silently dropped binding would make the help panel
+/// advertise a shortcut that does nothing, so an untranslatable key is a bug rather
+/// than a skip — hence `expect`.
+///
+/// `KeyBinding::new` is generic over the action, so the table cannot be mapped
+/// through one call: gpui 0.2.2 accepts a `Box<dyn Action>` only through
+/// `KeyBinding::load`, which additionally demands a private keyboard mapper. Each
+/// row therefore spells its own action out, which also keeps the list auditable —
+/// an action that exists but is never bound shows up as a missing arm.
+#[must_use]
+pub fn key_bindings() -> Vec<KeyBinding> {
+    BINDINGS
+        .iter()
+        .map(|binding| {
+            let keystroke = keystroke(binding.key, binding.modifiers)
+                .expect("every bound key has a gpui keystroke spelling");
+            match binding.action {
+                Action::FindFocus => KeyBinding::new(&keystroke, FindFocus, Some(CONTEXT)),
+                Action::FindNext => KeyBinding::new(&keystroke, FindNext, Some(CONTEXT)),
+                Action::FindPrev => KeyBinding::new(&keystroke, FindPrev, Some(CONTEXT)),
+                Action::CloseTab => KeyBinding::new(&keystroke, CloseTab, Some(CONTEXT)),
+                Action::NextTab => KeyBinding::new(&keystroke, NextTab, Some(CONTEXT)),
+                Action::PrevTab => KeyBinding::new(&keystroke, PrevTab, Some(CONTEXT)),
+                Action::Refresh => KeyBinding::new(&keystroke, Refresh, Some(CONTEXT)),
+                Action::CancelTask => KeyBinding::new(&keystroke, CancelTask, Some(CONTEXT)),
+                Action::CopyPath => KeyBinding::new(&keystroke, CopyPath, Some(CONTEXT)),
+                Action::PastePath => KeyBinding::new(&keystroke, PastePath, Some(CONTEXT)),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -252,7 +326,7 @@ mod tests {
     fn every_binding_resolves_and_every_action_is_reachable() {
         // The same table must answer for ⌘ and Ctrl: each key binding resolves
         // to its action, and each action has a label (TECH-019 §10.6).
-        let mut reachable = vec![Action::CopyPath, Action::PastePath];
+        let mut reachable: Vec<Action> = Vec::new();
         for binding in BINDINGS {
             assert_eq!(
                 action_for(binding.key, binding.modifiers),
@@ -269,7 +343,7 @@ mod tests {
         );
         assert_eq!(
             bound_actions().len(),
-            BINDINGS.len() + 2,
+            BINDINGS.len(),
             "each action owns exactly one route"
         );
     }
@@ -278,7 +352,7 @@ mod tests {
     fn letter_bindings_never_fire_without_the_command_modifier() {
         // A bare letter must not hijack typing in a text field, on any platform.
         for binding in BINDINGS {
-            let letter = matches!(binding.key, Key::F | Key::W);
+            let letter = matches!(binding.key, Key::F | Key::W | Key::C | Key::V | Key::X);
             if letter {
                 assert!(
                     binding.modifiers.command,
@@ -292,15 +366,86 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_actions_come_from_events_and_cut_is_unbound() {
-        assert_eq!(action_for_event(Event::Copy), Some(Action::CopyPath));
-        assert_eq!(action_for_event(Event::Paste), Some(Action::PastePath));
+    fn clipboard_shortcuts_are_bound_but_cut_is_not() {
+        // gpui delivers ⌘C/⌘V as key presses, so the table has to bind them —
+        // egui's Copy/Paste events are gone and no action rides them any more.
+        assert_eq!(action_for(Key::C, M), Some(Action::CopyPath));
+        assert_eq!(action_for(Key::V, M), Some(Action::PastePath));
         // A cut would delete a path the user only meant to copy.
-        assert_eq!(action_for_event(Event::Cut), None);
+        assert_eq!(action_for(Key::X, M), None);
+        assert_eq!(action_for(Key::X, NONE), None);
         // Both are reachable from the help list, so the panel cannot omit them.
         let actions = bound_actions();
         assert!(actions.contains(&Action::CopyPath));
         assert!(actions.contains(&Action::PastePath));
+        // `Cut` is not even an action any more: the only cut the workbench can
+        // perform is the one inside a text field, which `input` owns.
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::CopyPath | Action::PastePath
+        ) && shortcut_label(*action, MAC).ends_with('X')));
+    }
+
+    /// The Rust identifier of a table action, which is also the tail of the name
+    /// gpui registers it under.
+    fn action_name(action: Action) -> &'static str {
+        match action {
+            Action::FindFocus => "FindFocus",
+            Action::FindNext => "FindNext",
+            Action::FindPrev => "FindPrev",
+            Action::CloseTab => "CloseTab",
+            Action::NextTab => "NextTab",
+            Action::PrevTab => "PrevTab",
+            Action::Refresh => "Refresh",
+            Action::CancelTask => "CancelTask",
+            Action::CopyPath => "CopyPath",
+            Action::PastePath => "PastePath",
+        }
+    }
+
+    #[test]
+    fn keystrokes_spelled_for_gpui_are_lower_case_and_ordered() {
+        // gpui reads an uppercase single letter as *Shift + that letter*, so the
+        // command-qualified letters must be spelled lower-case or ⌘⇧C would be
+        // what actually gets bound.
+        assert_eq!(keystroke(Key::C, M).as_deref(), Some("cmd-c"));
+        assert_eq!(keystroke(Key::F, M).as_deref(), Some("cmd-f"));
+        assert_eq!(keystroke(Key::F3, SHIFT).as_deref(), Some("shift-f3"));
+        assert_eq!(keystroke(Key::Tab, MS).as_deref(), Some("cmd-shift-tab"));
+        assert_eq!(keystroke(Key::Escape, NONE).as_deref(), Some("escape"));
+        assert_eq!(keystroke(Key::Other, M), None);
+    }
+
+    #[test]
+    fn every_table_row_translates_to_a_gpui_binding() {
+        // `KeyBinding::new` panics on an unparseable keystroke and on a malformed
+        // context, so merely building the table is the startup guarantee the shell
+        // needs; the rest checks that nothing was silently re-labelled.
+        let bindings = key_bindings();
+        assert_eq!(
+            bindings.len(),
+            BINDINGS.len(),
+            "no row is dropped on the way to the keymap"
+        );
+        for (binding, row) in bindings.iter().zip(BINDINGS) {
+            assert_eq!(
+                binding.keystrokes().len(),
+                1,
+                "{:?} binds a single chord",
+                row.action
+            );
+            assert_eq!(
+                binding.action().name(),
+                format!("classveil::{}", action_name(row.action)),
+                "{:?} reaches its own action",
+                row.action
+            );
+            assert!(
+                binding.predicate().is_some(),
+                "{:?} stays inside the workbench context",
+                row.action
+            );
+        }
     }
 
     #[test]

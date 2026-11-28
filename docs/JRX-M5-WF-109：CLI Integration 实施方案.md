@@ -1139,7 +1139,7 @@ cli/
 
 - Desktop Bootstrap。
 - ApplicationContext 接入。
-- egui/eframe 主窗口。
+- gpui 主窗口。
 - Workspace 与导航结构。
 - Project 管理界面。
 - Input 管理界面。

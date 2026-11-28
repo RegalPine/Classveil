@@ -11,7 +11,7 @@
 | Job | 内容 | 阻断合并 |
 |---|---|---|
 | quality | fmt / clippy -D warnings / check / test / doc-test / doc build（全部 --locked） | 是 |
-| msrv | `cargo +1.88.0 check --workspace --locked`（与 workspace rust-version 同步） | 是 |
+| msrv | `cargo +1.89.0 check --workspace --locked`（与 workspace rust-version 同步） | 是 |
 | dependency | cargo deny check + cargo audit | 是 |
 | architecture | scripts/architecture-check.py（冻结依赖矩阵 + 循环检测） | 是 |
 | cross-platform | ubuntu / windows / macos 原生 Runner check + test | 是 |
@@ -25,7 +25,7 @@
 ## Toolchain 一致性
 
 - 唯一版本来源：仓库 `rust-toolchain.toml`（1.99.1）；CI 通过 `rustup show active-toolchain` 自动安装，不另行指定版本。
-- MSRV Job 独立安装 1.88.0；MSRV 变更须同步修改 workflow 与 toolchain.md。
+- MSRV Job 独立安装 1.89.0；MSRV 变更须同步修改 workflow 与 toolchain.md。
 - 第三方 Action 固定主版本（checkout@v4、rust-cache@v2、install-action@v2）；正式强化时可固定 Commit SHA。
 
 ## 缓存

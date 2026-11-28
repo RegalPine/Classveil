@@ -73,8 +73,8 @@
 | 技术领域 | 技术选型 | 主要职责 |
 |---|---|---|
 | 系统语言 | Rust | 核心系统开发 |
-| GUI | egui | 即时模式 GUI |
-| GUI Framework | eframe | Desktop 应用运行框架 |
+| GUI | gpui | Desktop 渲染后端、事件循环与键位表 |
+| GUI Event Pump | futures | 后台结果回流主循环的 channel 与 Stream |
 | CLI | clap | 命令行参数解析 |
 | 数据库 | SQLite | 项目、任务、配置和元数据 |
 | 数据访问 | Rust SQLite 驱动与 Repository 抽象 | 持久化访问 |
@@ -96,7 +96,7 @@
 - 不允许通过不必要的 `unsafe` 绕过数据边界和生命周期约束。
 - 对必须使用 `unsafe` 的场景，必须提供安全性说明和专项测试。
 
-**egui/eframe**
+**gpui**
 
 - 仅用于 Desktop 表现层。
 - UI 组件不得直接承担业务编排。
@@ -131,7 +131,7 @@ Classveil 采用六层架构：
 ```mermaid
 flowchart TB
     subgraph P["Presentation Layer"]
-        GUI["Desktop / egui"]
+        GUI["Desktop / gpui"]
         CLI["CLI / clap"]
         SKILL["Agent Skill"]
     end
@@ -867,7 +867,7 @@ Desktop 和 CLI 必须使用同一 Workspace 和核心 Crate。
 | ADR | 决策 | 结论 |
 |---|---|---|
 | ADR-001 | 核心语言 | Rust |
-| ADR-002 | Desktop GUI | egui/eframe |
+| ADR-002 | Desktop GUI | egui/eframe（M7 由 ADR-013 变更为 gpui） |
 | ADR-003 | CLI 框架 | clap |
 | ADR-004 | 本地元数据数据库 | SQLite |
 | ADR-005 | 反编译引擎 | 完全自研 |

@@ -18,7 +18,7 @@
 | Engine Support | 位操作、数据结构 | （M1 起按需） |
 | Application Support | 任务与配置 | （M5 起按需） |
 | Infrastructure | 持久化与存储 | tracing-subscriber、tracing-appender、directories |
-| Presentation | 用户交互 | （clap/egui 后续阶段） |
+| Presentation | 用户交互 | （clap、gpui） |
 | Development | 测试与检查工具 | tempfile；cargo-deny/cargo-audit 为环境工具不入依赖树 |
 
 ## Crate 依赖白名单
@@ -31,7 +31,7 @@
 | Infrastructure | 存储、日志、文件适配 | 反编译算法 |
 | Platform | 操作系统适配 | 领域业务逻辑 |
 | CLI | clap（后续）、Application API | 独立业务实现 |
-| Desktop | egui/eframe（后续）、Application API | 独立业务实现 |
+| Desktop | gpui（`=0.2.2`）、futures、rfd、Application API | 独立业务实现 |
 
 ## 准入流程
 

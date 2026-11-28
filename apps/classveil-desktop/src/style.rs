@@ -12,21 +12,21 @@
 //! Two halves, deliberately:
 //! * the **token tables** ([`Palette`], [`LIGHT`], [`DARK`], [`space`],
 //!   [`radius`], [`layout`], [`text`], [`Tone`], [`tone_for_status`], …) are
-//!   plain data with no egui type in their signature, so they are unit-testable
-//!   on a headless host and can be asserted straight against the prototype
-//!   hex values;
-//! * the **mapping** ([`visuals`], [`apply`]) turns those tokens into
-//!   `egui::Visuals` / `egui::Style`.
+//!   plain data with no UI-framework type in their signature, so they are
+//!   unit-testable on a headless host and can be asserted straight against the
+//!   prototype hex values.
 //!
-//! Like [`crate::fonts`], this module is a *registered* exception to the crate
-//! rule "only the shell renders with egui" (see the crate docs): it configures
-//! a `Context`, it never creates a widget, reads a frame or touches `eframe`.
-//! The boundary is guarded by a unit test.
+//! The former **mapping** half (`color` / `hairline` / `visuals` / `apply`) left
+//! with the egui backend: gpui has no global `Visuals` or `Style` to install, so
+//! a token is applied per element. That conversion lives in
+//! [`crate::widgets::theme`], which belongs to the render surface; this module is
+//! framework-free by construction rather than by registered exception, and a unit
+//! test guards that no framework type can even be named here.
 //!
 //! Typography: the prototype names Titillium Web / Plus Jakarta Sans / Spline
 //! Sans Mono. Classveil ships no font binary and never downloads one, so the
-//! bundled egui families stay in charge; what *is* honoured here is the token
-//! scale (sizes, line heights) and the CJK fallback chain from
+//! platform faces gpui registers stay in charge; what *is* honoured here is the
+//! token scale (sizes, line heights) and the CJK fallback chain from
 //! [`crate::fonts`], which is what makes the Chinese labels render.
 
 use crate::state::Theme;
@@ -420,149 +420,21 @@ pub mod text {
     pub const MONO_SM: f32 = 11.0;
 }
 
-// --- egui mapping ----------------------------------------------------------
-
-/// Converts a token into an opaque egui colour.
-#[must_use]
-pub fn color(rgb: Rgb) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        ((rgb >> 16) & 0xFF) as u8,
-        ((rgb >> 8) & 0xFF) as u8,
-        (rgb & 0xFF) as u8,
-    )
-}
-
-/// The 1px hairline that carries all hierarchy in this system.
-#[must_use]
-pub fn hairline(p: &Palette) -> egui::Stroke {
-    egui::Stroke::new(1.0_f32, color(p.outline_variant))
-}
-
-/// Builds the prototype's `Visuals` for one palette.
-///
-/// Hierarchy comes from tonal layers plus hairlines, so shadows stay at zero
-/// everywhere except floating surfaces (the prototype reserves ambient shadow
-/// for popups, menus and modals).
-#[must_use]
-pub fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
-    let mut visuals = if dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.dark_mode = dark;
-    visuals.override_text_color = Some(color(p.on_surface));
-    visuals.panel_fill = color(p.container_low);
-    visuals.window_fill = color(p.container_lowest);
-    visuals.window_stroke = hairline(p);
-    visuals.faint_bg_color = color(p.container_high);
-    visuals.extreme_bg_color = color(p.container_lowest);
-    visuals.text_edit_bg_color = Some(color(p.container_lowest));
-    visuals.code_bg_color = color(p.container_low);
-    visuals.hyperlink_color = color(p.secondary);
-    visuals.warn_fg_color = color(p.warning);
-    visuals.error_fg_color = color(p.error);
-    visuals.window_corner_radius = egui::CornerRadius::from(radius::MD as u8);
-    visuals.menu_corner_radius = egui::CornerRadius::from(radius::DEFAULT as u8);
-    // egui measures blur/spread in integer device pixels; the prototype's
-    // `shadow-md` / `shadow-lg` ambient levels map onto its 4px / 8px blur.
-    visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 4],
-        blur: 16,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(20),
-    };
-    visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(20),
-    };
-    visuals.striped = false;
-    visuals.button_frame = true;
-    visuals.collapsing_header_frame = false;
-    visuals.slider_trailing_fill = true;
-    visuals.window_highlight_topmost = false;
-
-    let state = |bg_fill: Rgb, weak: Rgb, stroke: Rgb, corner: f32| egui::style::WidgetVisuals {
-        bg_fill: color(bg_fill),
-        weak_bg_fill: color(weak),
-        bg_stroke: egui::Stroke::new(1.0_f32, color(stroke)),
-        fg_stroke: egui::Stroke::new(1.0_f32, color(p.on_surface)),
-        corner_radius: egui::CornerRadius::from(corner as u8),
-        expansion: 0.0,
-    };
-    visuals.widgets.noninteractive = state(
-        p.container_lowest,
-        p.container_low,
-        p.outline_variant,
-        radius::SM,
-    );
-    visuals.widgets.inactive = state(
-        p.container_lowest,
-        p.container_lowest,
-        p.outline_variant,
-        radius::DEFAULT,
-    );
-    visuals.widgets.hovered = state(p.container, p.container_low, p.outline, radius::DEFAULT);
-    visuals.widgets.active = state(p.container_high, p.container, p.primary, radius::DEFAULT);
-    visuals.widgets.open = state(p.container, p.container, p.outline, radius::DEFAULT);
-    visuals.selection.bg_fill = color(p.surface_variant);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, color(p.primary));
-    visuals
-}
-
-/// Applies the design system to a context: visuals, type scale, spacing, radii
-/// and the 100ms state-change animation the motion block specifies.
-pub fn apply(ctx: &egui::Context, theme: Theme) {
-    let p = palette(theme);
-    let mut style = (*ctx.style()).clone();
-    style.visuals = visuals(p, theme == Theme::Dark);
-    style.spacing.item_spacing = egui::vec2(space::SM, space::XS);
-    style.spacing.button_padding = egui::vec2(space::MD, space::XS);
-    style.spacing.slider_width = 120.0;
-    style.spacing.icon_width = layout::ICON;
-    style.spacing.icon_width_inner = layout::ICON - 6.0;
-    style.spacing.icon_spacing = space::XS;
-    style.spacing.menu_margin = space::SM.into();
-    style.spacing.combo_width = 120.0;
-    style.spacing.indent = space::LG;
-    style.spacing.window_margin = space::MD.into();
-    style.text_styles = [
-        (
-            egui::TextStyle::Small,
-            egui::FontId::proportional(text::LABEL_SM),
-        ),
-        (
-            egui::TextStyle::Body,
-            egui::FontId::proportional(text::BODY_MD),
-        ),
-        (
-            egui::TextStyle::Button,
-            egui::FontId::proportional(text::LABEL_LG),
-        ),
-        (
-            egui::TextStyle::Heading,
-            egui::FontId::proportional(text::HEADLINE_MD),
-        ),
-        (
-            egui::TextStyle::Monospace,
-            egui::FontId::monospace(text::MONO_MD),
-        ),
-    ]
-    .into();
-    style.animation_time = 0.1;
-    ctx.set_style(style);
-}
+// The egui mapping (`color` / `hairline` / `visuals` / `apply`) is gone: gpui has
+// no global style to install, so tokens are attached per element by
+// `crate::widgets::theme`. Nothing below this line may name a framework type.
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_egui_surface_stays_confined_to_the_token_mapping() {
-        // Second registered exception after fonts.rs: configuring a Context is
-        // allowed, building a widget or driving a frame is not.
+    fn no_framework_type_can_be_named_from_the_token_layer() {
+        // This module used to be a *registered exception* allowed to build an
+        // `egui::Visuals`. After the gpui migration it is not an exception at all:
+        // the mapping moved to `widgets::theme`, so the strongest statement the
+        // boundary can make is a positive one — the module body cannot name any
+        // framework type, old or new.
         let source = include_str!("style.rs");
         let code = source
             .split("#[cfg(test)]")
@@ -575,20 +447,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for forbidden in [
-            "eframe",
-            "CentralPanel",
-            "TopBottomPanel",
-            "SidePanel",
-            ".button(",
-            ".label(",
-            "fn update",
-            "Ui::new",
-            ".show(",
+            "egui", "eframe", "epaint", "gpui", "div(", "Window", "Context", "Render", "Hsla",
+            "Color32",
         ] {
             assert!(
                 !code.contains(forbidden),
-                "style.rs must not use {forbidden}"
+                "style.rs must not be able to name {forbidden}"
             );
+        }
+        // And the mapping it used to own is really gone, not renamed in place.
+        for removed in ["fn visuals", "fn apply", "fn color", "fn hairline"] {
+            assert!(!code.contains(removed), "style.rs still carries {removed}");
         }
     }
 
@@ -745,64 +614,6 @@ mod tests {
     fn theme_selects_the_matching_palette() {
         assert_eq!(palette(Theme::Light), &LIGHT);
         assert_eq!(palette(Theme::Dark), &DARK);
-        assert_eq!(color(0x9B_2F_00), egui::Color32::from_rgb(0x9B, 0x2F, 0x00));
-    }
-
-    #[test]
-    fn visuals_reproduce_the_prototype_layers() {
-        let p = palette(Theme::Light);
-        let v = visuals(p, false);
-        assert!(!v.dark_mode);
-        assert_eq!(v.panel_fill, color(p.container_low));
-        assert_eq!(v.window_fill, color(p.container_lowest));
-        assert_eq!(v.selection.bg_fill, color(p.surface_variant));
-        assert_eq!(v.error_fg_color, color(p.error));
-        assert_eq!(
-            v.widgets.inactive.corner_radius,
-            egui::CornerRadius::from(6)
-        );
-        // The ambient shadow is reserved for floating surfaces only.
-        assert_eq!(v.window_shadow.spread, 0);
-        assert!(v.popup_shadow.blur > 0);
-        let dark = visuals(palette(Theme::Dark), true);
-        assert!(dark.dark_mode);
-        assert_eq!(dark.panel_fill, color(DARK.container_low));
-    }
-
-    #[test]
-    fn apply_installs_the_scale_without_touching_the_font_chain() {
-        let ctx = egui::Context::default();
-        let before = ctx
-            .style()
-            .text_styles
-            .get(&egui::TextStyle::Body)
-            .cloned()
-            .expect("egui ships a body style");
-        apply(&ctx, Theme::Light);
-        let after = ctx.style();
-        assert_eq!(
-            after.text_styles[&egui::TextStyle::Body].size,
-            text::BODY_MD
-        );
-        assert_eq!(
-            after.text_styles[&egui::TextStyle::Heading].size,
-            text::HEADLINE_MD
-        );
-        assert_eq!(
-            after.text_styles[&egui::TextStyle::Monospace].size,
-            text::MONO_MD
-        );
-        assert_eq!(after.spacing.item_spacing.y, space::XS);
-        assert_eq!(after.animation_time, 0.1);
-        assert_eq!(after.visuals.panel_fill, color(LIGHT.container_low));
-        // Bundled families stay in charge; only the size changed here.
-        assert_eq!(
-            before.family,
-            after.text_styles[&egui::TextStyle::Body].family
-        );
-        // Both variants are applicable on a headless context.
-        apply(&ctx, Theme::Dark);
-        assert!(ctx.style().visuals.dark_mode);
     }
 
     #[test]

@@ -2,15 +2,15 @@
 //!
 //! These exercise the *headless* desktop surface — `bootstrap`, `view`,
 //! `runtime` — against the real shared [`ApplicationServices`] the same as the
-//! CLI does. The egui rendering in `app.rs` needs a display and is therefore
-//! not covered here; what these tests prove is the behaviourally important
-//! part: identical service calls, honest progress, real results and clean
-//! lifecycle (§15.3). The cross-platform decision layers `commands`, `fonts`,
-//! `filedialog` and `state` are likewise gated here: they are pure enough that
-//! Windows, macOS and Linux branches all run on one host (DT-027, DT-028).
+//! CLI does. The gpui rendering in `app.rs` needs a display and is therefore not
+//! covered here; what these tests prove is the behaviourally important part:
+//! identical service calls, honest progress, real results and clean lifecycle
+//! (§15.3). The cross-platform decision layers `commands`, `fonts`, `filedialog`
+//! and `state` are likewise gated here: they are pure enough that Windows, macOS
+//! and Linux branches all run on one host (DT-027, DT-028).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc::channel};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use classveil_application::assembly::ApplicationServices;
@@ -20,6 +20,28 @@ use classveil_desktop::bootstrap::DesktopBootstrap;
 use classveil_desktop::message::{CompletedSummary, DesktopMessage};
 use classveil_desktop::runtime::{DecompileSpec, TaskRunner};
 use classveil_desktop::view;
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+
+/// Waits for one message, the way `std::sync::mpsc::Receiver::recv_timeout` did.
+///
+/// The runtime channel became a `futures` unbounded one so the UI can `await` it
+/// (§7.2); a synchronous test has no executor to park in, so it polls inside the
+/// same window the timeout used to bound. A closed channel reads as *nothing
+/// arrived*, which is how the disconnection branch reached the caller before.
+fn recv_timeout<T>(rx: &mut UnboundedReceiver<T>, wait: Duration) -> Option<T> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Some(value),
+            Err(futures::channel::mpsc::TryRecvError::Closed) => return None,
+            Err(futures::channel::mpsc::TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Absolute path to a Java 8 corpus class at the repository root.
 fn corpus_class(name: &str) -> PathBuf {
@@ -67,7 +89,7 @@ fn run_decompile(
     project: &str,
     class: &Path,
 ) -> (String, Vec<DesktopMessage>) {
-    let (tx, rx) = channel::<DesktopMessage>();
+    let (tx, mut rx) = unbounded::<DesktopMessage>();
     let runner = TaskRunner::new(Arc::clone(services), tx);
     let spec = DecompileSpec {
         project_id: project.to_string(),
@@ -83,7 +105,7 @@ fn run_decompile(
         if started.elapsed() > Duration::from_secs(60) {
             panic!("decompile did not finish within 60s");
         }
-        let Ok(message) = rx.recv_timeout(Duration::from_millis(200)) else {
+        let Some(message) = recv_timeout(&mut rx, Duration::from_millis(200)) else {
             continue;
         };
         let done = matches!(
@@ -349,7 +371,7 @@ fn dt013_source_reads_happen_off_the_submitting_thread() {
     // pipeline on the caller's thread (DT-018 / §7.1). Measured here: the call
     // returns in well under the pipeline's wall time.
     let session = session();
-    let (tx, _rx) = channel::<DesktopMessage>();
+    let (tx, _rx) = unbounded::<DesktopMessage>();
     let runner = TaskRunner::new(Arc::clone(&session.services), tx);
     let started = Instant::now();
     let handle = runner.submit_decompile(DecompileSpec {
@@ -521,7 +543,7 @@ fn run_decompile_source(
     project: &str,
     source: InputSource,
 ) -> (String, Vec<DesktopMessage>) {
-    let (tx, rx) = std::sync::mpsc::channel::<DesktopMessage>();
+    let (tx, mut rx) = unbounded::<DesktopMessage>();
     let runner = TaskRunner::new(Arc::clone(services), tx);
     let handle = runner.submit_decompile(DecompileSpec {
         project_id: project.to_string(),
@@ -535,7 +557,7 @@ fn run_decompile_source(
         if started.elapsed() > Duration::from_secs(120) {
             panic!("decompile did not finish within 120s");
         }
-        let Ok(message) = rx.recv_timeout(Duration::from_millis(200)) else {
+        let Some(message) = recv_timeout(&mut rx, Duration::from_millis(200)) else {
             continue;
         };
         let done = matches!(
@@ -783,7 +805,7 @@ fn dt026_diagnostics_filter_and_anchor_flow() {
 fn dt027_shortcut_font_and_dialog_rules_hold_on_all_three_platforms() {
     use classveil_desktop::commands::{self, Action, Key, Modifiers};
     use classveil_desktop::filedialog::{self, INPUT_FILTERS};
-    use classveil_desktop::fonts::{self, Installed, Resolution};
+    use classveil_desktop::fonts::{self, Resolution};
     use classveil_desktop::state::{Page, PickTarget};
 
     let cmd = Modifiers {
@@ -804,16 +826,13 @@ fn dt027_shortcut_font_and_dialog_rules_hold_on_all_three_platforms() {
         Some(Action::PrevTab)
     );
     assert_eq!(commands::action_for(Key::F, Modifiers::default()), None);
-    // Copy / paste arrive as backend events, never as key presses.
-    assert_eq!(
-        commands::action_for_event(commands::Event::Copy),
-        Some(Action::CopyPath)
-    );
-    assert_eq!(
-        commands::action_for_event(commands::Event::Paste),
-        Some(Action::PastePath)
-    );
-    assert_eq!(commands::action_for_event(commands::Event::Cut), None);
+    // ⌘C / ⌘V are ordinary chords now. egui-winit turned them into *events* and
+    // the table needed an `Event` channel to see them; gpui delivers the
+    // keystroke, so one table answers for both (§10.6).
+    assert_eq!(commands::action_for(Key::C, cmd), Some(Action::CopyPath));
+    assert_eq!(commands::action_for(Key::V, cmd), Some(Action::PastePath));
+    // ⌘X is listed and deliberately unbound: Desktop has nothing to cut.
+    assert_eq!(commands::action_for(Key::X, cmd), None);
     for os in ["macos", "windows", "linux"] {
         let labels: Vec<String> = commands::bound_actions()
             .iter()
@@ -835,27 +854,30 @@ fn dt027_shortcut_font_and_dialog_rules_hold_on_all_three_platforms() {
 
     // §10.5: each platform probes only its own fonts; nothing present is a
     // report, never a panic, and the *other* platforms' tables are exercised
-    // from this host so a missing font directory cannot fail the gate.
-    let ctx = egui::Context::default();
+    // from this host so a missing font directory cannot fail the gate. Only the
+    // decision half runs here — the registration half needs a text system and is
+    // gated by `tests/gpui_smoke.rs`.
     for os in ["macos", "windows", "linux", "freebsd"] {
         assert_eq!(
             fonts::resolve(os, |_| false),
             Resolution::Builtin,
             "{os}: absence degrades"
         );
-        let outcome = fonts::install(
-            &ctx,
+        let source = fonts::bundled(
             os,
             |path| std::path::Path::new(path).exists(),
             |path| std::fs::read(path).ok(),
         );
-        match &outcome {
-            Installed::Extended { family } => assert!(!family.is_empty()),
-            Installed::Builtin { reason } => assert!(!reason.is_empty()),
+        match &source {
+            fonts::Source::Font { family, bytes } => {
+                assert!(!family.is_empty(), "{os}: a font needs a name");
+                assert!(!bytes.is_empty(), "{os}: a font needs contents");
+            }
+            fonts::Source::Builtin { reason } => assert!(!reason.is_empty()),
         }
         if os == "freebsd" {
             assert!(
-                matches!(outcome, Installed::Builtin { .. }),
+                matches!(source, fonts::Source::Builtin { .. }),
                 "an unlisted platform assumes nothing"
             );
         }

@@ -13,14 +13,26 @@ path = "src/main.rs"
 [dependencies]
 classveil-application.workspace = true
 classveil-infrastructure.workspace = true
-eframe = "0.33.3"
-egui = "0.33.3"
+gpui.workspace = true
+futures.workspace = true
 rfd.workspace = true
 tracing.workspace = true
+
+[features]
+# Escape hatch for macOS hosts whose Xcode lacks the Metal toolchain component:
+# `cargo check --features runtime-shaders` makes gpui stitch its shaders into
+# the binary and compile them on the device at launch instead of invoking
+# `xcrun metal` at build time. Default builds keep the shipped Metal path, so
+# this never changes what a release binary does. Recorded in
+# docs/engineering/dependency-registry.md (M7 migration audit).
+runtime-shaders = ["gpui/runtime_shaders"]
 
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
+# `test-support` is dev-only on purpose: it drags leak-detection, backtrace and
+# rand into the graph, which must not reach a release artefact.
+gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -694,7 +694,7 @@ Application Ports
 Infrastructure Adapters
 ```
 
-Application 不得直接依赖 SQLite、具体文件系统实现或 egui。
+Application 不得直接依赖 SQLite、具体文件系统实现或 gpui。
 
 ---
 

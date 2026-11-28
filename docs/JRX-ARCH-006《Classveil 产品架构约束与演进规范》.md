@@ -11,7 +11,7 @@
 | 所属系列 | JRX-ARCH |
 | 上位规范 | JRX-ARCH-001 ～ JRX-ARCH-005 |
 | 核心技术 | Rust |
-| Desktop | egui / eframe |
+| Desktop | gpui |
 | CLI | clap |
 | 持久化 | SQLite + Filesystem |
 | 编写日期 | 2026-11-22 |
@@ -634,7 +634,7 @@ V1 技术方向：
 | 领域 | 技术 |
 |---|---|
 | Core Language | Rust |
-| Desktop GUI | egui / eframe |
+| Desktop GUI | gpui |
 | CLI | clap |
 | Persistence | SQLite |
 | Storage | Filesystem |

@@ -1,48 +1,74 @@
-//! The egui/eframe application shell (JRX-M5-WF-110 §4, §12.1).
+//! The gpui application shell (JRX-M5-WF-110 §4, §12.1).
 //!
-//! This module is the workbench *shell* — the toolbar, the navigation rail, the
-//! status rail and the message plumbing — and one of the three modules that form
-//! the crate's render surface, with [`crate::widgets`] (component primitives) and
-//! [`crate::pages`] (page bodies); the narrow font-chain exception is
-//! [`crate::fonts`]. It is a thin projection:
-//! it renders [`crate::view`] models and folds [`crate::message`] events into
-//! [`crate::state`]. No business rule, no persistence access and no long work
-//! happen here — every query runs on a background executor and every decompile
-//! runs on the [`crate::runtime`] worker, so the UI thread never blocks
-//! (§7.1, §13.3, DT-018). Rendering itself is not unit-tested (headless CI has
-//! no display); the tested surface is `view`/`runtime`/`state`/`bootstrap` plus
-//! the decision layers this shell projects: `commands`, `fonts`, `filedialog`
-//! (DT-027, DT-028).
+//! This module is the workbench *shell* — the toolbar, the status rail and the
+//! message plumbing — and one of the four modules that form the crate's render
+//! surface, with [`crate::widgets`] (component primitives), [`crate::pages`]
+//! (the screen body) and [`crate::input`] (the text field gpui 0.2.2 does not
+//! ship). It is a thin projection: it renders [`crate::view`] models and folds
+//! [`crate::message`] events into [`crate::state`]. No business rule, no
+//! persistence access and no long work happen here — every query runs on a
+//! background loader thread and every decompile on the [`crate::runtime`]
+//! worker, so the UI thread never blocks (§7.1, §13.3, DT-018). gpui exposes no
+//! list of draw commands to assert on, so what the headless tests cover is the
+//! render *decision* ([`Workbench::body_plan`]), the decision layers this shell
+//! projects (`commands`, `fonts`, `filedialog` — DT-027, DT-028) and, through
+//! `#[gpui::test]`, one real first frame (`tests/gpui_smoke.rs`).
+//!
+//! The shell is a gpui *view*: [`Render`] replaces `eframe::App::update`, and
+//! there is no periodic repaint behind it. A frame happens when
+//! [`Context::notify`] or [`Window::refresh`] says so — a message arriving on
+//! either channel, a press, a keystroke. Idle costs nothing, which is the whole
+//! point of the migration.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::channel;
 
 use classveil_application::common::{ArtifactId, InputId, ProjectId, TaskId};
 use classveil_application::dto::DecompileOptions;
 use classveil_infrastructure::ApplicationContext;
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, FileDropEvent, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled,
+    UniformListScrollHandle, Window, div, px,
+};
 
-use crate::commands::{self, Action, Key as ShortcutKey};
+use crate::commands::{self, Action as Command};
 use crate::filedialog::{self, PickOutcome};
-use crate::fonts::{self, Installed};
+use crate::fonts::Installed;
+use crate::highlight::LineState;
+use crate::input::TextInput;
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
 use crate::state::{DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
-use crate::style::{self, Palette, Tone};
+use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
     IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
 };
-use crate::widgets::{self, Mark};
+use crate::widgets::theme::{self, fill, pt};
+use crate::widgets::{self, ButtonKind, Mark};
 
 /// The application context id used when none is selected yet (§4.3). The UI
 /// only ever passes identifiers through the services, never paths.
 const DEFAULT_PROJECT: &str = "desktop";
 
-/// Rows of source rendered per viewport page (M6-WF-02 render budget).
+/// Rows one viewport step moves by (M6-WF-02 render budget). The source list is
+/// virtualised, so this is no longer how many rows are *painted* — it is how
+/// far 上一页/下一页 travel, and the width of the `行 N–M` readout.
 pub const SOURCE_PAGE_ROWS: usize = 150;
+
+/// The fixed height of one source row. `uniform_list` requires every item to be
+/// the same height, so the number is a contract rather than an estimate.
+pub const SOURCE_ROW: Pixels = px(33.0);
 
 /// A background query job: runs off the UI thread and returns a typed result.
 pub type Job = Box<dyn FnOnce() -> Loaded + Send>;
@@ -67,23 +93,195 @@ pub enum Loaded {
     Integrity(ViewResult<IntegrityView>),
     Exported(ViewResult<u64>),
     Validated(ViewResult<()>),
+    /// The result of a native dialog that ran off the UI thread, so the window
+    /// keeps painting while the panel is up (§7.1).
+    Picked(PickTarget, PickOutcome),
 }
 
-/// The eframe application (§12.1).
+/// Which of the three states the single screen is in, and what the loaded one
+/// would paint.
+///
+/// gpui exposes no observable list of draw commands the way egui's
+/// `FullOutput::shapes` did, so the headless test asserts one level *up*: the
+/// decision the body takes, not the pixels it produces. Keeping it a pure
+/// function of shell state is what makes that possible (§9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyPlan {
+    /// Nothing is browsable: the open prompt, plus the index error when there is
+    /// one (a finished task with no readable source is reported, not hidden).
+    Idle { error: bool },
+    /// A decompile is in flight: the progress card, echoing the real notice only.
+    Running { notice: Option<String> },
+    /// Sources are browsable: the class list plus the focused source pane.
+    Loaded {
+        /// How many classes the artifact index reports.
+        classes: usize,
+        /// The focused tab, when one is open.
+        selected: Option<String>,
+        /// How many source rows the viewport covers.
+        rows: usize,
+    },
+}
+
+/// One artifact's source, sliced once per generation instead of once per frame.
+///
+/// `SourceView::text` is kept behind an [`Rc`] so a row lookup is a borrow: the
+/// old code cloned the whole model every frame to iterate it, which for a 30k-line
+/// decompile meant megabytes of copying per repaint.
+pub(crate) struct SourceText {
+    /// The file name the Artifact Service published.
+    pub display_name: String,
+    /// The whole published source. `pub(crate)` because a find runs over it from
+    /// the render surface without copying it.
+    pub text: String,
+    /// The byte range of every line, in order, without its terminator.
+    ranges: Vec<Range<usize>>,
+}
+
+impl SourceText {
+    fn new(view: &SourceView) -> Rc<Self> {
+        let mut ranges = Vec::with_capacity(view.line_count.max(1));
+        let mut offset = 0usize;
+        for line in view.text.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\n', '\r']).len();
+            ranges.push(offset..offset + body);
+            offset += line.len();
+        }
+        Rc::new(Self {
+            display_name: view.display_name.clone(),
+            text: view.text.clone(),
+            ranges,
+        })
+    }
+
+    /// The text of line `ix` (0-based), without its terminator.
+    #[must_use]
+    pub fn line(&self, ix: usize) -> &str {
+        self.ranges
+            .get(ix)
+            .map(|range| &self.text[range.clone()])
+            .unwrap_or("")
+    }
+
+    /// The line count, derived once — the same figure `view::SourceView` reports.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.ranges.len()
+    }
+}
+
+/// The render-side cache of the focused source pane (M6-WF-02).
+///
+/// Holding the lexer checkpoints here is what turns 翻页 from `O(first_row)` per
+/// frame into `O(rows since the last scanned line)` per *session*: line `i` is
+/// coloured from the checkpoint before it, and a checkpoint is computed once.
+/// The cache belongs to one artifact generation; the shell drops it whenever the
+/// tab, the content or the query changes.
+pub(crate) struct SourceBody {
+    /// The artifact this cache was built for.
+    pub id: String,
+    pub text: Rc<SourceText>,
+    /// `anchors[i]` is the block-comment state *before* line `i` (0-based);
+    /// `anchors[0]` is always the default state.
+    anchors: RefCell<Vec<LineState>>,
+    /// Rows the colorer has actually run over, by index. A far page jump seeds
+    /// `anchors` across the gap without landing in here, so a frame's colouring
+    /// work stays bounded by the rows it paints (§12.1 render budget).
+    colored: RefCell<HashMap<usize, Vec<crate::highlight::Span>>>,
+    /// The find hits, as 1-based line numbers, in document order.
+    pub hits: Vec<usize>,
+    /// Markers by line number, so a row lookup is a hash and not a scan.
+    pub markers: HashMap<usize, SourceMarker>,
+}
+
+impl SourceBody {
+    /// Builds a generation for one loaded source.
+    #[must_use]
+    pub fn new(id: &str, view: &SourceView, markers: &[SourceMarker], hits: Vec<usize>) -> Self {
+        Self::from_text(id, SourceText::new(view), markers, hits)
+    }
+
+    /// Builds a generation around text that has already been sliced.
+    ///
+    /// Split out because the caller that adopts an already-loaded tab holds a
+    /// borrow of the tab map, and `&mut self` cannot be taken until that text is
+    /// an owned handle (M6-WF-02: switching tabs copies a pointer, not the file).
+    #[must_use]
+    pub fn from_text(
+        id: &str,
+        text: Rc<SourceText>,
+        markers: &[SourceMarker],
+        hits: Vec<usize>,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            text,
+            anchors: RefCell::new(vec![LineState::default()]),
+            colored: RefCell::new(HashMap::new()),
+            hits,
+            markers: markers
+                .iter()
+                .map(|marker| (marker.line, marker.clone()))
+                .collect(),
+        }
+    }
+
+    /// The syntax spans of line `ix` (0-based), extending the checkpoint cache to
+    /// cover it first. Returns nothing past the end of the file.
+    #[must_use]
+    pub fn spans(&self, ix: usize) -> Vec<crate::highlight::Span> {
+        let total = self.text.line_count();
+        if ix >= total {
+            return Vec::new();
+        }
+        if let Some(hit) = self.colored.borrow().get(&ix) {
+            return hit.clone();
+        }
+        // Seeding the state for every row above `ix` is a character scan, not a
+        // lexing pass: without block comments there is nothing to carry, so a
+        // jump to the end of a 30k-line file pays for the scan once and for the
+        // colorer only on the rows it actually paints.
+        {
+            let mut anchors = self.anchors.borrow_mut();
+            while anchors.len() <= ix {
+                let start = anchors.len() - 1;
+                let mut state = anchors[start];
+                crate::highlight::block_comment_tail(self.text.line(start), &mut state);
+                anchors.push(state);
+            }
+        }
+        let mut state = self.anchors.borrow()[ix];
+        let spans = crate::highlight::highlight_line(self.text.line(ix), &mut state);
+        self.colored.borrow_mut().insert(ix, spans.clone());
+        spans
+    }
+
+    /// How many distinct rows the colorer has coloured. Test seam for the "a page
+    /// turn lexes only the rows it paints" invariant — seeding `anchors` across a
+    /// gap is deliberately not counted, since it colours nothing.
+    #[cfg(test)]
+    #[must_use]
+    pub fn scanned(&self) -> usize {
+        self.colored.borrow().len()
+    }
+}
+
+/// The workbench view (§12.1).
 ///
 /// The fields are `pub(crate)` rather than private because the *render surface*
-/// is split across three modules: this shell, [`crate::widgets`] (the component
-/// primitives) and [`crate::pages`] (the prototype's page bodies). Page
-/// rendering lives outside this file so the shell stays a readable description
-/// of the workbench geometry; the fields are still invisible to every other
-/// crate, so nothing outside the presentation layer can reach them.
-pub struct ClassveilApp {
+/// is split across modules: this shell, [`crate::widgets`] (the component
+/// primitives) and [`crate::pages`] (the prototype's screen body). Page rendering
+/// lives outside this file so the shell stays a readable description of the
+/// workbench geometry; the fields are still invisible to every other crate, so
+/// nothing outside the presentation layer can reach them.
+pub struct Workbench {
     pub(crate) context: Arc<ApplicationContext>,
     pub(crate) services: Arc<classveil_application::assembly::ApplicationServices>,
     pub(crate) state: DesktopState,
     pub(crate) runner: TaskRunner,
-    pub(crate) message_rx: Receiver<DesktopMessage>,
-    pub(crate) loaded_rx: Receiver<Loaded>,
+    /// Every producer of [`Loaded`] shares this one sender: the loader thread and
+    /// the dialog task alike.
+    pub(crate) loaded_tx: UnboundedSender<Loaded>,
     pub(crate) jobs_tx: Sender<Job>,
     pub(crate) _loader: std::thread::JoinHandle<()>,
     // Per-page view state (§6.2). Kept as explicit states, never parallel bools.
@@ -98,7 +296,8 @@ pub struct ClassveilApp {
     pub(crate) tab_outlines: HashMap<String, Vec<ClassOutline>>,
     /// Per-tab inline markers (M6-WF-02 uncertainty + fidelity bands).
     pub(crate) tab_markers: HashMap<String, Vec<SourceMarker>>,
-    /// Paged source viewport state (M6-WF-02).
+    /// The source viewport's top line (M6-WF-02), mirrored into
+    /// [`Workbench::source_scroll`] so the virtualised list and the readout agree.
     pub(crate) first_row: usize,
     pub(crate) search: String,
     pub(crate) search_applied: String,
@@ -118,32 +317,65 @@ pub struct ClassveilApp {
     /// [`DecompileOptions`] the submission carries, so the wizard can never show
     /// a control that changes nothing (§5.4).
     pub(crate) options: DecompileOptions,
+    // --- render-surface state: entities, scroll positions, caches ---
+    /// The in-source find field. An entity so the caret and selection survive a
+    /// rebuild, which a retained-mode frame does between every keystroke.
+    pub(crate) find_input: Entity<TextInput>,
+    /// The virtualised source list's viewport.
+    pub(crate) source_scroll: UniformListScrollHandle,
+    /// The class list's viewport.
+    pub(crate) class_scroll: ScrollHandle,
+    /// A scroll the shell asked for and the next frame has to carry out, because
+    /// a handle only takes effect while its list is laying out.
+    pub(crate) pending_scroll: Option<usize>,
+    /// The paths the in-flight drag is offering, captured on `Entered` and acted
+    /// on at `Submit` (gpui hands the list only on entry).
+    pub(crate) pending_drop: Vec<PathBuf>,
+    /// The focused source's sliced text and lexer checkpoints (M6-WF-02).
+    pub(crate) body: Option<SourceBody>,
     /// One-shot request to move the keyboard into the find box (⌘F, §10.6).
     pub(crate) focus_find: bool,
+    /// The shell's own focus target. gpui resolves a key binding against the
+    /// *focus path*, so a window with nothing focused cannot hear ⌘F at all —
+    /// the root node has to be focusable and focused for the shortcuts to work
+    /// before the first click.
+    pub(crate) focus_handle: FocusHandle,
     /// What the font fallback decided on the first frame, verbatim (§10.5).
     pub(crate) font_report: Option<String>,
-    /// The pixels-per-point the backend reports, shown in the status bar so DPI
-    /// scaling is *observable* instead of assumed (§10.4).
+    /// The scale factor the window reports, shown in the status rail so DPI is
+    /// *observable* instead of assumed (§10.4).
     pub(crate) scale: f32,
+    /// How many frames the shell has been asked to draw, and nothing more. Only
+    /// the test build pays for it: it is the headless form of the migration's
+    /// one quantified rendering target — an idle workbench repaints never.
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
-impl ClassveilApp {
-    /// Builds the app over the shared application context (§3.2). Desktop holds
-    /// only a shared `Arc` reference; it never re-initialises any component.
-    pub fn new(context: Arc<ApplicationContext>) -> Self {
+impl Workbench {
+    /// Builds the workbench over the shared application context (§3.2). Desktop
+    /// holds only a shared `Arc` reference; it never re-initialises any component.
+    ///
+    /// The two message channels are `futures` unbounded ones rather than
+    /// `std::sync::mpsc`, because the reader is a `Stream` the shell can `await`
+    /// inside a task on gpui's foreground executor. That is what replaces egui's
+    /// 250 ms repaint poll: instead of asking "is anything new?" four times a
+    /// second, the parked future wakes the moment a producer sends (§7.2).
+    pub fn new(context: Arc<ApplicationContext>, cx: &mut Context<Self>) -> Self {
         let services = Arc::clone(&context.services);
 
-        let (message_tx, message_rx) = channel::<DesktopMessage>();
+        let (message_tx, message_rx) = futures::channel::mpsc::unbounded::<DesktopMessage>();
+        let (loaded_tx, loaded_rx) = futures::channel::mpsc::unbounded::<Loaded>();
         let (jobs_tx, jobs_rx) = channel::<Job>();
-        let (loaded_tx, loaded_rx) = channel::<Loaded>();
 
         // A single background loader drains query jobs off the UI thread. When
         // the app drops, `jobs_tx` drops, `recv` errors and the thread exits
         // cleanly (§3.3 shutdown releases it).
+        let delivery = loaded_tx.clone();
         let _loader = std::thread::spawn(move || {
             while let Ok(job) = jobs_rx.recv() {
                 let loaded = job();
-                let _ = loaded_tx.send(loaded);
+                let _ = delivery.unbounded_send(loaded);
             }
         });
 
@@ -154,8 +386,7 @@ impl ClassveilApp {
             services,
             state: DesktopState::default(),
             runner,
-            message_rx,
-            loaded_rx,
+            loaded_tx,
             jobs_tx,
             _loader,
             projects: ViewState::Idle,
@@ -180,10 +411,85 @@ impl ClassveilApp {
             notice: None,
             paths: PathFields::default(),
             options: DecompileOptions::default(),
+            find_input: cx.new(|cx| {
+                TextInput::new(cx)
+                    .with_placeholder("查找 substring")
+                    .mono(false)
+            }),
+            source_scroll: UniformListScrollHandle::new(),
+            class_scroll: ScrollHandle::new(),
+            pending_scroll: None,
+            pending_drop: Vec::new(),
+            body: None,
             focus_find: false,
+            #[cfg(test)]
+            renders: 0,
+            focus_handle: cx.focus_handle(),
             font_report: None,
             scale: 1.0,
         };
+
+        // Enter in the find box runs the search, exactly as 下一个 does. The old
+        // shell polled `key_pressed(Enter)` next to `lost_focus`; a field that
+        // reports its own commit replaces both (§10.6). It is attached here rather
+        // than in the builder because the handler needs the shell's entity, which
+        // only exists once the view has been built.
+        let shell = cx.entity();
+        let typed = cx.entity();
+        app.find_input.update(cx, |field, _| {
+            // Immediate mode repainted the shell every 250 ms, so reading the
+            // query back in `render` was enough. A retained field repaints only
+            // itself: without this the shell would search against the *previous*
+            // query whenever ⌘F-then-F3 is used (§10.6).
+            field.set_on_change(move |text, _window, app| {
+                let query = text.to_owned();
+                typed.update(app, |this, _cx| {
+                    if this.search != query {
+                        this.search = query;
+                    }
+                });
+            });
+            field.set_on_submit(move |text, _window, app| {
+                let query = text.to_owned();
+                shell.update(app, |this, cx| {
+                    // The frame read-back would otherwise be a frame late.
+                    this.search = query;
+                    this.apply_action(Command::FindNext, cx);
+                    cx.notify();
+                });
+            });
+        });
+
+        // The two pumps. `WeakEntity` means a released workbench ends the task
+        // instead of leaking a live future, and `cx.notify()` inside the update
+        // is what schedules the repaint the poll used to guarantee (§6.3).
+        cx.spawn(async move |weak: gpui::WeakEntity<Self>, cx| {
+            let mut message_rx = message_rx;
+            while let Some(message) = message_rx.next().await {
+                let updated = weak.update(cx, |this, cx| {
+                    this.apply_message(message);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |weak: gpui::WeakEntity<Self>, cx| {
+            let mut loaded_rx = loaded_rx;
+            while let Some(loaded) = loaded_rx.next().await {
+                let updated = weak.update(cx, |this, cx| {
+                    this.apply_loaded(loaded, cx);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Guarantee an owning project from launch: a decompile registers its
         // input against `project_id()`, and `register_input` rejects an unknown
         // project (§6.5). Loading the list here lets `apply_loaded` select the
@@ -219,57 +525,58 @@ impl ClassveilApp {
         let _ = self.jobs_tx.send(Box::new(job));
     }
 
-    /// Folds background messages into UI state (§6.3, §7.2).
-    fn consume_messages(&mut self) {
-        while let Ok(message) = self.message_rx.try_recv() {
-            match message {
-                DesktopMessage::TaskSubmitted { task_id } => {
-                    self.state.busy = true;
-                    self.state.selected_task = Some(task_id);
-                    self.state.navigate(Page::Tasks);
+    /// Folds one background message into UI state (§6.3, §7.2).
+    fn apply_message(&mut self, message: DesktopMessage) {
+        match message {
+            DesktopMessage::TaskSubmitted { task_id } => {
+                self.state.busy = true;
+                self.state.selected_task = Some(task_id);
+                self.state.navigate(Page::Tasks);
+            }
+            DesktopMessage::TaskProgress {
+                task_id,
+                stage,
+                completed,
+                total,
+            } => {
+                // Only real counts reach the view; nothing is estimated.
+                let matches = self
+                    .state
+                    .selected_task
+                    .as_deref()
+                    .is_some_and(|id| id == task_id);
+                if matches {
+                    self.notice = Some(format!(
+                        "running{}{}",
+                        stage.map(|s| format!(" · {s}")).unwrap_or_default(),
+                        match (completed, total) {
+                            (Some(c), Some(t)) => format!(" · {c}/{t}"),
+                            _ => String::new(),
+                        }
+                    ));
                 }
-                DesktopMessage::TaskProgress {
-                    task_id,
-                    stage,
-                    completed,
-                    total,
-                } => {
-                    // Only real counts reach the view; nothing is estimated.
-                    let matches = self
-                        .state
-                        .selected_task
-                        .as_deref()
-                        .is_some_and(|id| id == task_id);
-                    if matches {
-                        self.notice = Some(format!(
-                            "running{}{}",
-                            stage.map(|s| format!(" · {s}")).unwrap_or_default(),
-                            match (completed, total) {
-                                (Some(c), Some(t)) => format!(" · {c}/{t}"),
-                                _ => String::new(),
-                            }
-                        ));
-                    }
-                }
-                DesktopMessage::TaskFinished(outcome) => {
-                    self.state.busy = false;
-                    self.notice = None;
-                    self.state.selected_task = Some(outcome.task_id);
-                    // Single screen: once the task is terminal, load the class
-                    // index so the browser pane lists the generated sources
-                    // (§5.6). A partial/failed task still lists what exists.
-                    self.load_artifact_index();
-                }
-                DesktopMessage::ActionFailed { message } => {
-                    self.state.busy = false;
-                    self.notice = Some(message);
-                }
+            }
+            DesktopMessage::TaskFinished(outcome) => {
+                self.state.busy = false;
+                self.notice = None;
+                self.state.selected_task = Some(outcome.task_id);
+                // Single screen: once the task is terminal, load the class
+                // index so the browser pane lists the generated sources
+                // (§5.6). A partial/failed task still lists what exists.
+                self.load_artifact_index();
+            }
+            DesktopMessage::ActionFailed { message } => {
+                self.state.busy = false;
+                self.notice = Some(message);
             }
         }
     }
 
     /// Applies a completed background load to the right view state (§6.2).
-    fn apply_loaded(&mut self, loaded: Loaded) {
+    ///
+    /// `app` is only needed to clear the find field when a tab changes: that text
+    /// lives in a gpui entity, so it cannot be reached through `&mut self`.
+    fn apply_loaded(&mut self, loaded: Loaded, app: &mut App) {
         match loaded {
             Loaded::Projects(Ok(items)) => {
                 // A decompile needs an owning project, so the shell guarantees
@@ -320,13 +627,21 @@ impl ClassveilApp {
                 if self.state.tabs.is_empty()
                     && let Some((id, name)) = auto_open
                 {
-                    self.open_source_tab(id.as_str(), &name);
+                    self.open_source_tab(id.as_str(), &name, app);
                 }
             }
             Loaded::ArtifactIndex(Err(e)) => self.artifact_index = ViewState::Error(e.display()),
             Loaded::Source(artifact_id, Ok(src)) => {
                 let markers = view::uncertainty_markers(&src.text);
                 let outlines = outline::outline_of(&src.text);
+                // A freshly loaded generation invalidates the sliced text and the
+                // lexer checkpoints along with it.
+                self.body = Some(SourceBody::new(
+                    &artifact_id,
+                    &src,
+                    &markers,
+                    self.search_hits.clone(),
+                ));
                 self.tab_markers.insert(artifact_id.clone(), markers);
                 self.tab_outlines.insert(artifact_id.clone(), outlines);
                 self.tab_content.insert(artifact_id, ViewState::Ready(src));
@@ -335,6 +650,7 @@ impl ClassveilApp {
                 self.consume_pending_jump();
             }
             Loaded::Source(artifact_id, Err(e)) => {
+                self.body = None;
                 self.tab_content
                     .insert(artifact_id, ViewState::Error(e.display()));
             }
@@ -356,36 +672,57 @@ impl ClassveilApp {
             Loaded::Exported(Err(e)) => self.notice = Some(e.display()),
             Loaded::Validated(Ok(())) => self.notice = Some("configuration is valid".into()),
             Loaded::Validated(Err(e)) => self.notice = Some(e.display()),
-        }
-    }
-
-    fn consume_loaded(&mut self) {
-        while let Ok(loaded) = self.loaded_rx.try_recv() {
-            self.apply_loaded(loaded);
+            Loaded::Picked(target, outcome) => {
+                self.state.overlay_open = false;
+                match outcome {
+                    // A pick is recorded first; only the *decompile* targets treat
+                    // choosing a source as the request itself (§5.4). An export or
+                    // input pick just fills its field.
+                    PickOutcome::Picked(path) => {
+                        self.record_path(target, &path);
+                        if submits_on_pick(target) {
+                            let stored = self.paths.get(target.slot()).trim().to_string();
+                            if !stored.is_empty() {
+                                self.submit_decompile(stored);
+                            }
+                        }
+                    }
+                    PickOutcome::Cancelled => {
+                        self.notice = Some(format!("{}: selection cancelled", target.label()));
+                    }
+                    PickOutcome::Unavailable(message) => {
+                        self.notice = Some(format!("{}: {message}", target.label()));
+                    }
+                }
+            }
         }
     }
 
     // --- path picking (native dialog + drag & drop, M6 desktop UX) ---
 
-    /// Opens the platform dialog for one target and records the result. The
-    /// panel is modal, so this blocks the update call only — decompiles run on
-    /// the runtime worker and keep progressing behind it (§7.1, DT-018).
-    pub(crate) fn browse(&mut self, target: PickTarget) {
-        let slot = target.slot();
-        let start = filedialog::start_dir(self.paths.get(slot));
-        match filedialog::pick(target, start.as_deref()) {
-            PickOutcome::Picked(path) => self.record_path(target, &path),
-            PickOutcome::Cancelled => {
-                self.notice = Some(format!("{}: selection cancelled", target.label()));
-            }
-            PickOutcome::Unavailable(message) => {
-                self.notice = Some(format!("{}: {message}", target.label()));
-            }
-        }
+    /// Opens the platform dialog for one target on a background thread and folds
+    /// the answer back in through [`Loaded::Picked`].
+    ///
+    /// A native open panel is modal *to the user* but it no longer gets to be
+    /// modal to the frame loop: running it here keeps the workbench painting and
+    /// keeps task messages flowing while it is up (§7.1, DT-018). While it is
+    /// open the shell marks [`DesktopState::overlay_open`], which is what stops a
+    /// workbench shortcut acting on a screen the user cannot see (§10.6).
+    pub(crate) fn browse(&mut self, target: PickTarget, cx: &mut App) {
+        let start = filedialog::start_dir(self.paths.get(target.slot()));
+        self.state.overlay_open = true;
+        self.notice = Some(format!("{}: 选择中…", target.label()));
+        let delivery = self.loaded_tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = filedialog::pick(target, start.as_deref());
+                let _ = delivery.unbounded_send(Loaded::Picked(target, outcome));
+            })
+            .detach();
     }
 
-    /// Stores a resolved path in the field its target owns and reports the text
-    /// verbatim, so the status bar shows exactly what will be submitted. Nothing
+    /// Stores a resolved path in the field its slot owns and reports the text
+    /// verbatim, so the status rail shows exactly what will be submitted. Nothing
     /// is acted on automatically: choosing a path is not the same as asking for
     /// a scan or a decompile (§5.3, §5.4).
     fn record_path(&mut self, target: PickTarget, path: &Path) {
@@ -393,29 +730,19 @@ impl ClassveilApp {
         self.notice = Some(format!("{}: {stored}", target.label()));
     }
 
-    /// Folds dropped files into the active page's path field. The winit backend
-    /// hands over absolute paths, so a class / jar / folder can be dropped
-    /// instead of typed. A single-value field means the last drop wins, and a
-    /// page that cannot take the path says so rather than swallowing the
-    /// gesture (§9.3).
-    fn consume_drops(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|file| file.path.clone())
-                .collect::<Vec<_>>()
-        });
-        for path in dropped {
-            // A drop is an intent to decompile that input: the last dropped path
-            // wins and is submitted straight away — no project, task or input
-            // screen stands in between (single-screen flow).
+    /// Folds dropped files into the decompile field. The platform hands over
+    /// absolute paths, so a class / jar / folder can be dropped instead of typed.
+    /// A single-value field means the last drop wins, and a drop is an intent to
+    /// decompile: the path is submitted straight away, because no project, task
+    /// or input screen stands in between (single-screen flow).
+    fn apply_drop(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
             let stored = self.paths.set(PathSlot::Decompile, &path);
             self.submit_decompile(stored);
         }
     }
 
-    // --- keyboard shortcuts & font fallback (M6-WF-06, TECH-019 §10.4-§10.6) ---
+    // --- font fallback (TECH-019 §10.5) ---
 
     /// The host platform, for the shortcut labels and the font candidate list.
     /// `std::env::consts::OS` is the only platform name these tables are keyed
@@ -424,125 +751,41 @@ impl ClassveilApp {
         std::env::consts::OS
     }
 
-    /// Installs the CJK font fallback once and records what it decided.
-    /// Failure is a report, never a panic — a host without any candidate font
-    /// keeps egui's bundled glyphs (§10.5).
-    fn ensure_fonts(&mut self, ctx: &egui::Context) {
+    /// The query the find box holds, as the shell saw it. The field is a separate
+    /// entity, so this is the only way to prove from outside that a keystroke
+    /// moved the keyboard into it and that the value came back.
+    #[must_use]
+    pub fn find_query(&self) -> &str {
+        &self.search
+    }
+
+    /// Records what the font fallback decided, once. Failure is a report, never a
+    /// panic — a host without any candidate font keeps gpui's own faces (§10.5).
+    ///
+    /// The registration itself already happened in `main` against the
+    /// [`gpui::TextSystem`]; this shell only surfaces the outcome in the rail.
+    pub fn report_fonts(&mut self, outcome: Installed) {
         if self.font_report.is_some() {
             return;
         }
-        let os = self.os();
-        let outcome = fonts::install(
-            ctx,
-            os,
-            |path| Path::new(path).exists(),
-            |path| std::fs::read(path).ok(),
-        );
         self.font_report = Some(match outcome {
             Installed::Extended { family } => format!("font fallback: {family}"),
             Installed::Builtin { reason } => format!("fonts: {reason}"),
         });
     }
 
-    /// Maps an egui physical key onto the binding-table key.
-    fn shortcut_key(key: egui::Key) -> ShortcutKey {
-        match key {
-            egui::Key::F => ShortcutKey::F,
-            egui::Key::W => ShortcutKey::W,
-            egui::Key::Tab => ShortcutKey::Tab,
-            egui::Key::F3 => ShortcutKey::F3,
-            egui::Key::F5 => ShortcutKey::F5,
-            egui::Key::Escape => ShortcutKey::Escape,
-            _ => ShortcutKey::Other,
-        }
-    }
-
-    /// Resolves the frame's key and clipboard events through the unified command
-    /// map (§10.6:按键判断不散落在界面里). Bindings are *exact*, so a stale
-    /// modifier state can only make an action not fire, never fire the wrong one.
-    fn consume_shortcuts(&mut self, ctx: &egui::Context) {
-        let (keys, clipboard) = ctx.input(|i| {
-            let pressed: Vec<egui::Key> = i
-                .raw
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => Some(*key),
-                    _ => None,
-                })
-                .collect();
-            let clipboard = i.raw.events.iter().find_map(|event| match event {
-                egui::Event::Copy => Some(commands::Event::Copy),
-                egui::Event::Paste(_) => Some(commands::Event::Paste),
-                egui::Event::Cut => Some(commands::Event::Cut),
-                _ => None,
-            });
-            let pasted = i.raw.events.iter().rev().find_map(|event| match event {
-                egui::Event::Paste(text) => Some(text.clone()),
-                _ => None,
-            });
-            let modifiers = commands::Modifiers {
-                command: i.modifiers.command,
-                shift: i.modifiers.shift,
-                alt: i.modifiers.alt,
-            };
-            (pressed, (clipboard, pasted, modifiers))
-        });
-        let (clipboard_event, pasted, modifiers) = clipboard;
-
-        // A popup owns Escape (and any focused text field owns typing), so the
-        // frame is skipped while one is open rather than acting behind it.
-        let popup_open = egui::Popup::is_any_open(ctx);
-        let mut fired = None;
-        if !popup_open {
-            for key in keys {
-                if let Some(action) = commands::action_for(Self::shortcut_key(key), modifiers) {
-                    fired = Some(action);
-                    break;
-                }
-            }
-        }
-        if let Some(action) = fired {
-            self.apply_action(ctx, action, None);
-            return;
-        }
-        // The backend converts ⌘C / ⌘V into Copy / Paste events before any key
-        // reaches us, so clipboard commands ride that stream. When a text widget
-        // has focus the gesture belongs to the widget — desktop never steals it.
-        let text_owns_clipboard = ctx.memory(|m| m.focused().is_some());
-        if let Some(event) = clipboard_event
-            && !text_owns_clipboard
-            && let Some(action) = commands::action_for_event(event)
-        {
-            self.apply_action(ctx, action, pasted);
-        }
-    }
-
-    /// The loaded source text of the focused tab, when there is one.
-    fn active_source_text(&self) -> Option<String> {
-        let id = self.state.active_tab.as_deref()?;
-        match self.tab_content.get(id) {
-            Some(ViewState::Ready(src)) => Some(src.text.clone()),
-            _ => None,
-        }
-    }
+    // --- command dispatch (TECH-019 §10.6) ---
 
     /// Performs one shortcut action. Every branch reports through `notice`, so a
     /// key press that cannot be honoured says so instead of doing nothing
     /// silently (§9.3).
-    pub(crate) fn apply_action(
-        &mut self,
-        ctx: &egui::Context,
-        action: Action,
-        pasted: Option<String>,
-    ) {
+    ///
+    /// The routing is gpui's keymap, not a per-frame input poll: `commands`
+    /// declares the bindings, `main` hands them to [`gpui::App::bind_keys`] and
+    /// the shell listens for the resulting actions on its own key context.
+    pub(crate) fn apply_action(&mut self, action: Command, cx: &mut App) {
         match action {
-            Action::FindFocus => {
+            Command::FindFocus => {
                 if self.state.active_tab.is_none() {
                     self.notice = Some("no source tab is open to search".into());
                 } else {
@@ -550,17 +793,19 @@ impl ClassveilApp {
                     self.focus_find = true;
                 }
             }
-            Action::FindNext | Action::FindPrev => {
-                let forward = action == Action::FindNext;
+            Command::FindNext | Command::FindPrev => {
+                let forward = action == Command::FindNext;
                 if self.search.is_empty() {
                     self.notice = Some(format!(
                         "type a search term first ({})",
-                        commands::shortcut_label(Action::FindFocus, self.os())
+                        commands::shortcut_label(Command::FindFocus, self.os())
                     ));
-                } else if let Some(text) = self.active_source_text() {
-                    match self.advance_search(&text, forward) {
+                } else if let Some(text) = self.source_text() {
+                    // Borrowed through an `Rc`, never cloned: the text behind the
+                    // cache is already the focused tab's (`search` resets with it).
+                    match self.advance_search(&text.text, forward) {
                         Some(line) => {
-                            self.first_row = line.saturating_sub(1 + SOURCE_PAGE_ROWS / 2);
+                            self.locate(line);
                             self.notice = Some(format!("hit at line {line}"));
                         }
                         None => {
@@ -572,14 +817,14 @@ impl ClassveilApp {
                     self.notice = Some("no source tab is open to search".into());
                 }
             }
-            Action::CloseTab => match self.state.active_tab.clone() {
+            Command::CloseTab => match self.state.active_tab.clone() {
                 Some(id) => {
                     self.tab_content.remove(&id);
                     self.tab_outlines.remove(&id);
                     self.tab_markers.remove(&id);
                     let remains = self.state.close_tab(&id).is_some();
                     if remains {
-                        self.reset_viewport();
+                        self.reset_viewport(cx);
                     }
                     self.notice = Some(if remains {
                         "tab closed".into()
@@ -589,59 +834,73 @@ impl ClassveilApp {
                 }
                 None => self.notice = Some("no tab to close".into()),
             },
-            Action::NextTab | Action::PrevTab => {
-                let delta = if action == Action::NextTab { 1 } else { -1 };
+            Command::NextTab | Command::PrevTab => {
+                let delta = if action == Command::NextTab { 1 } else { -1 };
                 match self.state.cycle_tab(delta) {
                     Some(id) => {
-                        self.reset_viewport();
+                        self.reset_viewport(cx);
                         self.ensure_tab_loaded(&id);
                     }
                     None => self.notice = Some("no source tab is open".into()),
                 }
             }
-            Action::Refresh => {
+            Command::Refresh => {
                 let page = self.state.active_page;
                 self.on_enter(page);
                 self.notice = Some(format!("reloading {}", page.title()));
             }
-            Action::CancelTask => match (self.state.busy, self.state.selected_task.clone()) {
+            Command::CancelTask => match (self.state.busy, self.state.selected_task.clone()) {
                 (true, Some(id)) => self.cancel_one(id),
                 (false, _) => self.notice = Some("no task is running".into()),
                 (true, None) => self.notice = Some("a task is running but none is selected".into()),
             },
-            Action::CopyPath | Action::PastePath => {
+            Command::CopyPath => {
                 let Some(target) = PickTarget::for_page(self.state.active_page) else {
                     self.notice = Some(format!(
-                        "{} has no path field to {}",
-                        self.state.active_page.title(),
-                        if action == Action::CopyPath {
-                            "copy"
-                        } else {
-                            "paste"
-                        }
+                        "{} has no path field to copy",
+                        self.state.active_page.title()
                     ));
                     return;
                 };
-                if action == Action::CopyPath {
-                    let text = self.paths.get(target.slot()).to_string();
-                    if text.is_empty() {
-                        self.notice = Some(format!("{} is empty", target.label()));
-                    } else {
-                        ctx.copy_text(text.clone());
-                        self.notice = Some(format!("copied {}: {text}", target.label()));
-                    }
+                let text = self.paths.get(target.slot()).to_string();
+                if text.is_empty() {
+                    self.notice = Some(format!("{} is empty", target.label()));
                 } else {
-                    match pasted.filter(|t| !t.trim().is_empty()) {
-                        Some(text) => {
-                            let stored = self.paths.paste(target.slot(), &text);
-                            self.notice = Some(format!("{}: {stored}", target.label()));
-                        }
-                        None => self.notice = Some("clipboard holds no path".into()),
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                    self.notice = Some(format!("copied {}: {text}", target.label()));
+                }
+            }
+            Command::PastePath => {
+                let Some(target) = PickTarget::for_page(self.state.active_page) else {
+                    self.notice = Some(format!(
+                        "{} has no path field to paste",
+                        self.state.active_page.title()
+                    ));
+                    return;
+                };
+                // gpui hands clipboard gestures to the focused widget, so a workbench
+                // paste only ever reaches this branch when no field owns it. The text
+                // is read here rather than passed in by an event.
+                let pasted = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|text| !text.trim().is_empty());
+                match pasted {
+                    Some(text) => {
+                        let stored = self.paths.paste(target.slot(), &text);
+                        self.notice = Some(format!("{}: {stored}", target.label()));
                     }
+                    None => self.notice = Some("clipboard holds no path".into()),
                 }
             }
         }
-        ctx.request_repaint();
+    }
+
+    /// Moves the viewport so line `line` (1-based) sits near the top, keeping the
+    /// paging arithmetic and the list's own scroll in step (M6-WF-02).
+    pub(crate) fn locate(&mut self, line: usize) {
+        self.first_row = line.saturating_sub(1 + SOURCE_PAGE_ROWS / 2);
+        self.pending_scroll = Some(self.first_row);
     }
 
     // --- page actions (each defers IO off the UI thread) ---
@@ -684,11 +943,11 @@ impl ClassveilApp {
 
     /// Opens (or focuses) a source tab and makes the viewer active; loading a
     /// tab the first time runs off the UI thread (M6-WF-01, TECH-013 §13.2).
-    pub(crate) fn open_source_tab(&mut self, artifact_id: &str, label: &str) {
+    pub(crate) fn open_source_tab(&mut self, artifact_id: &str, label: &str, app: &mut App) {
         let switched = self.state.active_tab.as_deref() != Some(artifact_id);
         let created = self.state.open_tab(artifact_id, label);
         if switched {
-            self.reset_viewport();
+            self.reset_viewport(app);
         }
         self.state.navigate(Page::SourceViewer);
         if created || !self.tab_content.contains_key(artifact_id) {
@@ -712,13 +971,52 @@ impl ClassveilApp {
         self.spawn(move || Loaded::Source(key, view::present_source(&services, &id)));
     }
 
-    /// Resets the viewer viewport when the focused tab changes (M6-WF-02).
-    pub(crate) fn reset_viewport(&mut self) {
+    /// Resets the viewer viewport when the focused tab changes (M6-WF-02). The
+    /// source cache belongs to the previous tab, so it goes with it.
+    pub(crate) fn reset_viewport(&mut self, app: &mut App) {
         self.first_row = 0;
         self.search.clear();
         self.search_applied.clear();
         self.search_hits.clear();
         self.search_pos = 0;
+        self.body = None;
+        self.pending_scroll = Some(0);
+        // The query text lives in the field entity, so it has to be cleared there
+        // rather than in the shell's copy — otherwise the next tab would inherit
+        // a search the user can still see but that no longer runs.
+        self.find_input
+            .update(app, |field, cx| field.set_value("", cx));
+    }
+
+    /// The focused source's text as a shared handle, so a search can read it
+    /// without copying a 30k-line string (M6-WF-02 render budget).
+    #[must_use]
+    pub(crate) fn source_text(&self) -> Option<Rc<SourceText>> {
+        self.body.as_ref().map(|body| Rc::clone(&body.text))
+    }
+
+    /// Adopts a tab's loaded model as the render-side generation, so the body can
+    /// paint it from a borrow instead of a clone.
+    ///
+    /// The *only* place a generation is built outside [`Loaded::Source`]: a tab
+    /// that was already loaded when it gained focus has no fresh message to
+    /// handle, and re-querying it would refetch bytes the crate already holds.
+    /// The lexer checkpoints start empty, so the cache is genuinely new.
+    pub(crate) fn adopt_source(&mut self, id: &str) {
+        if self.body.as_ref().is_some_and(|body| body.id == id) {
+            return;
+        }
+        let text = match self.tab_content.get(id) {
+            Some(ViewState::Ready(view)) => SourceText::new(view),
+            _ => return,
+        };
+        let markers = self.tab_markers.get(id).cloned().unwrap_or_default();
+        self.body = Some(SourceBody::from_text(
+            id,
+            text,
+            &markers,
+            self.search_hits.clone(),
+        ));
     }
 
     /// Advances the in-source search, re-running it when the query changed;
@@ -731,6 +1029,10 @@ impl ClassveilApp {
             self.search_hits = view::find_matches(text, &self.search);
             self.search_applied = self.search.clone();
             self.search_pos = 0;
+            // The hit marks shown in the row gutter are part of the generation.
+            if let Some(body) = self.body.as_mut() {
+                body.hits = self.search_hits.clone();
+            }
         }
         if self.search_hits.is_empty() {
             return None;
@@ -775,7 +1077,7 @@ impl ClassveilApp {
             });
         match line {
             Some(line) => {
-                self.first_row = line.saturating_sub(76);
+                self.locate(line);
                 self.state.pending_jump = None;
                 self.notice = Some(format!("located line {line}"));
             }
@@ -854,13 +1156,11 @@ impl ClassveilApp {
     /// and decompile it immediately. The owning project and the input
     /// registration stay behind the submission (`TaskRunner::drive`), so the
     /// user never sees a project, task or input concept.
-    pub(crate) fn open_and_decompile(&mut self, target: PickTarget) {
-        self.browse(target);
-        let raw = self.paths.decompile.trim().to_string();
-        if raw.is_empty() {
-            return; // dialog cancelled: nothing to submit
-        }
-        self.submit_decompile(raw);
+    ///
+    /// The dialog answer arrives through [`Loaded::Picked`], which is where the
+    /// submission happens — nothing is guessed at before the user has chosen.
+    pub(crate) fn open_and_decompile(&mut self, target: PickTarget, cx: &mut App) {
+        self.browse(target, cx);
     }
 
     pub(crate) fn load_diagnostics(&mut self) {
@@ -939,158 +1239,594 @@ impl ClassveilApp {
         style::palette(self.state.theme)
     }
 
-    /// The lifecycle label the status rail and the sidebar's AppContext row
-    /// report. It is read from the shared context, never inferred (§6.3).
+    /// The field colours the current palette resolves to, handed to every
+    /// [`TextInput`] so a theme switch cannot leave a box in the old colours.
+    #[must_use]
+    pub(crate) fn field_colors(&self) -> theme::FieldColors {
+        theme::FieldColors::new(self.palette())
+    }
+
+    /// The lifecycle label the status rail reports. It is read from the shared
+    /// context, never inferred (§6.3).
     #[must_use]
     pub(crate) fn lifecycle_label(&self) -> String {
         format!("{:?}", self.context.lifecycle.state())
     }
 
-    /// The 44px main toolbar: identity, the current context and the actions that
-    /// belong to no single page. The prototype's `Help` icon is deliberately
-    /// absent — the Desktop has no help target to open, and a control that
-    /// nothing backs is a false affordance (§12.2).
-    fn render_toolbar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    /// The viewport the source pane is actually showing, read back from the list
+    /// handle so the wheel, the paging buttons and a locate all agree (M6-WF-02).
+    ///
+    /// `UniformListScrollHandle::logical_scroll_top_index` is a `test-support`
+    /// only API, so the same figure is taken from the handle's public base
+    /// state; the deferred request wins because it is what the next layout obeys.
+    #[must_use]
+    pub(crate) fn top_row(&self) -> usize {
+        let state = self.source_scroll.0.borrow();
+        state
+            .deferred_scroll_to_item
+            .as_ref()
+            .map(|deferred| deferred.item_index)
+            .unwrap_or_else(|| state.base_handle.logical_scroll_top().0)
+    }
+
+    /// What the single screen would paint this frame, as data (§9.3). This is the
+    /// headless stand-in for counting draw commands: the three states stay
+    /// distinguishable and a loaded source really reaches the body. Public
+    /// because the render contract is what an out-of-crate test may assert — the
+    /// element tree itself has no observable surface in gpui 0.2.2.
+    #[must_use]
+    pub fn body_plan(&self) -> BodyPlan {
+        if self.state.busy {
+            return BodyPlan::Running {
+                notice: self.notice.clone(),
+            };
+        }
+        // Counted through a borrow: the index can hold one entry per generated
+        // class, and a plan that cloned it would cost more than the frame it
+        // describes.
+        let classes = match &self.artifact_index {
+            ViewState::Ready(rows) if !rows.is_empty() => rows.len(),
+            ViewState::Error(_) => return BodyPlan::Idle { error: true },
+            _ => return BodyPlan::Idle { error: false },
+        };
+        let total = self.body.as_ref().map_or(0, |body| body.text.line_count());
+        let top = self.first_row.min(total);
+        BodyPlan::Loaded {
+            classes,
+            selected: self.state.active_tab.clone(),
+            rows: total.saturating_sub(top).min(SOURCE_PAGE_ROWS),
+        }
+    }
+
+    /// The 44px main toolbar: identity, the actions that belong to no single page
+    /// and the resolved data root. The prototype's `Help` icon is deliberately
+    /// absent — the Desktop has no help target to open, and a control that nothing
+    /// backs is a false affordance (§12.2).
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         let root = self.data_root();
-        let mut open_file = false;
-        let mut open_dir = false;
-        ui.horizontal(|ui| {
-            widgets::logomark(ui, p, Mark::Code);
-            ui.label(widgets::title(p, "Classveil"));
-            ui.label(widgets::faint(p, "Java 反编译器"));
-            ui.separator();
-            if widgets::button_mark(
-                ui,
+        let entity = cx.entity();
+        let open = |target: PickTarget| {
+            widgets::press(entity.clone(), move |this, _window, app| {
+                this.open_and_decompile(target, app);
+            })
+        };
+        div()
+            .flex_none()
+            .h(pt(layout::TOOLBAR))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(pt(space::SM))
+            .px(pt(space::LG))
+            .bg(fill(p.container_low))
+            .border_b_1()
+            .border_color(theme::ink(p.outline_variant))
+            .child(widgets::logomark(p, Mark::Code))
+            .child(widgets::title(p, "Classveil"))
+            .child(widgets::faint(p, "Java 反编译器"))
+            .child(widgets::vsep(p))
+            .child(widgets::button_mark(
+                "toolbar-open-file",
                 p,
-                widgets::ButtonKind::Primary,
+                ButtonKind::Primary,
                 Mark::Folder,
                 "打开文件…",
-            )
-            .clicked()
-            {
-                open_file = true;
-            }
-            if widgets::button_mark(
-                ui,
+                Some(open(PickTarget::DecompileFile)),
+            ))
+            .child(widgets::button_mark(
+                "toolbar-open-dir",
                 p,
-                widgets::ButtonKind::Outlined,
+                ButtonKind::Outlined,
                 Mark::Inbox,
                 "打开目录…",
+                Some(open(PickTarget::DecompileDirectory)),
+            ))
+            .child(div().flex_1())
+            .child(
+                widgets::chip(p, p.container_lowest)
+                    .child(widgets::mark_element(
+                        Mark::Folder,
+                        widgets::MARK_SM,
+                        theme::ink(p.primary),
+                    ))
+                    .child(widgets::mono(p, widgets::fit_text(&root, 44)))
+                    .truncate(),
             )
-            .clicked()
-            {
-                open_dir = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::chip(ui, p, p.container_lowest, |ui| {
-                    widgets::mark(ui, Mark::Folder, widgets::MARK_SM, style::color(p.primary));
-                    ui.label(widgets::mono(p, widgets::fit_text(&root, 44)))
-                        .on_hover_text(root.clone());
-                });
-            });
-        });
-        if open_file {
-            self.open_and_decompile(PickTarget::DecompileFile);
-        }
-        if open_dir {
-            self.open_and_decompile(PickTarget::DecompileDirectory);
-        }
+            .into_any_element()
     }
 
     /// The 28px status rail. Left: the lifecycle dot, the busy marker and the
-    /// current notice. Right: the platform facts the cross-platform checklist
-    /// has to make visible — the verified font chain and the reported scale —
-    /// because both are measured, never assumed (§10.4, §10.5).
-    fn render_statusbar(&self, ui: &mut egui::Ui) {
+    /// current notice. Right: the platform facts the cross-platform checklist has
+    /// to make visible — the verified font chain and the reported scale — because
+    /// both are measured, never assumed (§10.4, §10.5).
+    fn render_statusbar(&self) -> AnyElement {
         let p = self.palette();
         let lifecycle = self.lifecycle_label();
-        ui.horizontal(|ui| {
-            widgets::dot_status(ui, p, style::tone_for_status(&lifecycle), &lifecycle);
-            if self.state.busy {
-                widgets::vsep(ui, p);
-                widgets::dot_status(ui, p, Tone::Info, "反编译中");
-            }
-            if let Some(notice) = &self.notice {
-                widgets::vsep(ui, p);
-                ui.label(widgets::muted(p, notice.clone()));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(widgets::mono_muted(p, format!("{:.2}px/pt", self.scale)));
-                if let Some(report) = &self.font_report {
-                    ui.label(widgets::mono_muted(p, report.clone()));
-                }
-            });
-        });
+        let scale = format!("{:.2}x", self.scale);
+        let mut rail = div()
+            .flex_none()
+            .h(pt(layout::STATUS))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(pt(space::SM))
+            .px(pt(space::LG))
+            .bg(fill(p.container_low))
+            .border_t_1()
+            .border_color(theme::ink(p.outline_variant))
+            .child(widgets::dot_status(
+                p,
+                style::tone_for_status(&lifecycle),
+                &lifecycle,
+            ));
+        if self.state.busy {
+            rail =
+                rail.child(widgets::vsep(p))
+                    .child(widgets::dot_status(p, Tone::Info, "反编译中"));
+        }
+        if let Some(notice) = &self.notice {
+            rail = rail
+                .child(widgets::vsep(p))
+                .child(widgets::muted(p, notice.clone()).truncate());
+        }
+        rail.child(div().flex_1())
+            .child(widgets::mono_muted(p, scale))
+            .child(
+                self.font_report
+                    .as_ref()
+                    .map(|report| widgets::mono_muted(p, report.clone()).into_any_element())
+                    .unwrap_or_else(|| gpui::Empty.into_any_element()),
+            )
+            .into_any_element()
     }
 }
 
-impl eframe::App for ClassveilApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // The design system is applied at the *head* of the frame: panels read
-        // `Visuals` as they are built, so a theme switch lands on this frame
-        // instead of the one after it.
-        style::apply(ctx, self.state.theme);
-        self.ensure_fonts(ctx);
-        self.scale = ctx.pixels_per_point();
-        self.consume_messages();
-        self.consume_loaded();
-        self.consume_drops(ctx);
-        self.consume_shortcuts(ctx);
+impl Focusable for Workbench {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workbench {
+    /// Lays the workbench out: a fixed 44px toolbar, a fixed 28px rail and one
+    /// body between them. The body is the *only* thing that scrolls, which is how
+    /// the prototype's exact geometry survives a retained-mode tree — gpui has no
+    /// panel that enforces a height, so `flex_none` plus `h(px(…))` does (§12.1).
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+
+        // DPI is gpui's business now; the rail only reports what it measures
+        // (TECH-019 §10.4).
+        self.scale = window.scale_factor();
+
+        // The find field holds the query text, so the shell reads it back before
+        // deciding anything that depends on it.
+        let query = self.find_input.read(cx).value().to_owned();
+        if query != self.search {
+            self.search = query;
+        }
+        let colors = self.field_colors();
+        self.find_input.update(cx, |field, _| {
+            field.set_colors(colors);
+        });
+        if self.focus_find {
+            self.focus_find = false;
+            let handle = self.find_input.read(cx).focus_handle();
+            window.focus(&handle);
+        } else if window.focused(cx).is_none() {
+            // A scoped keymap is resolved along the focus path: with nothing
+            // focused, not one of the ten shortcuts can reach the shell. The root
+            // takes the keyboard until a field or a layer claims it.
+            window.focus(&self.focus_handle);
+        }
 
         let p = self.palette();
-        let surface = style::color(p.surface);
-        let hairline = style::hairline(p);
-        // Panels keep the prototype's exact geometry: 44px toolbar, 216px rail,
-        // 28px status rail. `resizable(false)` is what makes those numbers
-        // guarantees rather than defaults (design system `layout` block).
-        egui::TopBottomPanel::top("toolbar")
-            .exact_height(style::layout::TOOLBAR)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::color(p.container_low))
-                    .stroke(hairline)
-                    .inner_margin(egui::Margin::symmetric(
-                        style::space::LG as i8,
-                        style::space::SM as i8,
-                    )),
-            )
-            .show(ctx, |ui| self.render_toolbar(ui, ctx));
+        let header = self.render_toolbar(cx);
+        let body = self.render_body(cx);
+        let footer = self.render_statusbar();
 
-        egui::TopBottomPanel::bottom("status")
-            .exact_height(style::layout::STATUS)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::color(p.container_low))
-                    .stroke(hairline)
-                    .inner_margin(egui::Margin::symmetric(
-                        style::space::LG as i8,
-                        (style::space::SM - 4.0) as i8,
-                    )),
-            )
-            .show(ctx, |ui| self.render_statusbar(ui));
+        // A scroll the shell asked for is carried out on the frame that follows
+        // the one that requested it, because the handle is only obeyed while its
+        // list is laying out.
+        if let Some(row) = self.pending_scroll.take() {
+            self.source_scroll
+                .scroll_to_item(row, gpui::ScrollStrategy::Top);
+        }
 
-        // One screen, no navigation rail: Classveil is a decompiler, not a
-        // project workbench. The single body opens an input, runs the engine in
-        // the background and browses the generated Java source.
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(surface)
-                    .inner_margin(style::space::SECTION),
+        // A shortcut reaches the shell as a typed gpui action, so each arm names
+        // its own action type; `commands::key_bindings()` is what turns the
+        // keystrokes into them and `key_context` decides which arm can hear one
+        // (§TECH-019 §10.6).
+        div()
+            .id("workbench")
+            .track_focus(&self.focus_handle)
+            .key_context(if self.state.overlay_open {
+                commands::OVERLAY_CONTEXT
+            } else {
+                commands::CONTEXT
+            })
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(fill(p.surface))
+            .text_size(pt(text::BODY_MD))
+            .text_color(theme::ink(p.on_surface))
+            .overflow_hidden()
+            .on_action(cx.listener(|this, _: &commands::FindFocus, _window, cx| {
+                this.apply_action(Command::FindFocus, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::FindNext, _window, cx| {
+                this.apply_action(Command::FindNext, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::FindPrev, _window, cx| {
+                this.apply_action(Command::FindPrev, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::CloseTab, _window, cx| {
+                this.apply_action(Command::CloseTab, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::NextTab, _window, cx| {
+                this.apply_action(Command::NextTab, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::PrevTab, _window, cx| {
+                this.apply_action(Command::PrevTab, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::Refresh, _window, cx| {
+                this.apply_action(Command::Refresh, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::CancelTask, _window, cx| {
+                this.apply_action(Command::CancelTask, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::CopyPath, _window, cx| {
+                this.apply_action(Command::CopyPath, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &commands::PastePath, _window, cx| {
+                this.apply_action(Command::PastePath, cx);
+                cx.notify();
+            }))
+            .on_drop::<FileDropEvent>(cx.listener(|this, event: &FileDropEvent, _window, cx| {
+                match event {
+                    FileDropEvent::Entered { paths, .. } => {
+                        this.pending_drop = paths.paths().to_vec();
+                    }
+                    FileDropEvent::Submit { .. } => {
+                        let paths = std::mem::take(&mut this.pending_drop);
+                        this.apply_drop(paths);
+                        cx.notify();
+                    }
+                    FileDropEvent::Exited => this.pending_drop.clear(),
+                    FileDropEvent::Pending { .. } => {}
+                }
+            }))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(pt(space::SECTION))
+                    .py(pt(space::SM))
+                    .child(body),
             )
-            .show(ctx, |ui| self.render_decompiler(ui));
-
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            .child(footer)
     }
 }
 
+/// Whether a path chosen for one target should be decompiled straight away.
+///
+/// The two `打开…` buttons are the single-screen entry point — choosing a source
+/// there *is* the request — while an export or input pick only fills its field
+/// (§5.3, §5.4). The old synchronous dialog let the shell read the field back
+/// immediately after `browse` returned; with the panel on a background thread the
+/// intent has to be derived from the target itself, so it lives here as one
+/// auditable predicate rather than being hidden in a call sequence.
+fn submits_on_pick(target: PickTarget) -> bool {
+    matches!(
+        target,
+        PickTarget::DecompileFile | PickTarget::DecompileDirectory
+    )
+}
+
+/// Maps a loaded list onto the view state the pages render, keeping an empty
+/// result distinguishable from a page that has never been asked (§9.3).
 fn list_or_empty<T>(items: Vec<T>) -> ViewState<Vec<T>> {
     if items.is_empty() {
         ViewState::Empty
     } else {
         ViewState::Ready(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// A loaded source model of `lines` synthetic lines.
+    fn source_view(lines: usize) -> SourceView {
+        let text = (1..=lines)
+            .map(|n| format!("public static final int C{n} = {n};\n"))
+            .collect::<String>();
+        let line_count = text.lines().count();
+        SourceView {
+            display_name: "Generated.java".into(),
+            text,
+            line_count,
+        }
+    }
+
+    /// A workbench over a throwaway database, in a window that has already drawn
+    /// its first frame (`open_window` paints once before returning), with the
+    /// production keymaps bound the way `main` binds them.
+    fn painted(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workbench>, VisualTestContext, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let startup = crate::bootstrap::DesktopBootstrap::start_at(Some(tmp.path().to_path_buf()))
+            .expect("desktop bootstrap");
+        let context = Arc::clone(&startup.context);
+        cx.update(|app| {
+            app.bind_keys(commands::key_bindings());
+            app.bind_keys(crate::input::default_key_bindings());
+        });
+        let (view, window) = cx.add_window_view(move |_window, cx| {
+            let mut shell = Workbench::new(context, cx);
+            shell.report_fonts(Installed::Builtin {
+                reason: "test harness installs no font",
+            });
+            shell
+        });
+        (view, window.clone(), tmp)
+    }
+
+    fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, tempfile::TempDir) {
+        let (view, _window, tmp) = painted(cx);
+        (view, tmp)
+    }
+
+    /// Drives the shell into the loaded state the source pane (and therefore the
+    /// find field) is only painted in.
+    fn load_sources(shell: &Entity<Workbench>, cx: &mut VisualTestContext, lines: usize) {
+        shell.update(cx, |this, _cx| {
+            this.artifact_index = ViewState::Ready(vec![(
+                ArtifactId::from("artifact"),
+                "Generated.java".into(),
+            )]);
+            this.state.active_tab = Some("artifact".into());
+            this.tab_content
+                .insert("artifact".into(), ViewState::Ready(source_view(lines)));
+            this.tab_markers
+                .insert("artifact".into(), Vec::<SourceMarker>::new());
+            this.adopt_source("artifact");
+        });
+    }
+
+    #[gpui::test]
+    fn an_idle_shell_repaints_never(cx: &mut TestAppContext) {
+        // The quantified half of the migration, asserted headlessly (R4: no pixel
+        // assertion on a headless runner). egui's `request_repaint_after` polled four
+        // times a second, which is ~240 frames an hour of doing nothing; gpui
+        // redraws only what a notification marked dirty, so sixty seconds of
+        // virtual idle time has to cost zero frames (§12.1 / TECH-019 §10.1).
+        let (shell, _window, _tmp) = painted(cx);
+        let drawn = shell.read_with(cx, |this, _| this.renders);
+        assert!(drawn >= 1, "opening the window must paint the first frame");
+        cx.update(|app| {
+            app.background_executor()
+                .advance_clock(std::time::Duration::from_secs(60));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shell.read_with(cx, |this, _| this.renders),
+            drawn,
+            "sixty idle seconds must not repaint the workbench"
+        );
+    }
+
+    #[gpui::test]
+    fn a_shortcut_hands_the_keyboard_to_the_find_field(cx: &mut TestAppContext) {
+        // ⌘F's whole job is to move the keyboard, and a retained field repaints only
+        // itself. So one gesture has to prove four things: the root node holds
+        // focus on a fresh window (a scoped binding is resolved along the focus
+        // path and would otherwise be unheard), the chord reaches the shell, the
+        // field takes the keyboard, and typed text comes back without waiting for
+        // a shell repaint (§10.6).
+        let (shell, mut window, _tmp) = painted(cx);
+        assert!(
+            window.update(|win, app| shell.read(app).focus_handle.is_focused(win)),
+            "a fresh window must give the root the keyboard, or no shortcut is heard"
+        );
+        // Refused before there is anything to search, and it says so: the keyboard
+        // stays where it was (DT-027's "a shortcut that cannot be honoured
+        // reports" rule).
+        window.simulate_keystrokes("cmd-f");
+        assert!(
+            window.update(|win, app| shell.read(app).focus_handle.is_focused(win)),
+            "⌘F with no source tab open must not steal the keyboard"
+        );
+        load_sources(&shell, &mut window, 20);
+        window.simulate_keystrokes("cmd-f");
+        window.simulate_input("Foo");
+        assert!(
+            window.update(|win, app| shell
+                .read(app)
+                .find_input
+                .read(app)
+                .focus_handle()
+                .is_focused(win)),
+            "⌘F must move the keyboard into the find box"
+        );
+        assert_eq!(
+            window.update(|_win, app| shell.read(app).find_query().to_owned()),
+            "Foo",
+            "and what the user types must reach the shell without a shell repaint"
+        );
+    }
+
+    #[gpui::test]
+    fn body_plan_reports_the_three_states(cx: &mut TestAppContext) {
+        // The headless stand-in for the old `decompiler_paints_*` test: gpui
+        // exposes no list of draw commands, so the assertion moves up to the
+        // decision the body takes (§9.3).
+        let (view, _tmp) = workbench(cx);
+        assert_eq!(
+            view.read_with(cx, |this, _| this.body_plan()),
+            BodyPlan::Idle { error: false },
+            "a fresh workbench prompts for an input"
+        );
+
+        view.update(cx, |this, _| {
+            this.state.busy = true;
+            this.notice = Some("decompiling 1 of 3".into());
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.body_plan()),
+            BodyPlan::Running {
+                notice: Some("decompiling 1 of 3".into())
+            },
+            "a running task shows progress, echoing the real notice"
+        );
+
+        view.update(cx, |this, _| {
+            this.state.busy = false;
+            this.artifact_index = ViewState::Ready(vec![(
+                ArtifactId::from("artifact"),
+                "Generated.java".into(),
+            )]);
+            this.state.active_tab = Some("artifact".into());
+            this.tab_content
+                .insert("artifact".into(), ViewState::Ready(source_view(40)));
+            this.tab_markers
+                .insert("artifact".into(), Vec::<SourceMarker>::new());
+            this.adopt_source("artifact");
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.body_plan()),
+            BodyPlan::Loaded {
+                classes: 1,
+                selected: Some("artifact".into()),
+                rows: 40,
+            },
+            "a loaded index plus a focused tab is the browsable screen"
+        );
+
+        // An index that failed is reported above the prompt, not swallowed (§9.1).
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Error("artifact service is down".into());
+            this.body = None;
+            this.state.active_tab = None;
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.body_plan()),
+            BodyPlan::Idle { error: true }
+        );
+    }
+
+    #[gpui::test]
+    fn adopting_a_tab_copies_a_pointer_not_the_text(cx: &mut TestAppContext) {
+        // M6-WF-02 render budget: the frame used to clone the whole `SourceView`
+        // every repaint. The generation must therefore be shared, and re-adopting
+        // the same tab must not rebuild it.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.tab_content
+                .insert("a".into(), ViewState::Ready(source_view(10)));
+            this.adopt_source("a");
+        });
+        let first = view.read_with(cx, |this, _| {
+            Rc::as_ptr(&this.body.as_ref().expect("a generation").text)
+        });
+        view.update(cx, |this, _| this.adopt_source("a"));
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                Rc::as_ptr(&this.body.as_ref().expect("a generation").text),
+                first,
+                "re-adopting the focused tab rebuilds nothing"
+            );
+        });
+    }
+
+    #[test]
+    fn a_page_turn_lexes_only_the_rows_it_paints() {
+        // The checkpoint cache is what makes 翻页 `O(visible rows)` instead of
+        // `O(first_row)`: a row is coloured from the state before it, and that
+        // state is computed once per generation.
+        let body = SourceBody::new("a", &source_view(2_000), &[], Vec::new());
+        assert_eq!(body.scanned(), 0, "a fresh generation has read nothing");
+        for ix in 0..SOURCE_PAGE_ROWS {
+            assert!(!body.spans(ix).is_empty(), "row {ix} gets a colour run");
+        }
+        let after_page_one = body.scanned();
+        assert!(
+            after_page_one <= SOURCE_PAGE_ROWS + 1,
+            "page one lexed {after_page_one} checkpoints, not {SOURCE_PAGE_ROWS}+1"
+        );
+        for ix in SOURCE_PAGE_ROWS..SOURCE_PAGE_ROWS * 2 {
+            let _ = body.spans(ix);
+        }
+        assert!(
+            body.scanned() - after_page_one <= SOURCE_PAGE_ROWS,
+            "page two must not re-scan page one: {} vs {after_page_one}",
+            body.scanned()
+        );
+        // The same line twice costs nothing the second time.
+        let before = body.scanned();
+        let _ = body.spans(SOURCE_PAGE_ROWS * 2 - 1);
+        assert_eq!(body.scanned(), before, "a cached row is never re-lexed");
+    }
+
+    #[test]
+    fn the_last_page_of_a_thirty_thousand_line_file_lexes_only_its_own_window() {
+        // Acceptance criterion 4 of the migration, in its strongest form: the
+        // frame budget must not grow with how far into the file the reader has
+        // scrolled. Jumping straight to the end of a 30k-line generation may
+        // therefore pay for the rows it paints and the checkpoint that seeds
+        // them — never for the 29,850 lines sitting above.
+        const LINES: usize = 30_000;
+        let body = SourceBody::new("a", &source_view(LINES), &[], Vec::new());
+        for ix in (LINES - SOURCE_PAGE_ROWS)..LINES {
+            assert!(
+                !body.spans(ix).is_empty(),
+                "row {ix} of the last page gets a run"
+            );
+        }
+        assert!(
+            body.scanned() <= SOURCE_PAGE_ROWS + 8,
+            "painting the last page of {LINES} rows lexed {} rows, not <= {}",
+            body.scanned(),
+            SOURCE_PAGE_ROWS + 8
+        );
     }
 }

@@ -10,7 +10,7 @@
 | 规范状态 | 正式规范 |
 | 所属系列 | JRX-ARCH |
 | 上位规范 | JRX-ARCH-001、JRX-ARCH-002、JRX-ARCH-003、JRX-ARCH-004 |
-| 技术方向 | Rust + egui/eframe + clap + SQLite |
+| 技术方向 | Rust + gpui + clap + SQLite |
 | 目标平台 | Windows / macOS / Linux |
 | 编写日期 | 2026-11-22 |
 
@@ -129,7 +129,7 @@ Classveil Desktop 是面向人类用户的主要交互产品。
 - 报告导出。
 - 配置管理。
 
-Desktop 使用 Rust + egui/eframe 构建。
+Desktop 使用 Rust + gpui 构建。
 
 ## 3.2 Desktop 运行模型
 

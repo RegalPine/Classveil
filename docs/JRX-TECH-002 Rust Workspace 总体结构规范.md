@@ -189,8 +189,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 
 # GUI
-eframe = "0.33"
-egui = "0.33"
+gpui = "=0.2.2"
+futures = "0.3"
 
 # Persistence
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -297,7 +297,7 @@ crates/classveil-domain/
 
 禁止：
 
-- 依赖 egui。
+- 依赖 gpui。
 - 依赖 clap。
 - 依赖 SQLite 驱动。
 - 依赖具体文件系统实现。
@@ -461,7 +461,7 @@ apps/classveil-desktop/
 
 职责：
 
-- egui/eframe 应用初始化。
+- gpui 应用初始化。
 - 窗口和页面组织。
 - 用户交互。
 - UI 状态管理。
@@ -609,7 +609,7 @@ lint-all = "clippy --workspace --all-targets -- -D warnings"
 | Infrastructure | Application/Domain 契约、SQLite、文件系统、缓存 |
 | Platform | OS 和路径适配相关库 |
 | CLI | Application、clap、输出格式化 |
-| Desktop | Application、egui、eframe |
+| Desktop | Application、gpui、futures |
 
 此表是依赖类别约束，不是对每个 Crate 的完整依赖清单。
 

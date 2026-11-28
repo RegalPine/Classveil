@@ -26,11 +26,21 @@ allow = [
     # license compatible with the allowlist policy. Recorded in
     # docs/engineering/dependency-registry.md.
     "Zlib",
-    # Reviewed exception: error-code (transitive via clipboard-win/arboard,
-    # pulled by egui-winit/eframe) is BSL-1.0, an OSI-approved, FSF-free
-    # permissive license whose only distribution duty is preserving notices in
-    # the licensed source. Recorded in docs/engineering/dependency-registry.md.
+    # Reviewed exception: ryu (serde_json's float formatter) is BSL-1.0, an
+    # OSI-approved, FSF-free permissive license whose only distribution duty is
+    # preserving notices in the licensed source. Recorded in
+    # docs/engineering/dependency-registry.md. Kept across the egui removal, but
+    # re-audited: the crate this entry used to cover, error-code (via
+    # clipboard-win, arboard, egui-winit, eframe), is gone from the graph, and
+    # gpui's own platform bindings declare MIT/Apache-2.0 instead. ryu is the
+    # only remaining BSL-1.0 holder on macOS, Windows and Linux alike.
     "BSL-1.0",
+    # Reviewed exception: the CC0-1.0 crates gpui pulls (hexf-parse via
+    # naga/blade-graphics, imgref via cosmic-text, constant_time_eq and dunce via
+    # the image/ravif chain, tiny-keccak on Linux via const-random-macro/ahash)
+    # are public-domain dedications that place no obligation on downstream at
+    # all. Recorded in docs/engineering/dependency-registry.md.
+    "CC0-1.0",
 ]
 confidence-threshold = 0.8
 # Reviewed per-crate exception: option-ext (via directories/dirs-sys) is
@@ -39,12 +49,27 @@ confidence-threshold = 0.8
 # registry. Do not generalize MPL-2.0 to the global allowlist.
 exceptions = [
     { name = "option-ext", allow = ["MPL-2.0"] },
-    # Reviewed per-crate exception: epaint_default_fonts (egui embedded fonts)
-    # licenses the font *content* under OFL-1.1 and Ubuntu-font-1.0; both are
-    # permissive font licenses that place no obligation on the embedding
-    # application as long as the fonts ship unmodified (they do). Code part
-    # stays MIT OR Apache-2.0. Do not generalize to a global allow.
-    { name = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # Reviewed per-crate exceptions for gpui's own build and platform stack.
+    # MPL-2.0 is file-level copyleft: both crates are consumed unmodified as
+    # libraries and their source stays available on crates.io, so no obligation
+    # reaches Classveil's own code. cbindgen runs as gpui's build script
+    # (generating its embedder header) and is audited on every target; dwrote is
+    # gpui's Windows text backend via zed-font-kit. Do not generalize MPL-2.0.
+    { name = "cbindgen", allow = ["MPL-2.0"] },
+    { name = "dwrote", allow = ["MPL-2.0"] },
+    # ar_archive_writer (psm's build-dependency, reached through gpui's
+    # `stacker`) carries Apache-2.0 *with* the LLVM exception. The exception
+    # only exempts linking a generated object file from the GPL-style source
+    # duty; it adds nothing to Apache-2.0, so the crate is no more encumbered
+    # than the rest of the Apache-2.0 graph. Allowed as a whole expression
+    # rather than by widening the global Apache-2.0 entry.
+    { name = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # libfuzzer-sys (reached through image -> ravif -> rav1e, gpui's image
+    # decoder) is "(MIT OR Apache-2.0) AND NCSA": the NCSA term is a
+    # BSD-style permissive licence with a notice-preservation duty only.
+    # Attributed per crate because the expression's `AND` cannot be satisfied
+    # by the global allow list. Recorded in the dependency registry.
+    { name = "libfuzzer-sys", allow = ["NCSA"] },
 ]
 
 [bans]

@@ -8,7 +8,7 @@
 |---|---|---|
 | Toolchain | 1.99.1（stable，2026-10-13 构建，本地验证通过） | `rust-toolchain.toml` |
 | Edition | 2024 | 根 `Cargo.toml` `[workspace.package]` |
-| MSRV | 1.88（初始 1.85，因 time 安全修复提升，见变更记录） | 根 `Cargo.toml` `rust-version` + `clippy.toml` |
+| MSRV | 1.89（初始 1.85；1.88 因 time 安全修复，1.89 因 rusqlite 0.41.1，见变更记录） | 根 `Cargo.toml` `rust-version` + `clippy.toml` |
 | 组件 | rustfmt、clippy（profile minimal） | `rust-toolchain.toml` |
 | Nightly/Beta | 禁止用于正式构建 | — |
 
@@ -41,7 +41,7 @@ IDE 必须使用工程 Toolchain（rust-analyzer 跟随 rust-toolchain.toml）�
 ## CI 一致性
 
 - CI 唯一版本来源为仓库 `rust-toolchain.toml`（`rustup show` 自动安装）。
-- MSRV 检查独立 Job：`cargo +1.88.0 check --workspace --locked`。
+- MSRV 检查独立 Job：`cargo +1.89.0 check --workspace --locked`。
 - 禁止 Workflow 中另行指定浮动 stable/nightly。
 
 ## MSRV 治理
@@ -68,4 +68,5 @@ IDE 必须使用工程 Toolchain（rust-analyzer 跟随 rust-toolchain.toml）�
 
 | 日期 | 原 MSRV | 新 MSRV | 原因 | 审批 |
 |---|---|---|---|---|
+| 2026-11-28 | 1.88 | 1.89 | rusqlite 0.41.1 声明 `rust-version = 1.89.0`，使 `msrv` Job 在桌面渲染层迁移之前就已红灯；同时桌面新渲染后端 gpui 0.2.2 不声明 `rust-version`，其 1.88 兼容性无法静态证实。取 `cargo metadata` 全图（771 包）实测：唯一高于 1.88 的需求就是 rusqlite 的 1.89.0，gpui 依赖树未抬高任何需求，因此 1.89 是满足全部依赖的最小值。经评审抬线（gpui 计划 R1 决策项）；`rustup toolchain install 1.89.0` 由 CI 执行，开发机未装该 toolchain 且无外网，故 1.89 的精确编译验证只在 `msrv` Job 完成 |
 | 2026-11-22 | 1.85 | 1.88 | time 0.3.45 存在中危 DoS 漏洞（RUSTSEC-2026-0009），修复版 ≥0.3.47 要求 Rust 1.88；选择修复漏洞而非忽略风险 | M0 实施评审（WF-006） |

@@ -7,7 +7,7 @@
 - **状态**：设计基线
 - **适用产品**：Classveil
 - **适用组件**：Classveil Desktop、Classveil CLI、Agent Skill
-- **技术栈**：Rust、egui/eframe、clap、SQLite
+- **技术栈**：Rust、gpui、clap、SQLite
 
 ---
 
@@ -582,8 +582,9 @@ V1 不承诺所有网络文件系统均支持可靠的并发访问。
 Desktop 使用：
 
 - Rust。
-- egui。
-- eframe。
+- gpui（`"=0.2.2"`，crates.io 官方发布，Apache-2.0）。
+
+原方案使用 egui + eframe，已整体改判为 gpui 承担渲染面与事件循环（理由、被否选项与代价见 `JRX-TECH-013` ADR-013）。三平台各自的窗口后端由 gpui 内部选择：macOS 走 AppKit + Metal，Windows 走 Direct2D/DirectWrite，Linux 走 X11 或 Wayland（Blade/wgpu 渲染）。
 
 ### 10.2 统一交互原则
 
@@ -610,7 +611,21 @@ Desktop 使用：
 | 深色模式 | 系统主题适配 |
 | 文件拖放 | 窗口事件差异 |
 
+#### 10.3.1 构建与链接前置（迁移后的实测结论）
+
+GUI 框架本身是 Rust 源码依赖，但它把平台的文本与图形栈留给系统，故三平台的构建前提不同，CI 必须按此配置：
+
+| 平台 | 前置 | 来源 |
+|---|---|---|
+| Linux | `pkg-config`、`libfreetype-dev`、`libfontconfig-dev` | gpui 的文本后端经 zed-font-kit 引入 `freetype-sys`（`links = "freetype"`）与 `yeslogic-fontconfig-sys`（`links = "fontconfig"`），缺开发包时连 `cargo check` 都无法通过；X11 侧是纯 Rust 协议实现，Wayland 侧运行期 `dlopen`，均不需额外系统库 |
+| macOS | Metal 工具链（`xcrun metal`），或以 `runtime-shaders` 特性改为运行期编译着色器 | gpui 的 `build.rs` 默认把 `.metal` 着色器编进产物 |
+| Windows | 资源编译器（`rc` / MSVC SDK，由 `embed-resource` 调用） | gpui 的 `build.rs` 嵌入应用资源（`windows-manifest` 特性） |
+
+同一张表推翻了此前对文件对话框依赖「零 GUI 系统库」的表述：桌面 crate 现在整体需要上表的 GUI 系统库，`rfd` 自身的 XDG portal 路径只是其中最小的一段。
+
 ### 10.4 DPI 与缩放
+
+DPI 由 GUI 框架负责换算，Desktop 只读取不自算：缩放系数取自 `Window::scale_factor()`（替代原 egui 的 `pixels_per_point`），并原样显示在状态栏，使缩放是**可观察**的而不是假设的；布局尺寸仍以逻辑像素声明，由框架换算到物理像素。
 
 必须验证：
 
@@ -632,6 +647,8 @@ Desktop 使用：
 - 支持 Unicode 和 Java 标识符显示。
 - 对无法显示的字符提供合理提示。
 
+落地方式（迁移后）：框架自带的字体面只覆盖拉丁字符，中文回退改为「按平台字体面板挑选可加载的文件 → `TextSystem::add_fonts` 注册 → 用 `all_font_names()` 复核是否真的注册成功」，结果向 UI 报告为事实而不是期望；注册失败或系统未装该字体时降级为内置字体面并说明原因。原先「向 egui 的 `FontDefinitions` 追加 Proportional/Monospace 回退链」的做法随框架一并废止：`fonts.rs` 不再构造任何渲染对象，只做加载与诊断。
+
 ### 10.6 键盘快捷键
 
 定义平台快捷键映射层：
@@ -645,6 +662,8 @@ Desktop 使用：
 | 查找 | Ctrl+F | Command+F |
 
 快捷键应通过统一命令映射实现，而不是将按键判断散落在业务界面中。
+
+落地方式：命令表在 `apps/classveil-desktop/src/commands.rs` 中保持框架无关（`Command` 枚举 + `BINDINGS`），启动时交给 `App::bind_keys` 生成 gpui keymap，视图根节点声明 `key_context` 并在窗口首次绘制时取得焦点——gpui 按 focus path 解析绑定，窗口无焦点时一条快捷键都到不了命令层。迁移期间曾有「macOS 下 ⌘ 组合键要先转成 Copy/Paste 事件」的特殊处理，那是旧框架窗口后端的限制，已随 egui 删除；gpui 的键位表直接命中 `cmd-c` 这类字面量。帮助面板文案仍由 `shortcut_label` 按平台渲染（Windows/Linux 显示 Ctrl，macOS 显示 ⌘），以保持「同一 host 遍历三种标签」的可测性。
 
 ---
 
@@ -1129,7 +1148,7 @@ CI 应检查：
 | JRX-TECH-019-ADR-005 | 用户数据目录 | 操作系统标准目录 |
 | JRX-TECH-019-ADR-006 | 权限模型 | 最小权限 |
 | JRX-TECH-019-ADR-007 | SQLite | 统一数据语义 |
-| JRX-TECH-019-ADR-008 | GUI | egui/eframe |
+| JRX-TECH-019-ADR-008 | GUI | gpui（原 egui/eframe，改判见 JRX-TECH-013 ADR-013） |
 | JRX-TECH-019-ADR-009 | CLI | 统一命令契约 |
 | JRX-TECH-019-ADR-010 | 平台构建 | 原生 Runner 优先 |
 | JRX-TECH-019-ADR-011 | 测试 | 平台独立验证 |
