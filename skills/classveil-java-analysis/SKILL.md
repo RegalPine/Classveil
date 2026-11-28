@@ -169,3 +169,14 @@ Agent responses: [references/cli-command-reference.md](references/cli-command-re
 - [references/diagnostic-reference.md](references/diagnostic-reference.md)
 - [references/artifact-reference.md](references/artifact-reference.md)
 - [references/safety-and-limitations.md](references/safety-and-limitations.md)
+- [schemas/envelope.schema.json](schemas/envelope.schema.json) — the machine-checkable
+  envelope every command emits, byte-identical to
+  `docs/engineering/contracts/envelope.schema.json`.
+- `examples/` — one captured envelope per command family: [inspect](examples/inspect-example.json),
+  [environment check](examples/environment-check-example.json),
+  [a run that completed and exported](examples/task-example.json),
+  [a multi-unit run that came back Partial](examples/result-example.json),
+  [a single-class Partial run and its diagnostics](examples/diagnostic-example.json).
+  Three of those files keep the names the V1 skill layout was accepted under
+  (JRX-M5-WF-111) and hold a one-shot run envelope inside; read the JSON `command`
+  field, not the filename.
