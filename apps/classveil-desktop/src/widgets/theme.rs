@@ -12,7 +12,7 @@
 //! state. Decisions (which tone a status takes, which palette a theme selects)
 //! stay in `style`; this module only converts.
 
-use gpui::{Fill, Font, Hsla, Pixels, Rgba, StyleRefinement, TextStyle, px};
+use gpui::{Fill, Font, Hsla, Pixels, Rgba, StyleRefinement, TextStyle, px, transparent_black};
 
 use crate::state::Theme;
 use crate::style::{self, Palette, Rgb, Tone};
@@ -103,24 +103,133 @@ pub fn active_fill(value: Rgb) -> impl FnOnce(StyleRefinement) -> StyleRefinemen
     }
 }
 
-/// The four prototype button variants.
+/// The six workbench floors and the ink each one carries, resolved from one
+/// palette in a single pass.
+///
+/// VS Code draws its hierarchy out of floor colour plus a 1px hairline — no
+/// shadow, no corner radius — so the shell's chrome is exactly a table of those
+/// floors. Building it once per frame keeps every `bg(…)` in `app.rs`/`pages.rs`
+/// reading a token instead of re-deriving one, and makes a missing floor a type
+/// error rather than a colour nobody noticed had gone.
+#[derive(Debug, Clone, Copy)]
+pub struct ChromeColors {
+    // --- the floors ---
+    /// `editor.background`, which is also the window's base.
+    pub editor: Hsla,
+    /// `panel.background` — the bottom panel.
+    pub panel: Hsla,
+    /// `sideBar.background`.
+    pub side_bar: Hsla,
+    /// `activityBar.background`.
+    pub activity_bar: Hsla,
+    /// `titleBar.activeBackground`.
+    pub title_bar: Hsla,
+    /// `statusBar.background` — the blue rail.
+    pub status_bar: Hsla,
+    // --- the edges ---
+    /// A control's resting outline.
+    pub border: Hsla,
+    /// The hairline between two floors.
+    pub divider: Hsla,
+    // --- ink ---
+    /// Default UI ink.
+    pub foreground: Hsla,
+    /// Secondary ink: section headers, explanations.
+    pub description: Hsla,
+    /// Inactive/unavailable ink.
+    pub disabled: Hsla,
+    // --- the tab strip ---
+    /// The strip behind the tabs.
+    pub tab_bar: Hsla,
+    /// The focused tab (deliberately the editor floor).
+    pub tab_active: Hsla,
+    /// Every other tab.
+    pub tab_inactive: Hsla,
+    /// The 1px accent over the focused tab.
+    pub tab_accent: Hsla,
+    // --- list states ---
+    /// `list.hoverBackground`.
+    pub list_hover: Hsla,
+    /// `list.activeSelectionBackground`.
+    pub list_active: Hsla,
+    /// The ink that survives the active row.
+    pub list_active_ink: Hsla,
+    // --- the rails ---
+    /// Ink on the status rail.
+    pub status_ink: Hsla,
+    /// The selected rail icon.
+    pub activity_ink: Hsla,
+    /// An unselected rail icon.
+    pub activity_ink_idle: Hsla,
+}
+
+impl ChromeColors {
+    /// Resolves the chrome out of one theme variant.
+    #[must_use]
+    pub fn new(p: &Palette) -> Self {
+        Self {
+            editor: ink(p.editor),
+            panel: ink(p.panel),
+            side_bar: ink(p.side_bar),
+            activity_bar: ink(p.activity_bar),
+            title_bar: ink(p.title_bar),
+            status_bar: ink(p.status_bar),
+            border: ink(p.border),
+            divider: ink(p.divider),
+            foreground: ink(p.foreground),
+            description: ink(p.description),
+            disabled: ink(p.disabled),
+            tab_bar: ink(p.tab_bar),
+            tab_active: ink(p.tab_active),
+            tab_inactive: ink(p.tab_inactive),
+            tab_accent: ink(p.tab_accent),
+            list_hover: ink(p.list_hover),
+            list_active: ink(p.list_active),
+            list_active_ink: ink(p.list_active_ink),
+            status_ink: ink(p.status_ink),
+            activity_ink: ink(p.activity_ink),
+            activity_ink_idle: ink(p.activity_ink_idle),
+        }
+    }
+}
+
+/// The three VS Code button forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// `button-primary` — filled `primary`, the page's one main action.
+    /// `button.background` filled, white label, no border — the page's one
+    /// main action.
     Primary,
-    /// `button-tonal` — filled `container-high` in the role's container colour.
-    Tonal(Tone),
-    /// An outlined neutral button (`bg-container-lowest border-outline-variant`).
-    Outlined,
-    /// `button-text` — no fill, role-coloured label.
+    /// A quiet control: transparent, `foreground` label, 1px `border`, and the
+    /// list-hover wash on pointer-over. VS Code's own secondary buttons carry no
+    /// fill at rest either.
+    Secondary,
+    /// A link-shaped control: no fill, no border, role-coloured label.
     Text(Tone),
+}
+
+/// The ink a status-bearing label or icon takes. VS Code reports a state as
+/// *colour plus glyph* and never as a filled container, so the role resolves to
+/// exactly one ink — the same value a mark is painted with.
+#[must_use]
+pub fn status_ink(p: &Palette, tone: Tone) -> Hsla {
+    ink(p.status(tone))
+}
+
+/// The `(fill, ink)` pair for a count badge — a count, never a status claim.
+///
+/// The values are the token layer's [`Palette::count_badge`]; this only turns them
+/// into gpui colours so the badge and its ink cannot drift apart.
+#[must_use]
+pub fn count_badge(p: &Palette) -> (Hsla, Hsla) {
+    let (badge, ink_badge) = p.count_badge();
+    (ink(badge), ink(ink_badge))
 }
 
 /// A button variant resolved against one palette: what to fill, what to fill on
 /// hover, what to write the label in and whether a border is due.
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonColors {
-    /// The resting background.
+    /// The resting background — transparent for the two unfilled forms.
     pub fill: Hsla,
     /// The background while the pointer is over it.
     pub hover: Hsla,
@@ -130,27 +239,22 @@ pub struct ButtonColors {
     pub border: Option<Hsla>,
 }
 
-/// The prototype's button colour table (`styles.buttons.{primary,tonal,…}`).
+/// The workbench button table (`button.*`, `list.hoverBackground`, `input.border`).
 #[must_use]
 pub fn button_colors(p: &Palette, kind: ButtonKind) -> ButtonColors {
+    // The resting fill is either a palette floor or nothing at all: a VS Code
+    // secondary/text button shows the surface it stands on, so it is painted with
+    // `transparent_black` rather than with a colour that would fake a floor.
     let (base, hover, fg, stroke) = match kind {
-        ButtonKind::Primary => (p.primary, p.primary_container, p.on_primary, None),
-        ButtonKind::Tonal(tone) => (
-            p.container(tone),
-            p.container(tone),
-            p.on_container(tone),
-            Some(p.outline_variant),
-        ),
-        ButtonKind::Outlined => (
-            p.container_lowest,
-            p.container_low,
-            p.on_surface,
-            Some(p.outline_variant),
-        ),
-        ButtonKind::Text(tone) => (p.container_lowest, p.container(tone), p.accent(tone), None),
+        // `button.foreground` is `#FFFFFF` in both Default Dark+ and Default
+        // Light+, which is the same white the status rail writes, so the theme's
+        // one white ink token stands for both rather than inventing a literal.
+        ButtonKind::Primary => (Some(p.button), p.button_hover, p.status_ink, None),
+        ButtonKind::Secondary => (None, p.list_hover, p.foreground, Some(p.border)),
+        ButtonKind::Text(tone) => (None, p.list_hover, p.status(tone), None),
     };
     ButtonColors {
-        fill: ink(base),
+        fill: base.map_or_else(transparent_black, ink),
         hover: ink(hover),
         ink: ink(fg),
         border: stroke.map(ink),
@@ -181,17 +285,21 @@ pub struct FieldColors {
 
 impl FieldColors {
     /// Resolves the field palette out of one theme variant.
+    ///
+    /// `input.*` semantics: the box sits on the panel floor, carries the widget
+    /// border at rest, and earns the `focusBorder` colour when focused — which is
+    /// the only outline VS Code ever draws around a text field.
     #[must_use]
     pub fn new(p: &Palette) -> Self {
         Self {
-            fill: ink(p.container_lowest),
-            border: ink(p.outline_variant),
-            focus: ink(p.primary),
-            ink: ink(p.on_surface),
-            placeholder: ink(p.outline),
-            selection: ink(p.surface_variant),
-            caret: ink(p.primary),
-            disabled: ink(p.container_low),
+            fill: ink(p.panel),
+            border: ink(p.divider),
+            focus: ink(p.focus),
+            ink: ink(p.foreground),
+            placeholder: ink(p.disabled),
+            selection: ink(p.selection),
+            caret: ink(p.accent),
+            disabled: ink(p.list_hover),
         }
     }
 }
@@ -203,50 +311,97 @@ mod tests {
 
     #[test]
     fn a_token_reaches_gpui_without_a_hex_drift() {
-        // The point of this module is a *lossless* mapping: 0x9B2F00 must arrive
-        // as (155, 47, 0) and nothing else.
-        let rgba = fill(LIGHT.primary);
-        assert_eq!(rgba.r, 0x9B as f32 / 255.0);
-        assert_eq!(rgba.g, 0x2F as f32 / 255.0);
-        assert_eq!(rgba.b, 0x00 as f32 / 255.0);
+        // The point of this module is a *lossless* mapping: 0x005FB8 must arrive
+        // as (0, 95, 184) and nothing else.
+        let rgba = fill(LIGHT.accent);
+        assert_eq!(rgba.r, 0x00 as f32 / 255.0);
+        assert_eq!(rgba.g, 0x5F as f32 / 255.0);
+        assert_eq!(rgba.b, 0xB8 as f32 / 255.0);
         assert_eq!(rgba.a, 1.0);
-        let hsla = ink(LIGHT.primary);
+        let hsla = ink(LIGHT.accent);
         assert_eq!(hsla.a, 1.0);
-        assert_eq!(alpha(LIGHT.primary, 0.5).a, 0.5);
+        assert_eq!(alpha(LIGHT.accent, 0.5).a, 0.5);
     }
 
     #[test]
     fn alpha_clamps_rather_than_inventing_a_colour() {
-        assert_eq!(alpha(LIGHT.primary, -1.0).a, 0.0);
-        assert_eq!(alpha(LIGHT.primary, 9.0).a, 1.0);
+        assert_eq!(alpha(LIGHT.accent, -1.0).a, 0.0);
+        assert_eq!(alpha(LIGHT.accent, 9.0).a, 1.0);
     }
 
     #[test]
     fn the_dark_palette_is_not_the_light_one() {
         // A palette passed by mistake would silently re-skin the workbench.
-        assert_ne!(ink(LIGHT.background), ink(DARK.background));
-        assert_eq!(
-            ink(palette_of(Theme::Dark).background),
-            ink(DARK.background)
-        );
-        assert_eq!(
-            ink(palette_of(Theme::Light).background),
-            ink(LIGHT.background)
-        );
+        assert_ne!(ink(LIGHT.editor), ink(DARK.editor));
+        assert_eq!(ink(palette_of(Theme::Dark).editor), ink(DARK.editor));
+        assert_eq!(ink(palette_of(Theme::Light).editor), ink(LIGHT.editor));
     }
 
     #[test]
-    fn each_button_variant_keeps_its_prototype_pairing() {
+    fn each_button_variant_keeps_its_vs_code_pairing() {
+        // Three forms, and only three: a filled main action, a bordered quiet one
+        // and a link. A pill-shaped tonal button is not a VS Code control.
         let primary = button_colors(&LIGHT, ButtonKind::Primary);
-        assert_eq!(primary.fill, ink(LIGHT.primary));
-        assert_eq!(primary.hover, ink(LIGHT.primary_container));
-        assert_eq!(primary.ink, ink(LIGHT.on_primary));
+        assert_eq!(primary.fill, ink(LIGHT.button));
+        assert_eq!(primary.hover, ink(LIGHT.button_hover));
+        assert_eq!(primary.ink, ink(LIGHT.status_ink));
         assert_eq!(primary.border, None, "a filled primary carries no border");
-        let outlined = button_colors(&LIGHT, ButtonKind::Outlined);
-        assert_eq!(outlined.border, Some(ink(LIGHT.outline_variant)));
-        let tonal = button_colors(&LIGHT, ButtonKind::Tonal(Tone::Success));
-        assert_eq!(tonal.ink, ink(LIGHT.on_container(Tone::Success)));
-        assert_eq!(tonal.fill, ink(LIGHT.success_container));
+        let secondary = button_colors(&LIGHT, ButtonKind::Secondary);
+        assert_eq!(
+            secondary.fill.a, 0.0,
+            "a secondary button shows the floor it stands on"
+        );
+        assert_eq!(secondary.border, Some(ink(LIGHT.border)));
+        assert_eq!(secondary.hover, ink(LIGHT.list_hover));
+        assert_eq!(secondary.ink, ink(LIGHT.foreground));
+        let text = button_colors(&DARK, ButtonKind::Text(Tone::Error));
+        assert_eq!(text.fill.a, 0.0);
+        assert_eq!(text.border, None, "a link carries no outline");
+        assert_eq!(text.ink, ink(DARK.error));
+        assert_eq!(text.hover, ink(DARK.list_hover));
+        // The dark primary is a different blue, so the variant really is resolved
+        // against the palette it was handed and not baked in.
+        assert_ne!(primary.fill, button_colors(&DARK, ButtonKind::Primary).fill);
+    }
+
+    #[test]
+    fn the_chrome_resolves_every_floor_without_collapsing_two() {
+        let chrome = ChromeColors::new(&DARK);
+        let floors = [
+            chrome.editor,
+            chrome.panel,
+            chrome.side_bar,
+            chrome.activity_bar,
+            chrome.title_bar,
+            chrome.status_bar,
+            chrome.tab_inactive,
+        ];
+        for (index, a) in floors.iter().enumerate() {
+            for b in floors.iter().skip(index + 1) {
+                assert_ne!(a, b, "two chrome floors paint the same colour");
+            }
+        }
+        // The active tab is the document, so it merges with the editor by design.
+        assert_eq!(chrome.tab_active, chrome.editor);
+        assert_ne!(chrome.divider, chrome.editor, "the hairline must survive");
+        assert_ne!(chrome.status_ink, chrome.status_bar);
+        assert_ne!(chrome.activity_ink, chrome.activity_ink_idle);
+    }
+
+    #[test]
+    fn a_status_ink_is_the_role_colour_and_never_a_floor() {
+        for p in [&LIGHT, &DARK] {
+            assert_eq!(status_ink(p, Tone::Error), ink(p.error));
+            assert_eq!(status_ink(p, Tone::Primary), ink(p.accent));
+            assert_eq!(status_ink(p, Tone::Neutral), ink(p.description));
+            let (fill, ink) = count_badge(p);
+            assert_ne!(fill, ink, "an unreadable badge");
+            assert_ne!(
+                ink,
+                status_ink(p, Tone::Error),
+                "a badge that reads as a state"
+            );
+        }
     }
 
     #[test]

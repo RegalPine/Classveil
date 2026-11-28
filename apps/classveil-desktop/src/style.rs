@@ -1,48 +1,58 @@
-//! Ivory Precision design tokens (docs/stitch_ 2/classveil_desktop_design_system.md).
+//! VS Code design tokens (Default Dark+ / Default Light+).
 //!
-//! The prototype design system is a *token* document: a warm-ivory light palette
-//! with burnt-orange primaries, a deep-cerulean technical secondary, semantic
-//! status colours, a 4px spacing grid, soft-modular corner radii and a fixed
-//! workbench geometry (44px toolbar / 216px sidebar / 280px inspector / 28px
-//! status bar). This module is the single place those numbers enter the Rust
-//! build: every widget in [`crate::widgets`] and every page in [`crate::pages`]
-//! reads a token here instead of writing a literal, so the UI cannot drift from
-//! the prototype file by accident.
+//! The workbench used to be skinned by an "Ivory Precision" prototype document
+//! that no longer exists in the repository; its tokens are now replaced by the
+//! ones Visual Studio Code ships, because that is the look the product targets.
+//! This module stays the *single* place those numbers enter the Rust build: every
+//! widget in [`crate::widgets`] and every page in [`crate::pages`] reads a token
+//! here instead of writing a literal, so the UI cannot drift from the theme by
+//! accident.
+//!
+//! Provenance, stated per value so a future diff is mechanical rather than
+//! archaeological:
+//! * ★ — verbatim from an official VS Code theme JSON
+//!   (`extensions/theme-defaults/themes/{dark_plus,dark_vs,dark_modern,
+//!   light_plus,light_vs,light_modern}.json`).
+//! * ☆ — a Default Dark+ / Default Light+ workbench colour that lives in VS
+//!   Code's per-theme-type defaults rather than in those JSONs (noted inline).
+//!
+//! Changing the whole skin to, say, Dark Modern means editing *this table only*.
 //!
 //! Two halves, deliberately:
 //! * the **token tables** ([`Palette`], [`LIGHT`], [`DARK`], [`space`],
 //!   [`radius`], [`layout`], [`text`], [`Tone`], [`tone_for_status`], …) are
 //!   plain data with no UI-framework type in their signature, so they are
 //!   unit-testable on a headless host and can be asserted straight against the
-//!   prototype hex values.
+//!   theme values above.
 //!
-//! The former **mapping** half (`color` / `hairline` / `visuals` / `apply`) left
-//! with the egui backend: gpui has no global `Visuals` or `Style` to install, so
-//! a token is applied per element. That conversion lives in
+//! The **mapping** half (`color` / `hairline` / `visuals` / `apply`) left with
+//! the egui backend: gpui has no global `Visuals` or `Style` to install, so a
+//! token is applied per element. That conversion lives in
 //! [`crate::widgets::theme`], which belongs to the render surface; this module is
 //! framework-free by construction rather than by registered exception, and a unit
 //! test guards that no framework type can even be named here.
 //!
-//! Typography: the prototype names Titillium Web / Plus Jakarta Sans / Spline
-//! Sans Mono. Classveil ships no font binary and never downloads one, so the
-//! platform faces gpui registers stay in charge; what *is* honoured here is the
-//! token scale (sizes, line heights) and the CJK fallback chain from
-//! [`crate::fonts`], which is what makes the Chinese labels render.
+//! Typography: VS Code's workbench renders in the platform UI face at 13pt and
+//! its editor at 12pt monospace. Classveil ships no font binary and never
+//! downloads one, so the platform faces gpui registers stay in charge; what *is*
+//! honoured here is the token scale (sizes, line heights) and the CJK fallback
+//! chain from [`crate::fonts`], which is what makes the Chinese labels render.
 
 use crate::state::Theme;
 
-/// A colour as `0xRRGGBB`, the same notation the prototype uses.
+/// A colour as `0xRRGGBB`, the same notation the VS Code theme JSONs use.
 pub type Rgb = u32;
 
-/// One semantic role: a colour *triplet* rather than a bare hue, so a status
-/// never travels without its readable foreground and container pair.
+/// One semantic role: the status colour a diagnostic or lifecycle state earns.
+/// VS Code carries status as *ink and icon*, never as a filled pill, so a role
+/// resolves to exactly one colour plus the surface it must stay readable on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// Burnt-orange workspace accent (active state, primary action).
+    /// VS Code accent blue — the active state, the primary action.
     Primary,
-    /// Deep cerulean technical reference (offsets, source-map links).
+    /// VS Code keyword blue — a technical reference (offsets, source links).
     Secondary,
-    /// Blue technical detail (type parameters, ids).
+    /// VS Code constant blue — a technical detail (type parameters, ids).
     Tertiary,
     /// `Complete` / `Verified` / `Available`.
     Success,
@@ -56,166 +66,240 @@ pub enum Tone {
     Neutral,
 }
 
-/// The full token set of one theme variant. Field names mirror the prototype
-/// YAML keys so a diff against the design-system file is mechanical.
+/// The Java token colours, verbatim from the theme's `tokenColors` rules.
+///
+/// The set is bounded by what [`crate::highlight`] can actually emit: VS Code
+/// distinguishes control-flow keywords (`#C586C0`) and function names
+/// (`#DCDCAA`) from plain keywords, but `TokenKind` has no such class, so those
+/// finer scopes are deliberately *not* modelled rather than approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Palette {
-    pub primary: Rgb,
-    pub on_primary: Rgb,
-    pub primary_container: Rgb,
-    pub on_primary_container: Rgb,
-    pub secondary: Rgb,
-    pub on_secondary: Rgb,
-    pub secondary_container: Rgb,
-    pub on_secondary_container: Rgb,
-    pub tertiary: Rgb,
-    pub on_tertiary: Rgb,
-    pub tertiary_container: Rgb,
-    pub on_tertiary_container: Rgb,
-    pub error: Rgb,
-    pub on_error: Rgb,
-    pub error_container: Rgb,
-    pub on_error_container: Rgb,
-    pub success: Rgb,
-    pub on_success: Rgb,
-    pub success_container: Rgb,
-    pub on_success_container: Rgb,
-    pub warning: Rgb,
-    pub on_warning: Rgb,
-    pub warning_container: Rgb,
-    pub on_warning_container: Rgb,
-    pub info: Rgb,
-    pub on_info: Rgb,
-    pub info_container: Rgb,
-    pub on_info_container: Rgb,
-    pub background: Rgb,
-    pub on_background: Rgb,
-    pub surface: Rgb,
-    pub surface_dim: Rgb,
-    pub surface_bright: Rgb,
-    pub container_lowest: Rgb,
-    pub container_low: Rgb,
-    pub container: Rgb,
-    pub container_high: Rgb,
-    pub container_highest: Rgb,
-    pub on_surface: Rgb,
-    pub surface_variant: Rgb,
-    pub on_surface_variant: Rgb,
-    pub outline: Rgb,
-    pub outline_variant: Rgb,
-    pub inverse_surface: Rgb,
-    pub inverse_on_surface: Rgb,
-    pub inverse_primary: Rgb,
+pub struct Syntax {
+    /// `keyword` / `storage` ★
+    pub keyword: Rgb,
+    /// `entity.name.type`, also the `storage.type.*.java` group ★
+    pub r#type: Rgb,
+    /// `storage.type.annotation.java` shares the type scope group ★
+    pub annotation: Rgb,
+    /// `string` ★
+    pub literal: Rgb,
+    /// `constant.numeric` ★
+    pub number: Rgb,
+    /// `comment` ★
+    pub comment: Rgb,
 }
 
-/// The light-first workbench palette, verbatim from the design system.
-// The `0xRR_GG_BB` grouping is the design system's notation; a trailing digit
+/// The full token set of one theme variant. Field names mirror the VS Code
+/// colour ids' own vocabulary (`editor`, `sideBar`, `activityBar`, `tab`,
+/// `list`, `statusBar`, …) so a diff against a theme JSON is mechanical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    // --- surfaces: the workbench's six floors ---
+    /// `editor.background` — the source pane, and the window's base.
+    pub editor: Rgb,
+    /// `panel.background` — the bottom panel.
+    pub panel: Rgb,
+    /// `sideBar.background` — the explorer column.
+    pub side_bar: Rgb,
+    /// `activityBar.background` — the icon rail.
+    pub activity_bar: Rgb,
+    /// `titleBar.activeBackground` — the title/toolbar strip.
+    pub title_bar: Rgb,
+    /// `statusBar.background` — the status rail.
+    pub status_bar: Rgb,
+    // --- editor tabs ---
+    /// `editorGroupHeader.tabsBackground` — the strip behind the tabs.
+    pub tab_bar: Rgb,
+    /// `tab.activeBackground` — the focused tab (VS Code makes it the editor
+    /// floor, which is the whole trick: the tab *is* the document).
+    pub tab_active: Rgb,
+    /// `tab.inactiveBackground` — every other tab.
+    pub tab_inactive: Rgb,
+    /// `tab.activeBorderTop` — the 1px accent line over the focused tab.
+    pub tab_accent: Rgb,
+    // --- text ---
+    /// `foreground` — default UI ink.
+    pub foreground: Rgb,
+    /// `descriptionForeground` / `sideBarTitle.foreground` — secondary ink.
+    pub description: Rgb,
+    /// inactive/unavailable ink.
+    pub disabled: Rgb,
+    /// `statusBar.foreground` — ink on [`Palette::status_bar`].
+    pub status_ink: Rgb,
+    /// `activityBar.foreground` — icon ink on the rail.
+    pub activity_ink: Rgb,
+    /// `activityBar.inactiveForeground` — unselected icon ink on the rail.
+    pub activity_ink_idle: Rgb,
+    // --- interaction ---
+    /// `textLink.foreground`-class accent: selection chrome, active markers.
+    pub accent: Rgb,
+    /// `focusBorder` — the ring a focused control earns.
+    pub focus: Rgb,
+    /// `button.background` — the primary action's fill.
+    pub button: Rgb,
+    /// `button.hoverBackground`.
+    pub button_hover: Rgb,
+    /// `badge.background` — a count, never a status claim.
+    pub badge: Rgb,
+    /// `badge.foreground`.
+    pub badge_ink: Rgb,
+    // --- state surfaces ---
+    /// `panel.border` / `input.border` — a control's resting outline.
+    pub border: Rgb,
+    /// `widget.border` / `tab.border` — the 1px hairline between two floors.
+    pub divider: Rgb,
+    /// `list.hoverBackground`.
+    pub list_hover: Rgb,
+    /// `list.activeSelectionBackground`.
+    pub list_active: Rgb,
+    /// `list.activeSelectionForeground` — ink that survives [`Palette::list_active`].
+    pub list_active_ink: Rgb,
+    /// `editor.selectionBackground` — the text selection band.
+    pub selection: Rgb,
+    /// `editor.findMatchBackground` — the current find hit.
+    pub find_match: Rgb,
+    // --- editor gutters ---
+    /// `editorLineNumber.foreground`.
+    pub gutter: Rgb,
+    /// `editorLineNumber.activeForeground`.
+    pub gutter_active: Rgb,
+    // --- semantic roles ---
+    /// `editorError.foreground`.
+    pub error: Rgb,
+    /// `editorWarning.foreground`.
+    pub warning: Rgb,
+    /// `editorInfo.foreground`.
+    pub info: Rgb,
+    /// `editorGutter.addedBackground` — the theme's only real "passed" green.
+    pub success: Rgb,
+    /// VS Code keyword blue, used for secondary technical references.
+    pub secondary: Rgb,
+    /// VS Code constant blue, used for a still-uncertain claim.
+    pub tertiary: Rgb,
+    /// The code-token table for this variant.
+    pub syntax: Syntax,
+}
+
+/// The Dark+ workbench palette.
+// The `0xRR_GG_BB` grouping is the theme JSON's own notation; a trailing digit
 // group such as `_32` only *looks* like a mistyped literal suffix.
 #[allow(clippy::mistyped_literal_suffixes)]
-pub const LIGHT: Palette = Palette {
-    primary: 0x9B_2F_00,
-    on_primary: 0xFF_FF_FF,
-    primary_container: 0xC2_41_0C,
-    on_primary_container: 0xFF_EC_E7,
-    secondary: 0x37_55_C3,
-    on_secondary: 0xFF_FF_FF,
-    secondary_container: 0xDD_E1_FF,
-    on_secondary_container: 0x00_21_7A,
-    tertiary: 0x00_51_AF,
-    on_tertiary: 0xFF_FF_FF,
-    tertiary_container: 0xD8_E2_FF,
-    on_tertiary_container: 0x00_1A_41,
-    error: 0xBA_1A_1A,
-    on_error: 0xFF_FF_FF,
-    error_container: 0xFF_DA_D6,
-    on_error_container: 0x93_00_0A,
-    success: 0x14_6C_32,
-    on_success: 0xFF_FF_FF,
-    success_container: 0xDC_FC_E7,
-    on_success_container: 0x14_53_2D,
-    warning: 0xB4_53_09,
-    on_warning: 0xFF_FF_FF,
-    warning_container: 0xFE_F3_C7,
-    on_warning_container: 0x78_35_0F,
-    info: 0x1D_4E_D8,
-    on_info: 0xFF_FF_FF,
-    info_container: 0xDB_EA_FE,
-    on_info_container: 0x1E_3A_8A,
-    background: 0xFB_F9_F6,
-    on_background: 0x1B_1C_1A,
-    surface: 0xFB_F9_F6,
-    surface_dim: 0xDB_DA_D7,
-    surface_bright: 0xFF_FF_FF,
-    container_lowest: 0xFF_FF_FF,
-    container_low: 0xF5_F3_F0,
-    container: 0xEF_EE_EB,
-    container_high: 0xEA_E8_E5,
-    container_highest: 0xE4_E2_DF,
-    on_surface: 0x1B_1C_1A,
-    surface_variant: 0xFF_DB_D0,
-    on_surface_variant: 0x59_41_3A,
-    outline: 0x70_58_50,
-    outline_variant: 0xD6_CF_CB,
-    inverse_surface: 0x30_31_2F,
-    inverse_on_surface: 0xF2_F0_ED,
-    inverse_primary: 0xFF_B5_9D,
-};
-
-/// The dark variant, verbatim from the design system. `success` / `warning` /
-/// `info` are declared once for both themes there, so they are repeated here
-/// rather than re-tinted: a re-mixed status colour would be an invented value.
-#[allow(clippy::mistyped_literal_suffixes)] // same `0xRR_GG_BB` grouping as LIGHT
 pub const DARK: Palette = Palette {
-    primary: 0xFF_B5_9D,
-    on_primary: 0x5D_18_00,
-    primary_container: 0xC2_41_0C,
-    on_primary_container: 0xFF_EC_E7,
-    secondary: 0xB8_C4_FF,
-    on_secondary: 0x00_25_84,
-    secondary_container: 0x17_3B_AB,
-    on_secondary_container: 0xDD_E1_FF,
-    tertiary: 0xAD_C6_FF,
-    on_tertiary: 0x00_2E_69,
-    tertiary_container: 0x00_44_94,
-    on_tertiary_container: 0xD8_E2_FF,
-    error: 0xFF_B4_AB,
-    on_error: 0x69_00_05,
-    error_container: 0x93_00_0A,
-    on_error_container: 0xFF_DA_D6,
-    success: 0x14_6C_32,
-    on_success: 0xFF_FF_FF,
-    success_container: 0xDC_FC_E7,
-    on_success_container: 0x14_53_2D,
-    warning: 0xB4_53_09,
-    on_warning: 0xFF_FF_FF,
-    warning_container: 0xFE_F3_C7,
-    on_warning_container: 0x78_35_0F,
-    info: 0x1D_4E_D8,
-    on_info: 0xFF_FF_FF,
-    info_container: 0xDB_EA_FE,
-    on_info_container: 0x1E_3A_8A,
-    background: 0x13_14_12,
-    on_background: 0xE4_E2_DF,
-    surface: 0x13_14_12,
-    surface_dim: 0x13_14_12,
-    surface_bright: 0x39_39_38,
-    container_lowest: 0x0E_0E_0D,
-    container_low: 0x1B_1C_1A,
-    container: 0x1F_20_1E,
-    container_high: 0x29_2A_28,
-    container_highest: 0x34_35_33,
-    on_surface: 0xE4_E2_DF,
-    surface_variant: 0x59_41_3A,
-    on_surface_variant: 0xE1_BF_B5,
-    outline: 0xA8_8A_81,
-    outline_variant: 0x3D_3A_37,
-    inverse_surface: 0xE4_E2_DF,
-    inverse_on_surface: 0x30_31_2F,
-    inverse_primary: 0xAC_34_00,
+    // surfaces
+    editor: 0x1E_1E_1E,       // ★ editor.background (dark_vs)
+    panel: 0x18_18_18,        // ★ panel.background (dark_modern)
+    side_bar: 0x25_25_26,     // ★ menu.background / sideBar floor (dark_vs)
+    activity_bar: 0x33_33_33, // ☆ Dark+ activityBar.background
+    title_bar: 0x3C_3C_3C,    // ☆ Dark+ titleBar (★ inactive #323233, dark_vs)
+    status_bar: 0x00_7A_CC,   // ☆ Dark+ statusBar (★ same value as activityBarBadge)
+    // tabs
+    tab_bar: 0x25_25_26,      // ☆ Dark+ editorGroupHeader.tabsBackground
+    tab_active: 0x1E_1E_1E,   // ☆ tab.activeBackground inherits editor.background
+    tab_inactive: 0x2D_2D_2D, // ☆ tab.inactiveBackground
+    tab_accent: 0x00_7A_CC,   // ☆ tab.activeBorderTop (Dark+ accent blue)
+    // text
+    foreground: 0xCC_CC_CC,        // ★ foreground
+    description: 0x9D_9D_9D,       // ★ descriptionForeground
+    disabled: 0x86_86_86,          // ★ activityBar.inactiveForeground
+    status_ink: 0xFF_FF_FF,        // ★ statusBar.foreground class
+    activity_ink: 0xFF_FF_FF,      // ☆ Dark+ activityBar.foreground
+    activity_ink_idle: 0x85_85_85, // ☆ Dark+ inactive icon
+    // interaction
+    accent: 0x00_7A_CC,       // ☆ Dark+ accent
+    focus: 0x00_78_D4,        // ★ focusBorder (dark_modern)
+    button: 0x0E_63_9C,       // ☆ Dark+ button.background
+    button_hover: 0x11_77_BB, // ☆ Dark+ button.hoverBackground
+    badge: 0x61_61_61,        // ★ badge.background (dark_modern)
+    badge_ink: 0xF8_F8_F8,    // ★ badge.foreground (dark_modern)
+    // state surfaces
+    border: 0x45_45_45,          // ★ menu.border (dark_vs)
+    divider: 0x30_30_31,         // ★ widget.border (dark_vs)
+    list_hover: 0x2A_2D_2E,      // ☆ dark list.hoverBackground
+    list_active: 0x09_47_71,     // ☆ dark list.activeSelectionBackground
+    list_active_ink: 0xFF_FF_FF, // ★ list.activeSelectionForeground class
+    selection: 0x26_4F_78,       // ☆ dark editor.selectionBackground
+    find_match: 0x51_5C_6A,      // ☆ dark editor.findMatchBackground
+    // gutters
+    gutter: 0x85_85_85,        // ☆ dark editorLineNumber.foreground
+    gutter_active: 0xC6_C6_C6, // ☆ dark editorLineNumber.activeForeground
+    // semantic roles
+    error: 0xF4_87_71,     // ☆ dark editorError.foreground
+    warning: 0xCC_A7_00,   // ☆ dark editorWarning.foreground
+    info: 0x37_94_FF,      // ☆ dark editorInfo.foreground
+    success: 0x2E_A0_43,   // ★ editorGutter.addedBackground
+    secondary: 0x56_9C_D6, // ★ keyword
+    tertiary: 0x4F_C1_FF,  // ★ constants/enums (dark_plus)
+    syntax: Syntax {
+        keyword: 0x56_9C_D6,
+        r#type: 0x4E_C9_B0,
+        annotation: 0x4E_C9_B0,
+        literal: 0xCE_91_78,
+        number: 0xB5_CE_A8,
+        comment: 0x6A_99_55,
+    },
 };
 
-/// Picks the palette of a session theme. Light is the product default: the
-/// prototype is a "light-first engineering workbench".
+/// The Light+ workbench palette. The two floors VS Code keeps in both variants —
+/// the blue status rail and the dark activity strip — are what make a light
+/// window still read as VS Code.
+#[allow(clippy::mistyped_literal_suffixes)] // same `0xRR_GG_BB` grouping as DARK
+pub const LIGHT: Palette = Palette {
+    // surfaces
+    editor: 0xFF_FF_FF,       // ★ editor.background (light_vs)
+    panel: 0xF8_F8_F8,        // ★ panel.background (light_modern)
+    side_bar: 0xF8_F8_F8,     // ★ sideBar.background (light_modern)
+    activity_bar: 0x2C_2C_2C, // ★ light theme's activity strip (dark_vs counterpart
+    //                                `modernActivityBar.border: #2C2C2C`)
+    title_bar: 0xF8_F8_F8,  // ★ titleBar.activeBackground (light_modern)
+    status_bar: 0x00_7A_CC, // ☆ Light+ statusBar.background — the blue rail
+    // tabs
+    tab_bar: 0xF3_F3_F3,      // ☆ Light+ editorGroupHeader.tabsBackground
+    tab_active: 0xFF_FF_FF,   // ★ tab.activeBackground (light_modern)
+    tab_inactive: 0xF8_F8_F8, // ★ tab.inactiveBackground (light_modern)
+    tab_accent: 0x00_5F_B8,   // ★ tab.activeBorderTop (light_modern)
+    // text
+    foreground: 0x3B_3B_3B,        // ★ foreground (light_modern)
+    description: 0x6F_6F_6F,       // ★ sideBarTitle.foreground (light_vs)
+    disabled: 0x8B_94_9E,          // ★ titleBar.inactiveForeground (light_modern)
+    status_ink: 0xFF_FF_FF,        // ☆ Light+ statusBar.foreground
+    activity_ink: 0xFF_FF_FF,      // ☆ icon ink on the dark strip
+    activity_ink_idle: 0xBA_BA_BA, // ☆ unselected icon ink on the dark strip
+    // interaction
+    accent: 0x00_5F_B8,       // ★ textLink.foreground (light_modern)
+    focus: 0x00_5F_B8,        // ★ focusBorder (light_modern)
+    button: 0x00_5F_B8,       // ★ button.background (light_modern)
+    button_hover: 0x02_58_A8, // ★ button.hoverBackground (light_modern)
+    badge: 0xCC_CC_CC,        // ★ badge.background (light_modern)
+    badge_ink: 0x3B_3B_3B,    // ★ badge.foreground (light_modern)
+    // state surfaces
+    border: 0xCE_CE_CE,          // ★ input.border (light_modern)
+    divider: 0xE5_E5_E5,         // ★ tab.border (light_modern)
+    list_hover: 0xF2_F2_F2,      // ★ list.hoverBackground (light_modern)
+    list_active: 0xE8_E8_E8,     // ★ list.activeSelectionBackground (light_modern)
+    list_active_ink: 0x00_00_00, // ★ list.activeSelectionForeground (light_modern)
+    selection: 0xAD_D6_FF,       // ★ editor.selectionHighlightBackground (light_vs, opaque)
+    find_match: 0xBB_80_09,      // ★ peekViewEditor.matchHighlightBackground (light_modern)
+    // gutters
+    gutter: 0x6E_76_81,        // ★ editorLineNumber.foreground (light_modern)
+    gutter_active: 0x17_11_84, // ★ editorLineNumber.activeForeground (light_modern)
+    // semantic roles
+    error: 0xCD_31_31,     // ★ invalid foreground (light_vs)
+    warning: 0xBB_80_09,   // ★ match-highlight amber (light_modern)
+    info: 0x1A_85_FF,      // ☆ light editorInfo.foreground
+    success: 0x2E_A0_43,   // ★ editorGutter.addedBackground (light_modern)
+    secondary: 0x00_00_FF, // ★ keyword (light_vs)
+    tertiary: 0x00_70_C1,  // ★ constants/enums (light_plus)
+    syntax: Syntax {
+        keyword: 0x00_00_FF,
+        r#type: 0x26_7F_99,
+        annotation: 0x26_7F_99,
+        literal: 0xA3_15_15,
+        number: 0x09_86_58,
+        comment: 0x00_80_00,
+    },
+};
+
+/// Picks the palette of a session theme. Dark is the product default: VS Code
+/// opens in Dark+ on a machine with no theme preference set.
 #[must_use]
 pub const fn palette(theme: Theme) -> &'static Palette {
     match theme {
@@ -225,49 +309,31 @@ pub const fn palette(theme: Theme) -> &'static Palette {
 }
 
 impl Palette {
-    /// The accent colour of a role.
+    /// The status colour of a role — the ink and the icon, the only two places
+    /// VS Code puts a status. `Neutral` borrows no colour at all.
     #[must_use]
-    pub const fn accent(&self, tone: Tone) -> Rgb {
+    pub const fn status(&self, tone: Tone) -> Rgb {
         match tone {
-            Tone::Primary => self.primary,
+            Tone::Primary => self.accent,
             Tone::Secondary => self.secondary,
             Tone::Tertiary => self.tertiary,
             Tone::Success => self.success,
             Tone::Warning => self.warning,
             Tone::Error => self.error,
             Tone::Info => self.info,
-            Tone::Neutral => self.on_surface_variant,
+            Tone::Neutral => self.description,
         }
     }
 
-    /// The filled background of a badge or metric for a role.
+    /// The `(fill, ink)` pair of a count badge — `badge.background` over
+    /// `badge.foreground`.
+    ///
+    /// This replaces the Material `container()/on_container()` derivation, which
+    /// produced a tinted box per role. VS Code gives the whole workbench one grey
+    /// badge, because a count is a quantity and not a status (§14.1).
     #[must_use]
-    pub const fn container(&self, tone: Tone) -> Rgb {
-        match tone {
-            Tone::Primary => self.primary_container,
-            Tone::Secondary => self.secondary_container,
-            Tone::Tertiary => self.tertiary_container,
-            Tone::Success => self.success_container,
-            Tone::Warning => self.warning_container,
-            Tone::Error => self.error_container,
-            Tone::Info => self.info_container,
-            Tone::Neutral => self.container_high,
-        }
-    }
-
-    /// The readable foreground of [`Palette::container`].
-    #[must_use]
-    pub const fn on_container(&self, tone: Tone) -> Rgb {
-        match tone {
-            Tone::Primary => self.on_primary_container,
-            Tone::Secondary => self.on_secondary_container,
-            Tone::Tertiary => self.on_tertiary_container,
-            Tone::Success => self.on_success_container,
-            Tone::Warning => self.on_warning_container,
-            Tone::Error => self.on_error_container,
-            Tone::Info => self.on_info_container,
-            Tone::Neutral => self.on_surface_variant,
-        }
+    pub const fn count_badge(&self) -> (Rgb, Rgb) {
+        (self.badge, self.badge_ink)
     }
 }
 
@@ -330,47 +396,25 @@ pub fn tone_for_severity(severity: &str) -> Tone {
     }
 }
 
-/// The Java token colours, derived from palette roles only — the design system
-/// reserves the semantic status colours for task/diagnostic state, so syntax
-/// never borrows `success` / `warning` / `error`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Syntax {
-    pub keyword: Rgb,
-    pub r#type: Rgb,
-    pub annotation: Rgb,
-    pub literal: Rgb,
-    pub number: Rgb,
-    pub comment: Rgb,
-}
-
-impl Palette {
-    /// The syntax palette for this theme variant.
-    #[must_use]
-    pub const fn syntax(&self) -> Syntax {
-        Syntax {
-            keyword: self.secondary,
-            r#type: self.tertiary,
-            annotation: self.primary_container,
-            literal: self.primary,
-            number: self.on_surface_variant,
-            comment: self.outline,
-        }
-    }
-}
-
-/// Corner radii — "Soft Modular Workbench".
+/// Corners — VS Code is square. The four names survive because every call site
+/// reads one (`card`, `button`, `chip` used to ask for their own), and keeping
+/// them at `0.0` is the honest encoding of "this system has no corner radius"
+/// rather than a hunt for literals.
 pub mod radius {
-    /// Inline status badges and code tokens (`4px`).
-    pub const SM: f32 = 4.0;
-    /// Buttons, tabs, inputs (`6px`).
-    pub const DEFAULT: f32 = 6.0;
-    /// Cards and workspace panels (`8px`).
-    pub const MD: f32 = 8.0;
-    /// Floating surfaces (`12px`).
-    pub const LG: f32 = 12.0;
+    /// VS Code rounds nothing; a floating layer is square too.
+    pub const NONE: f32 = 0.0;
+    /// Inline code tokens (`0px`).
+    pub const SM: f32 = 0.0;
+    /// Buttons, tabs, inputs (`0px`).
+    pub const DEFAULT: f32 = 0.0;
+    /// Panels (`0px`).
+    pub const MD: f32 = 0.0;
+    /// Floating surfaces (`0px`).
+    pub const LG: f32 = 0.0;
 }
 
-/// The 4px base grid — "Compact Engineering".
+/// The density grid. VS Code's workbench runs on 4px steps with 22px rows, which
+/// is materially tighter than the prototype it replaced.
 pub mod space {
     pub const XS: f32 = 4.0;
     pub const SM: f32 = 8.0;
@@ -381,42 +425,55 @@ pub mod space {
     pub const SECTION: f32 = 24.0;
 }
 
-/// The single-window workbench geometry.
+/// The workbench geometry, in the prototype's place: VS Code's own measurements.
 pub mod layout {
-    /// Main toolbar height.
-    pub const TOOLBAR: f32 = 44.0;
-    /// Navigation sidebar width.
-    pub const SIDEBAR: f32 = 216.0;
-    /// Right inspector width.
-    pub const INSPECTOR: f32 = 280.0;
-    /// Source Tree column inside the viewer.
-    pub const SOURCE_TREE: f32 = 240.0;
-    /// Status bar height.
-    pub const STATUS: f32 = 28.0;
-    /// Collapsed bottom panel height (tabs only).
-    pub const PANEL_BAR: f32 = 34.0;
+    /// Title/toolbar strip height (`titleBar`).
+    pub const TITLEBAR: f32 = 30.0;
+    /// Icon rail width (`activityBar`).
+    pub const ACTIVITY: f32 = 48.0;
+    /// One icon slot inside the rail.
+    pub const ACTIVITY_ICON: f32 = 48.0;
+    /// Navigation sidebar width (`sideBar` default size).
+    pub const SIDEBAR: f32 = 268.0;
+    /// Editor tab height (`tab`).
+    pub const TABS: f32 = 35.0;
+    /// Breadcrumb row height.
+    pub const BREADCRUMB: f32 = 22.0;
+    /// Status bar height (`statusBar`).
+    pub const STATUS: f32 = 22.0;
+    /// Bottom panel tab strip height (`panel`).
+    pub const PANEL_BAR: f32 = 24.0;
     /// Expanded bottom panel height.
-    pub const PANEL: f32 = 190.0;
-    /// One toolbar/sidebar icon box.
+    pub const PANEL: f32 = 160.0;
+    /// One sidebar list row height (`list` density).
+    pub const ROW: f32 = 22.0;
+    /// One source line's height: the 12pt editor font plus the 4pt leading
+    /// `editor.lineHeight` resolves to at this size. `uniform_list` needs one
+    /// fixed number for every row, so it is a token and not an estimate.
+    pub const SOURCE_ROW: f32 = 20.0;
+    /// A toolbar/sidebar icon box.
     pub const ICON: f32 = 16.0;
-    /// Minimum window size the layout is verified against.
-    pub const MIN_WIDTH: f32 = 720.0;
-    pub const MIN_HEIGHT: f32 = 420.0;
+    /// Minimum window size the layout is verified against: the rail (48) plus a
+    /// sidebar (268) must still leave a readable editor column.
+    pub const MIN_WIDTH: f32 = 900.0;
+    pub const MIN_HEIGHT: f32 = 520.0;
 }
 
-/// The type scale, in points, from the prototype's `typography` block.
+/// The type scale, in points, from VS Code's workbench measurements.
 pub mod text {
-    pub const DISPLAY_LG: f32 = 36.0;
+    pub const DISPLAY_LG: f32 = 32.0;
     pub const HEADLINE_LG: f32 = 24.0;
     pub const HEADLINE_MD: f32 = 18.0;
-    pub const TITLE_MD: f32 = 15.0;
+    pub const TITLE_MD: f32 = 14.0;
     pub const TITLE_SM: f32 = 13.0;
     pub const BODY_MD: f32 = 13.0;
-    pub const BODY_SM: f32 = 12.0;
+    pub const BODY_SM: f32 = 13.0;
     pub const LABEL_LG: f32 = 13.0;
-    pub const LABEL_MD: f32 = 12.0;
+    pub const LABEL_MD: f32 = 13.0;
+    /// `sideBarSectionHeader` — the uppercase 11pt group label.
     pub const LABEL_SM: f32 = 11.0;
-    pub const MONO_MD: f32 = 13.0;
+    /// `editor.fontSize` class.
+    pub const MONO_MD: f32 = 12.0;
     pub const MONO_SM: f32 = 11.0;
 }
 
@@ -462,40 +519,141 @@ mod tests {
     }
 
     #[test]
-    fn light_tokens_match_the_design_system() {
-        // Every hex is copied from classveil_desktop_design_system.md; a typo
-        // here would silently re-skin the whole workbench.
-        assert_eq!(LIGHT.primary, 0x9B_2F_00);
-        assert_eq!(LIGHT.primary_container, 0xC2_41_0C);
-        assert_eq!(LIGHT.secondary, 0x37_55_C3);
-        assert_eq!(LIGHT.tertiary, 0x00_51_AF);
-        assert_eq!(LIGHT.background, 0xFB_F9_F6);
-        assert_eq!(LIGHT.container_low, 0xF5_F3_F0);
-        assert_eq!(LIGHT.container, 0xEF_EE_EB);
-        assert_eq!(LIGHT.container_highest, 0xE4_E2_DF);
-        assert_eq!(LIGHT.outline, 0x70_58_50);
-        assert_eq!(LIGHT.outline_variant, 0xD6_CF_CB);
-        assert_eq!(DARK.primary, 0xFF_B5_9D);
-        assert_eq!(DARK.background, 0x13_14_12);
-        assert_eq!(DARK.container_lowest, 0x0E_0E_0D);
-        assert_eq!(DARK.outline_variant, 0x3D_3A_37);
-    }
+    fn the_vs_code_token_tables() {
+        // Every hex is copied from a VS Code theme JSON or from that theme's
+        // documented workbench defaults; a typo here would silently re-skin the
+        // whole workbench, so both tables are pinned field by field rather than
+        // sampled.
+        assert_eq!(DARK.editor, 0x1E_1E_1E); // ★ editor.background
+        assert_eq!(DARK.panel, 0x18_18_18); // ★ panel.background
+        assert_eq!(DARK.side_bar, 0x25_25_26);
+        assert_eq!(DARK.activity_bar, 0x33_33_33);
+        assert_eq!(DARK.title_bar, 0x3C_3C_3C);
+        assert_eq!(DARK.status_bar, 0x00_7A_CC);
+        assert_eq!(DARK.tab_bar, 0x25_25_26);
+        assert_eq!(DARK.tab_active, 0x1E_1E_1E);
+        assert_eq!(DARK.tab_inactive, 0x2D_2D_2D);
+        assert_eq!(DARK.tab_accent, 0x00_7A_CC);
+        assert_eq!(DARK.foreground, 0xCC_CC_CC);
+        assert_eq!(DARK.description, 0x9D_9D_9D);
+        assert_eq!(DARK.disabled, 0x86_86_86);
+        assert_eq!(DARK.status_ink, 0xFF_FF_FF);
+        assert_eq!(DARK.activity_ink, 0xFF_FF_FF);
+        assert_eq!(DARK.activity_ink_idle, 0x85_85_85);
+        assert_eq!(DARK.accent, 0x00_7A_CC);
+        assert_eq!(DARK.focus, 0x00_78_D4);
+        assert_eq!(DARK.button, 0x0E_63_9C);
+        assert_eq!(DARK.button_hover, 0x11_77_BB);
+        assert_eq!(DARK.badge, 0x61_61_61);
+        assert_eq!(DARK.badge_ink, 0xF8_F8_F8);
+        assert_eq!(DARK.border, 0x45_45_45);
+        assert_eq!(DARK.divider, 0x30_30_31);
+        assert_eq!(DARK.list_hover, 0x2A_2D_2E);
+        assert_eq!(DARK.list_active, 0x09_47_71);
+        assert_eq!(DARK.list_active_ink, 0xFF_FF_FF);
+        assert_eq!(DARK.selection, 0x26_4F_78);
+        assert_eq!(DARK.find_match, 0x51_5C_6A);
+        assert_eq!(DARK.gutter, 0x85_85_85);
+        assert_eq!(DARK.gutter_active, 0xC6_C6_C6);
+        assert_eq!(DARK.error, 0xF4_87_71);
+        assert_eq!(DARK.warning, 0xCC_A7_00);
+        assert_eq!(DARK.info, 0x37_94_FF);
+        assert_eq!(DARK.success, 0x2E_A0_43);
+        assert_eq!(DARK.secondary, 0x56_9C_D6);
+        assert_eq!(DARK.tertiary, 0x4F_C1_FF);
+        assert_eq!(DARK.syntax.keyword, 0x56_9C_D6);
+        assert_eq!(DARK.syntax.r#type, 0x4E_C9_B0);
+        assert_eq!(DARK.syntax.annotation, 0x4E_C9_B0);
+        assert_eq!(DARK.syntax.literal, 0xCE_91_78);
+        assert_eq!(DARK.syntax.number, 0xB5_CE_A8);
+        assert_eq!(DARK.syntax.comment, 0x6A_99_55);
 
-    #[test]
-    fn status_colors_are_shared_by_both_themes() {
-        // The design system declares `success` / `warning` / `info` once at the
-        // top level, so a Completed badge is the same green in either theme.
-        // `error` is the exception: it is re-tinted per theme and must stay so.
-        for tone in [Tone::Success, Tone::Warning, Tone::Info] {
-            assert_eq!(LIGHT.container(tone), DARK.container(tone));
-            assert_eq!(LIGHT.on_container(tone), DARK.on_container(tone));
+        assert_eq!(LIGHT.editor, 0xFF_FF_FF); // ★ editor.background
+        assert_eq!(LIGHT.panel, 0xF8_F8_F8);
+        assert_eq!(LIGHT.side_bar, 0xF8_F8_F8);
+        assert_eq!(LIGHT.activity_bar, 0x2C_2C_2C);
+        assert_eq!(LIGHT.title_bar, 0xF8_F8_F8);
+        assert_eq!(LIGHT.status_bar, 0x00_7A_CC); // the rail stays blue
+        assert_eq!(LIGHT.tab_bar, 0xF3_F3_F3);
+        assert_eq!(LIGHT.tab_active, 0xFF_FF_FF);
+        assert_eq!(LIGHT.tab_inactive, 0xF8_F8_F8);
+        assert_eq!(LIGHT.tab_accent, 0x00_5F_B8);
+        assert_eq!(LIGHT.foreground, 0x3B_3B_3B);
+        assert_eq!(LIGHT.description, 0x6F_6F_6F);
+        assert_eq!(LIGHT.disabled, 0x8B_94_9E);
+        assert_eq!(LIGHT.status_ink, 0xFF_FF_FF);
+        assert_eq!(LIGHT.activity_ink, 0xFF_FF_FF);
+        assert_eq!(LIGHT.activity_ink_idle, 0xBA_BA_BA);
+        assert_eq!(LIGHT.accent, 0x00_5F_B8);
+        assert_eq!(LIGHT.focus, 0x00_5F_B8);
+        assert_eq!(LIGHT.button, 0x00_5F_B8);
+        assert_eq!(LIGHT.button_hover, 0x02_58_A8);
+        assert_eq!(LIGHT.badge, 0xCC_CC_CC);
+        assert_eq!(LIGHT.badge_ink, 0x3B_3B_3B);
+        assert_eq!(LIGHT.border, 0xCE_CE_CE);
+        assert_eq!(LIGHT.divider, 0xE5_E5_E5);
+        assert_eq!(LIGHT.list_hover, 0xF2_F2_F2);
+        assert_eq!(LIGHT.list_active, 0xE8_E8_E8);
+        assert_eq!(LIGHT.list_active_ink, 0x00_00_00);
+        assert_eq!(LIGHT.selection, 0xAD_D6_FF);
+        assert_eq!(LIGHT.find_match, 0xBB_80_09);
+        assert_eq!(LIGHT.gutter, 0x6E_76_81);
+        assert_eq!(LIGHT.gutter_active, 0x17_11_84);
+        assert_eq!(LIGHT.error, 0xCD_31_31);
+        assert_eq!(LIGHT.warning, 0xBB_80_09);
+        assert_eq!(LIGHT.info, 0x1A_85_FF);
+        assert_eq!(LIGHT.success, 0x2E_A0_43);
+        assert_eq!(LIGHT.secondary, 0x00_00_FF);
+        assert_eq!(LIGHT.tertiary, 0x00_70_C1);
+        assert_eq!(LIGHT.syntax.keyword, 0x00_00_FF);
+        assert_eq!(LIGHT.syntax.r#type, 0x26_7F_99);
+        assert_eq!(LIGHT.syntax.annotation, 0x26_7F_99);
+        assert_eq!(LIGHT.syntax.literal, 0xA3_15_15);
+        assert_eq!(LIGHT.syntax.number, 0x09_86_58);
+        assert_eq!(LIGHT.syntax.comment, 0x00_80_00);
+
+        // A count badge is one grey in each theme, and its ink has to survive it.
+        for p in [DARK, LIGHT] {
+            let (badge, ink) = p.count_badge();
+            assert_ne!(
+                badge, ink,
+                "a badge whose ink matches its fill reads as a blank"
+            );
         }
-        assert_ne!(LIGHT.error_container, DARK.error_container);
     }
 
     #[test]
-    fn every_role_pairs_a_container_with_a_distinct_foreground() {
-        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+    fn the_workbench_floors_are_separable() {
+        // Hierarchy in VS Code is carried by floor colour alone — no shadow, no
+        // radius — so each floor must differ from the editor it sits beside.
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            for (role, value) in [
+                ("panel", p.panel),
+                ("sideBar", p.side_bar),
+                ("activityBar", p.activity_bar),
+                ("titleBar", p.title_bar),
+                ("statusBar", p.status_bar),
+                ("tabInactive", p.tab_inactive),
+            ] {
+                assert_ne!(value, p.editor, "{name}: {role} melts into the editor");
+            }
+            // The active tab *is* the document, so it deliberately equals it.
+            assert_eq!(p.tab_active, p.editor, "{name}: an active tab must merge");
+            assert_ne!(p.tab_bar, p.tab_inactive, "{name}: no tab strip at all");
+            // And a hairline must survive on both the editor and a panel.
+            assert_ne!(p.divider, p.editor, "{name}: invisible divider");
+            assert_ne!(p.divider, p.side_bar, "{name}: divider lost on the sidebar");
+            assert_ne!(
+                p.border, p.divider,
+                "{name}: control edge == panel hairline"
+            );
+        }
+    }
+
+    #[test]
+    fn every_status_role_is_readable_on_the_editor_floor() {
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            let mut seen = Vec::new();
             for tone in [
                 Tone::Primary,
                 Tone::Secondary,
@@ -506,43 +664,70 @@ mod tests {
                 Tone::Info,
                 Tone::Neutral,
             ] {
+                let ink = p.status(tone);
+                assert_ne!(ink, p.editor, "{name}/{tone:?}: an invisible status");
+                assert!(!seen.contains(&ink), "{name}: {tone:?} shares a colour");
+                seen.push(ink);
+            }
+            // A count badge is chrome, not a status claim: it must not be able
+            // to masquerade as one of the seven colours above.
+            assert_ne!(p.badge, p.badge_ink, "{name}: unreadable badge");
+            for tone in [Tone::Error, Tone::Warning, Tone::Success, Tone::Info] {
                 assert_ne!(
-                    p.container(tone),
-                    p.on_container(tone),
-                    "{name}/{tone:?}: badge text would be invisible"
-                );
-                assert_ne!(
-                    p.accent(tone),
-                    p.container(tone),
-                    "{name}/{tone:?}: flat badge"
+                    p.badge,
+                    p.status(tone),
+                    "{name}: a badge that reads as a state"
                 );
             }
         }
     }
 
     #[test]
-    fn the_tonal_stack_is_ordered() {
-        // Hierarchy is carried by tonal steps, and the two themes lift in
-        // opposite directions: ivory darkens as it rises, charcoal brightens.
-        let steps = |p: &Palette| {
-            [
-                p.container_lowest,
-                p.container_low,
-                p.container,
-                p.container_high,
-                p.container_highest,
-            ]
-        };
-        let light = steps(&LIGHT);
-        let dark = steps(&DARK);
-        assert!(
-            light.windows(2).all(|w| w[0] > w[1]),
-            "light tonal ladder out of order: {light:06X?}"
-        );
-        assert!(
-            dark.windows(2).all(|w| w[0] < w[1]),
-            "dark tonal ladder out of order: {dark:06X?}"
-        );
+    fn list_and_selection_states_survive_their_own_floor() {
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            assert_ne!(p.list_hover, p.side_bar, "{name}: an invisible hover");
+            assert_ne!(p.list_active, p.list_hover, "{name}: selection == hover");
+            assert_ne!(
+                p.list_active_ink, p.list_active,
+                "{name}: unreadable selection"
+            );
+            assert_ne!(p.gutter, p.foreground, "{name}: line numbers shout");
+            assert_ne!(
+                p.gutter, p.gutter_active,
+                "{name}: the hit row is not marked"
+            );
+            assert_ne!(p.button, p.button_hover, "{name}: no press feedback");
+            assert_ne!(p.focus, p.border, "{name}: focus ring invisible");
+            assert_ne!(
+                p.accent, p.foreground,
+                "{name}: an action that reads as text"
+            );
+            assert_ne!(
+                p.activity_ink, p.activity_bar,
+                "{name}: rail icons invisible"
+            );
+            assert_ne!(
+                p.activity_ink, p.activity_ink_idle,
+                "{name}: rail state unreadable"
+            );
+            assert_ne!(p.status_ink, p.status_bar, "{name}: status bar unreadable");
+        }
+    }
+
+    #[test]
+    fn status_colors_are_shared_by_both_themes_only_where_vs_code_shares_them() {
+        // VS Code re-tints the diagnostics per theme but keeps one blue for the
+        // status rail and one green for an added line, so those two must agree
+        // across the variants and the four diagnostic inks must not.
+        assert_eq!(LIGHT.status_bar, DARK.status_bar);
+        assert_eq!(LIGHT.success, DARK.success);
+        for tone in [Tone::Error, Tone::Warning, Tone::Info, Tone::Secondary] {
+            assert_ne!(
+                LIGHT.status(tone),
+                DARK.status(tone),
+                "{tone:?}: the two themes would render identically"
+            );
+        }
     }
 
     #[test]
@@ -586,27 +771,25 @@ mod tests {
     }
 
     #[test]
-    fn syntax_colors_never_borrow_the_semantic_status_roles() {
+    fn syntax_colors_never_borrow_the_diagnostic_roles() {
+        // VS Code reserves the diagnostic inks for squiggles and the problem
+        // view; a code token that took one would make ordinary text read as a
+        // finding. (The keyword blue *is* the secondary reference colour, which
+        // is the theme's own design and asserted by the table above.)
         for p in [&LIGHT, &DARK] {
-            let syntax = p.syntax();
-            let reserved = [
-                p.success,
-                p.warning,
-                p.error,
-                p.info,
-                p.success_container,
-                p.warning_container,
-                p.error_container,
-            ];
+            let syntax = p.syntax;
+            let reserved = [p.error, p.warning, p.info, p.success, p.find_match];
             for used in [
                 syntax.keyword,
                 syntax.r#type,
                 syntax.annotation,
                 syntax.literal,
+                syntax.number,
                 syntax.comment,
             ] {
                 assert!(!reserved.contains(&used), "a code token claims a status");
             }
+            assert_ne!(syntax.comment, p.foreground, "comments would read as code");
         }
     }
 
@@ -617,13 +800,33 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_and_geometry_are_the_prototype_constants() {
+    fn the_grid_and_geometry_are_the_vs_code_constants() {
         assert_eq!(space::XS, 4.0);
         assert_eq!(space::XL, 24.0);
-        assert_eq!(radius::MD, 8.0);
-        assert_eq!(layout::TOOLBAR, 44.0);
-        assert_eq!(layout::SIDEBAR, 216.0);
-        assert_eq!(layout::INSPECTOR, 280.0);
-        assert_eq!(layout::STATUS, 28.0);
+        // The skin is square: a rounded panel is the one thing VS Code never draws.
+        for corner in [
+            radius::NONE,
+            radius::SM,
+            radius::DEFAULT,
+            radius::MD,
+            radius::LG,
+        ] {
+            assert_eq!(corner, 0.0);
+        }
+        assert_eq!(layout::TITLEBAR, 30.0);
+        assert_eq!(layout::ACTIVITY, 48.0);
+        assert_eq!(layout::ACTIVITY_ICON, 48.0);
+        assert_eq!(layout::SIDEBAR, 268.0);
+        assert_eq!(layout::TABS, 35.0);
+        assert_eq!(layout::BREADCRUMB, 22.0);
+        assert_eq!(layout::STATUS, 22.0);
+        assert_eq!(layout::PANEL, 160.0);
+        assert_eq!(layout::PANEL_BAR, 24.0);
+        assert_eq!(layout::ROW, 22.0);
+        assert_eq!(layout::SOURCE_ROW, 20.0);
+        assert_eq!(layout::MIN_WIDTH, 900.0);
+        assert_eq!(layout::MIN_HEIGHT, 520.0);
+        assert_eq!(text::MONO_MD, 12.0);
+        assert_eq!(text::LABEL_SM, 11.0);
     }
 }

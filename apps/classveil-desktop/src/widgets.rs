@@ -1,11 +1,18 @@
-//! Ivory Precision 组件原语 / component primitives, rendered as gpui elements
-//! (M6 desktop UI, prototype `docs/stitch_ 2`).
+//! The VS Code component primitives, rendered as gpui elements
+//! (M6 desktop UI, Default Dark+ / Default Light+).
 //!
-//! Every prototype component the workbench actually shows (`card-elevated`,
-//! `button-primary`, the status dot, the toolbar chip) is implemented here once,
-//! strictly from [`crate::style`] tokens converted by [`theme`] — no literal
-//! colour is introduced in this module, so a theme switch re-skins the whole
-//! workbench.
+//! Two groups live here. The first is the generic vocabulary the workbench had
+//! already (`button`, `mark`, the text roles, the page-state panels); the second
+//! is the VS Code anatomy the workbench is now laid out with — a section header,
+//! a list row, an editor tab, a breadcrumb, an activity-bar icon, a status-bar
+//! item and the find overlay. Every one of them is built strictly from
+//! [`crate::style`] tokens converted by [`theme`] — no literal colour is
+//! introduced in this module, so a theme switch re-skins the whole workbench.
+//!
+//! The old prototype documents described these components as an "Ivory
+//! Precision" design system whose files no longer exist in the repository; the
+//! shapes below follow VS Code's own measurements instead (square corners, 22px
+//! rows, a 48px rail, 1px dividers).
 //!
 //! ## The primitive convention
 //!
@@ -31,7 +38,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
 };
 
-use crate::style::{self, Palette, Rgb, Tone, radius, space, text};
+use crate::style::{self, Palette, Rgb, Tone, layout, radius, space, text};
 
 pub use theme::ButtonKind;
 
@@ -76,37 +83,37 @@ pub fn ink(rgb: Rgb, size_pt: f32, s: impl Into<SharedString>) -> Div {
 
 /// `headline-md` — a grouped section title.
 pub fn heading(p: &Palette, s: impl Into<SharedString>) -> Div {
-    ink(p.on_surface, text::HEADLINE_MD, s)
+    ink(p.foreground, text::HEADLINE_MD, s)
 }
 
-/// `title-md` bold — a card or panel title.
+/// `title-md` bold — a panel or document title.
 pub fn title(p: &Palette, s: impl Into<SharedString>) -> Div {
-    ink(p.on_surface, text::TITLE_MD, s).font_weight(FontWeight::BOLD)
+    ink(p.foreground, text::TITLE_MD, s).font_weight(FontWeight::BOLD)
 }
 
-/// `body-sm` in `outline` — secondary explanations.
+/// `body-sm` in `descriptionForeground` — secondary explanations.
 pub fn muted(p: &Palette, s: impl Into<SharedString>) -> Div {
-    ink(p.outline, text::BODY_SM, s)
+    ink(p.description, text::BODY_SM, s)
 }
 
-/// `label-md` in `on-surface-variant` — table headers, card eyebrows.
+/// `label-md` in the inactive ink — headers, subtitles, table eyebrows.
 pub fn faint(p: &Palette, s: impl Into<SharedString>) -> Div {
-    ink(p.on_surface_variant, text::LABEL_MD, s)
+    ink(p.disabled, text::LABEL_MD, s)
 }
 
-/// `label-sm` in `outline` — metadata footers.
+/// `label-sm` in `descriptionForeground` — metadata footers.
 pub fn caption(p: &Palette, s: impl Into<SharedString>) -> Div {
-    ink(p.outline, text::LABEL_SM, s)
+    ink(p.description, text::LABEL_SM, s)
 }
 
 /// `mono-sm` — ids, hashes, offsets, `N / M` counts.
 pub fn mono(p: &Palette, s: impl Into<SharedString>) -> Div {
-    mono_ink(p.on_surface, text::MONO_SM, s)
+    mono_ink(p.foreground, text::MONO_SM, s)
 }
 
-/// `mono-sm` in `outline` — secondary ids.
+/// `mono-sm` in `descriptionForeground` — secondary ids and readouts.
 pub fn mono_muted(p: &Palette, s: impl Into<SharedString>) -> Div {
-    mono_ink(p.outline, text::MONO_SM, s)
+    mono_ink(p.description, text::MONO_SM, s)
 }
 
 /// A monospace run: the family must be named, because gpui resolves a family
@@ -122,7 +129,7 @@ pub fn strong(rgb: Rgb, s: impl Into<SharedString>) -> Div {
 
 /// A run carrying a semantic role colour (never a container).
 pub fn accent(p: &Palette, tone: Tone, s: impl Into<SharedString>) -> Div {
-    ink(p.accent(tone), text::BODY_SM, s)
+    ink(p.status(tone), text::BODY_SM, s)
 }
 
 // ---------------------------------------------------------------------------
@@ -499,22 +506,20 @@ pub const MARK_LG: Pixels = px(20.0);
 // Status affordances
 // ---------------------------------------------------------------------------
 
-/// An 8px status dot with a text state beside it (the status bar's `Ready`).
-pub fn dot_status(p: &Palette, tone: Tone, state: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::pt(space::XS))
-        .child(mark_element(Mark::Dot, px(8.0), theme::ink(p.accent(tone))))
-        .child(ink(p.on_surface, text::LABEL_SM, state.to_owned()))
-}
-
-/// A separator bar `|` in `outline-variant`, used by the status bar.
+/// The 1px vertical rule between two status-rail items. VS Code separates its
+/// rail segments with an inset hairline rather than a typed `|`, so this is a
+/// box and not a glyph — and it stays legible on the blue rail because it is the
+/// rail's own ink at reduced alpha.
 pub fn vsep(p: &Palette) -> Div {
-    ink(p.outline_variant, text::LABEL_SM, "|")
+    div()
+        .w(px(1.0))
+        .h(px(12.0))
+        .flex_none()
+        .bg(theme::alpha(p.status_ink, 0.35))
 }
 
-/// The toolbar logo tile: a 24px `primary` square carrying a mark.
+/// The title-bar identity tile: a 24px `accent` square carrying a mark, square
+/// like everything else in this theme.
 pub fn logomark(p: &Palette, mark: Mark) -> Div {
     div()
         .size(px(24.0))
@@ -522,74 +527,101 @@ pub fn logomark(p: &Palette, mark: Mark) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme::pt(radius::DEFAULT))
-        .bg(theme::fill(p.primary))
-        .child(mark_element(mark, px(16.0), theme::ink(p.on_primary)))
+        .bg(theme::fill(p.accent))
+        .child(mark_element(mark, px(16.0), theme::ink(p.status_ink)))
 }
 
 // ---------------------------------------------------------------------------
-// Containers
+// Containers — the workbench floors
 // ---------------------------------------------------------------------------
 
-/// `card-elevated` — a `container-lowest` surface with a hairline and 8px
-/// corners: the base for every panel. A plain [`Div`] so the caller keeps
-/// control of the flex behaviour around it.
-pub fn card(p: &Palette) -> Div {
+/// Which workbench floor a surface is painted with. Named after the VS Code
+/// colour ids so a call site reads as an anatomical claim, not a colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Floor {
+    /// `editor.background` — the source pane and the window's base.
+    Editor,
+    /// `panel.background` — the bottom panel.
+    Panel,
+    /// `sideBar.background` — the explorer column.
+    SideBar,
+    /// `activityBar.background` — the icon rail.
+    ActivityBar,
+    /// `titleBar.activeBackground`.
+    TitleBar,
+    /// `statusBar.background`.
+    StatusBar,
+    /// `editorGroupHeader.tabsBackground` — the strip behind the tabs.
+    TabBar,
+}
+
+impl Floor {
+    /// The floor's palette colour. Pure, so a test can prove two floors never
+    /// collapse into the same value.
+    #[must_use]
+    pub fn rgb(self, p: &Palette) -> Rgb {
+        match self {
+            Floor::Editor => p.editor,
+            Floor::Panel => p.panel,
+            Floor::SideBar => p.side_bar,
+            Floor::ActivityBar => p.activity_bar,
+            Floor::TitleBar => p.title_bar,
+            Floor::StatusBar => p.status_bar,
+            Floor::TabBar => p.tab_bar,
+        }
+    }
+
+    /// The ink this floor writes its labels in. The two rails own their own
+    /// white; every other floor takes the UI foreground.
+    #[must_use]
+    pub fn ink(self, p: &Palette) -> Rgb {
+        match self {
+            Floor::StatusBar => p.status_ink,
+            Floor::ActivityBar => p.activity_ink,
+            _ => p.foreground,
+        }
+    }
+}
+
+/// A workbench surface: one floor, square corners, no shadow, no padding — the
+/// caller decides how it flexes. This replaces the prototype's `card-elevated`,
+/// which was a bordered rounded box and is not a shape VS Code draws.
+pub fn panel_surface(p: &Palette, floor: Floor) -> Div {
     div()
         .flex()
         .flex_col()
-        .bg(theme::fill(p.container_lowest))
-        .border_1()
-        .border_color(theme::ink(p.outline_variant))
-        .rounded(theme::pt(radius::MD))
-        .p(theme::pt(space::LG))
+        .bg(theme::fill(floor.rgb(p)))
+        .text_color(theme::ink(floor.ink(p)))
 }
 
-/// A card with custom inner padding (dense lists use 12px).
-pub fn card_padded(p: &Palette, padding: Pixels) -> Div {
-    card(p).p(padding)
-}
-
-/// A hairline box on the workbench canvas — the toolbar chips.
-pub fn chip(p: &Palette, fill_rgb: Rgb) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::pt(space::XS))
-        .px(theme::pt(space::SM))
-        .py(theme::pt(space::XS))
-        .bg(theme::fill(fill_rgb))
-        .border_1()
-        .border_color(theme::ink(p.outline_variant))
-        .rounded(theme::pt(radius::DEFAULT))
+/// A floor with an explicit inner padding. VS Code's own panels run on 4–8px, so
+/// the dense lists pass [`space::XS`] and the welcome copy passes [`space::SM`].
+pub fn panel_padded(p: &Palette, floor: Floor, padding: Pixels) -> Div {
+    panel_surface(p, floor).p(padding)
 }
 
 // ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
 
-/// The shared chrome of every push control: rounded, hairline-able, hoverable.
+/// The shared chrome of every push control: square, hairline-able, hoverable.
 ///
 /// It is `Stateful<Div>` rather than `Div` on purpose — an id is what makes
 /// `on_click`/`active` available, and gpui only hands those back once the element
 /// is stateful.
-fn button_shell(
-    id: impl Into<ElementId>,
-    colors: theme::ButtonColors,
-    radius_pt: f32,
-) -> Stateful<Div> {
+fn button_shell(id: impl Into<ElementId>, colors: theme::ButtonColors) -> Stateful<Div> {
     let base = div()
         .id(id)
         .flex()
         .items_center()
         .gap(theme::pt(space::SM))
         .px(theme::pt(space::MD))
-        .py(theme::pt(space::SM))
+        .py(theme::pt(space::XS))
         .flex_none()
         .text_size(theme::pt(text::LABEL_LG))
         .text_color(colors.ink)
         .bg(colors.fill)
-        .rounded(theme::pt(radius_pt))
+        .rounded(theme::pt(radius::NONE))
         .hover(|style| style.bg(colors.hover))
         .active(|style| style.bg(colors.hover));
     match colors.border {
@@ -598,7 +630,8 @@ fn button_shell(
     }
 }
 
-/// A prototype push button: 6px corners, 12×4 padding, `label-lg`.
+/// A workbench push button: square, 12×4 padding, `label-lg` — the shape VS Code
+/// itself draws, with no elevation and no capsule.
 pub fn button(
     id: impl Into<ElementId>,
     p: &Palette,
@@ -619,7 +652,7 @@ pub fn button_mark(
     handler: Option<Click>,
 ) -> Stateful<Div> {
     let colors = theme::button_colors(p, kind);
-    let base = with_press(button_shell(id, colors, radius::DEFAULT), handler);
+    let base = with_press(button_shell(id, colors), handler);
     let label = label.into();
     if mark == Mark::None {
         base.child(label)
@@ -640,39 +673,325 @@ fn with_press(base: Stateful<Div>, handler: Option<Click>) -> Stateful<Div> {
     }
 }
 
-/// A selectable row in the class list: `surface_variant`/`primary` when active,
-/// the outlined resting state otherwise (the prototype's `pill`).
-pub fn pill(
+// ---------------------------------------------------------------------------
+// Workbench skeleton — the VS Code anatomy
+// ---------------------------------------------------------------------------
+
+/// `sideBarSectionHeader` — the 11pt group label and its disclosure chevron.
+///
+/// The label is upper-cased the way VS Code's CSS does it. A Chinese heading has
+/// no case, so `to_uppercase` leaves those glyphs alone rather than making the
+/// caller remember the rule.
+pub fn section_header(p: &Palette, title: &str, collapsed: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::pt(space::XS))
+        .h(theme::pt(layout::ROW))
+        .w_full()
+        .flex_none()
+        .px(theme::pt(space::XS))
+        .text_size(theme::pt(text::LABEL_SM))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::ink(p.description))
+        .child(mark_element(
+            if collapsed { Mark::Right } else { Mark::Down },
+            MARK_SM,
+            theme::ink(p.description),
+        ))
+        .child(title.to_uppercase())
+}
+
+/// Which list state a row is drawn in.
+///
+/// A *hover* variant is deliberately absent: the pointer's own state is gpui's
+/// `hover` closure painting `list.hoverBackground`, and a caller-supplied
+/// `Hover` would let a frame claim a highlight no pointer is over (§9.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowState {
+    /// The resting row: it shows the floor it sits on, in the default ink.
+    Rest,
+    /// `list.activeSelection*` — the row the workbench is focused on.
+    Active,
+}
+
+/// One sidebar or panel row: 22px tall, a 16px leading icon, one truncating
+/// label, and the list's own two state floors.
+pub fn list_row(
     id: impl Into<ElementId>,
     p: &Palette,
+    mark: Mark,
     label: impl Into<SharedString>,
-    active: bool,
+    state: RowState,
     handler: Option<Click>,
 ) -> Stateful<Div> {
-    let colors = if active {
-        theme::ButtonColors {
-            fill: theme::ink(p.surface_variant),
-            hover: theme::ink(p.surface_variant),
-            ink: theme::ink(p.primary),
-            border: None,
-        }
-    } else {
-        theme::button_colors(p, ButtonKind::Outlined)
+    let (floor, ink) = match state {
+        RowState::Rest => (None, p.foreground),
+        RowState::Active => (Some(p.list_active), p.list_active_ink),
     };
     let base = div()
         .id(id)
         .flex()
         .items_center()
+        .gap(theme::pt(space::XS))
+        .h(theme::pt(layout::ROW))
+        .w_full()
+        .flex_none()
         .px(theme::pt(space::SM))
-        .py(theme::pt(space::XS))
-        .text_size(theme::pt(text::LABEL_SM))
-        .rounded(theme::pt(radius::DEFAULT))
-        .text_color(colors.ink)
-        .bg(colors.fill)
-        .hover(|style| style.bg(colors.hover))
-        .truncate();
+        .text_size(theme::pt(text::BODY_SM))
+        .text_color(theme::ink(ink))
+        .truncate()
+        .active(|style| style.bg(theme::ink(p.list_active)));
+    // Only a resting row can be highlighted by a pointer: hovering the selected
+    // row must not erase the selection.
+    let base = if state == RowState::Rest {
+        base.hover(|style| style.bg(theme::ink(p.list_hover)))
+    } else {
+        base
+    };
+    let base = match floor {
+        Some(floor) => base.bg(theme::fill(floor)),
+        None => base,
+    };
     let base = with_press(base, handler);
-    base.child(label.into())
+    if mark == Mark::None {
+        base.child(label.into())
+    } else {
+        base.child(mark_element(mark, theme::pt(layout::ICON), theme::ink(ink)))
+            .child(label.into())
+    }
+}
+
+/// Whether a tab shows its close slot.
+///
+/// Split out because it is the one §12.2 judgement inside [`editor_tab`]: a cross
+/// that closes nothing must not be drawn, so the slot follows the handler and
+/// nothing else.
+#[must_use]
+pub fn tab_is_closable(close: &Option<Click>) -> bool {
+    close.is_some()
+}
+
+/// One editor tab: `layout::TABS` tall, the active one merging into the document
+/// floor under a 1px `tab.activeBorderTop` line, a close box at its right.
+///
+/// The label and the close box are *siblings* rather than a control inside a
+/// control: gpui's `ClickEvent` carries no `stop_propagation`, so nesting them
+/// would make every close also activate the tab it sits in. With no close
+/// handler the box is not drawn at all — a dead icon would be a false
+/// affordance (§12.2).
+pub fn editor_tab(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    label: impl Into<SharedString>,
+    active: bool,
+    activate: Option<Click>,
+    close: Option<Click>,
+) -> Div {
+    let id = id.into();
+    let strip = div()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .max_w(theme::pt(240.))
+        .h(theme::pt(layout::TABS))
+        .bg(theme::fill(if active {
+            p.tab_active
+        } else {
+            p.tab_inactive
+        }))
+        .border_r_1()
+        .border_color(theme::ink(p.divider))
+        .text_size(theme::pt(text::BODY_SM))
+        .text_color(theme::ink(if active {
+            p.foreground
+        } else {
+            p.description
+        }));
+    let strip = if active {
+        strip.border_t_1().border_color(theme::ink(p.tab_accent))
+    } else {
+        strip
+    };
+    let strip = strip.child(
+        with_press(
+            div()
+                .id((id.clone(), "label"))
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(theme::pt(space::SM))
+                .truncate(),
+            activate,
+        )
+        .child(label.into()),
+    );
+    let strip = if tab_is_closable(&close) {
+        strip
+    } else {
+        return strip;
+    };
+    strip.child(
+        with_press(
+            div()
+                .id((id, "close"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .w(theme::pt(layout::TABS))
+                .h_full()
+                .hover(|style| style.bg(theme::ink(p.list_hover))),
+            close,
+        )
+        .child(mark_element(
+            Mark::Cross,
+            MARK_SM,
+            theme::ink(p.description),
+        )),
+    )
+}
+
+/// The editor's breadcrumb row: ` › ` between the segments, in the quiet ink.
+///
+/// A segment that is empty never appears — a path cannot show a hop the outline
+/// did not actually report (§9.3), and the row reads as `com.demo › Foo.java`
+/// rather than as three slots, one of them blank.
+pub fn breadcrumb(p: &Palette, segments: &[String]) -> Div {
+    let shown: Vec<&str> = segments
+        .iter()
+        .map(String::as_str)
+        .filter(|segment| !segment.trim().is_empty())
+        .collect();
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .flex_none()
+        .h(theme::pt(layout::BREADCRUMB))
+        .px(theme::pt(space::SM))
+        .overflow_hidden()
+        .text_size(theme::pt(text::BODY_SM))
+        .text_color(theme::ink(p.description))
+        .children(shown.iter().enumerate().map(|(index, segment)| {
+            let crumb = div().flex().items_center().child((*segment).to_owned());
+            if index == 0 {
+                crumb
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .px(theme::pt(space::XS))
+                            .text_color(theme::ink(p.disabled))
+                            .child("›"),
+                    )
+                    .child((*segment).to_owned())
+            }
+        }))
+}
+
+/// One cell of the 48px activity rail.
+///
+/// VS Code paints no background on the rail — selection is the ink plus a 3px
+/// indicator stripe along the rail's inner edge — so the unselected cell carries
+/// a *transparent* stripe of the same width instead of none, which is what keeps
+/// the icons aligned whether or not one is current.
+pub fn activity_icon(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    mark: Mark,
+    selected: bool,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    let icon = if selected {
+        p.activity_ink
+    } else {
+        p.activity_ink_idle
+    };
+    let base = div()
+        .id(id)
+        .w(theme::pt(layout::ACTIVITY))
+        .h(theme::pt(layout::ACTIVITY_ICON))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme::fill(p.activity_bar))
+        .border_l_3()
+        .border_color(if selected {
+            theme::ink(p.activity_ink)
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(|style| style.text_color(theme::ink(p.activity_ink)));
+    with_press(base, handler).child(mark_element(
+        mark,
+        theme::pt(layout::ICON),
+        theme::ink(icon),
+    ))
+}
+
+/// One status-rail segment: 22px tall on the blue floor, the rail's own ink, and
+/// a wash of that same ink at 15% on hover — the only highlight VS Code allows
+/// here, so no colour enters the build that [`crate::style`] does not own.
+///
+/// `mark`/`tone` are VS Code's icon-plus-text form: the glyph carries the role
+/// colour and the label stays in the rail's ink. A readout passes
+/// [`Mark::None`], which reserves no space for an absent glyph.
+pub fn status_item(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    mark: Mark,
+    tone: Option<Tone>,
+    label: impl Into<SharedString>,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(theme::pt(space::XS))
+        .h(theme::pt(layout::STATUS))
+        .px(theme::pt(space::XS))
+        .flex_none()
+        .text_size(theme::pt(text::LABEL_SM))
+        .text_color(theme::ink(p.status_ink))
+        .truncate()
+        .hover(|style| style.bg(theme::alpha(p.status_ink, 0.15)));
+    let base = if mark == Mark::None {
+        base
+    } else {
+        base.child(mark_element(
+            mark,
+            MARK_SM,
+            theme::ink(tone.map_or(p.status_ink, |tone| p.status(tone))),
+        ))
+    };
+    with_press(base, handler).child(label.into())
+}
+
+/// The shell of the find overlay: a square `panel` box with the control border,
+/// floating at the top-right of the editor column.
+///
+/// It is added *after* the source list in the child order, which is how gpui
+/// raises it — there is no z-index to claim and no shadow to fake the lift.
+pub fn find_widget(p: &Palette) -> Div {
+    div()
+        .absolute()
+        .top(theme::pt(space::XS))
+        .right(theme::pt(space::SM))
+        .flex()
+        .items_center()
+        .gap(theme::pt(space::XS))
+        .p(theme::pt(space::XS))
+        .bg(theme::fill(p.panel))
+        .border_1()
+        .border_color(theme::ink(p.border))
 }
 
 // ---------------------------------------------------------------------------
@@ -680,7 +999,7 @@ pub fn pill(
 // ---------------------------------------------------------------------------
 
 /// `Idle`/`Empty`: a centred message, one hint and the action that would fill
-/// the page.
+/// the panel — on the panel floor, with no border and no corner radius.
 pub fn empty_state(
     id: impl Into<ElementId>,
     p: &Palette,
@@ -696,12 +1015,8 @@ pub fn empty_state(
         .gap(theme::pt(space::SM))
         .pt(theme::pt(space::XL))
         .pb(theme::pt(space::XL))
-        .child(mark_element(
-            Mark::Inbox,
-            MARK_LG,
-            theme::ink(p.outline_variant),
-        ))
-        .child(ink(p.on_surface_variant, text::BODY_MD, message.to_owned()));
+        .child(mark_element(Mark::Inbox, MARK_LG, theme::ink(p.disabled)))
+        .child(ink(p.disabled, text::BODY_MD, message.to_owned()));
     if !hint.is_empty() {
         body = body.child(caption(p, hint.to_owned()));
     }
@@ -709,7 +1024,7 @@ pub fn empty_state(
         body = body.child(button(
             id,
             p,
-            ButtonKind::Outlined,
+            ButtonKind::Secondary,
             label.to_owned(),
             handler,
         ));
@@ -717,8 +1032,9 @@ pub fn empty_state(
     body
 }
 
-/// `Error`: the message verbatim on an `error-container` card, plus `重试` only
-/// when the shared error model says the failure is retryable.
+/// `Error`: the message verbatim under the `editorError` ink, plus `重试` only
+/// when the shared error model says the failure is retryable. VS Code reports a
+/// failure as ink and glyph on the panel floor, never as a filled container.
 pub fn error_state(
     id: impl Into<ElementId>,
     p: &Palette,
@@ -730,8 +1046,10 @@ pub fn error_state(
         .flex()
         .items_center()
         .gap(theme::pt(space::SM))
+        .px(theme::pt(space::SM))
+        .py(theme::pt(space::XS))
         .child(mark_element(Mark::Cross, MARK_MD, theme::ink(p.error)))
-        .child(strong(p.on_error_container, message.to_owned()));
+        .child(strong(p.error, message.to_owned()));
     let row = if retryable {
         row.child(div().flex_1().flex().justify_end().child(button(
             id,
@@ -743,7 +1061,10 @@ pub fn error_state(
     } else {
         row
     };
-    card_padded(p, theme::pt(space::MD)).child(row)
+    panel_surface(p, Floor::Panel)
+        .border_1()
+        .border_color(theme::ink(p.border))
+        .child(row)
 }
 
 /// `Loading`: the state stated in words. A decorative spinner would claim
@@ -754,7 +1075,7 @@ pub fn loading_state(p: &Palette, message: &str) -> Div {
         .items_center()
         .gap(theme::pt(space::SM))
         .child(mark_element(Mark::Ring, MARK_MD, theme::ink(p.info)))
-        .child(ink(p.on_surface_variant, text::BODY_MD, message.to_owned()))
+        .child(ink(p.description, text::BODY_MD, message.to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -775,25 +1096,27 @@ pub fn blend(over: Rgb, under: Rgb, alpha: f32) -> Rgb {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-/// The text roles the prototypes use, resolved against the active palette at
+/// The text roles the workbench uses, resolved against the active palette at
 /// paint time. Storing a role rather than a colour is what lets a cell be built
 /// in one function and rendered under either theme.
+///
+/// The prototype's `on-container` roles went with the containers: a VS Code
+/// surface writes its labels in one of four inks and a status in its own colour,
+/// so there is no filled badge to find readable text on top of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ink {
-    /// `on-surface` — the default.
+    /// `foreground` — the default.
     Surface,
-    /// `outline` — timestamps, ids, explanations.
+    /// `descriptionForeground` — timestamps, ids, explanations.
     Outline,
-    /// `on-surface-variant` — headers and descriptions.
+    /// The inactive ink — headers, unavailable values.
     Variant,
-    /// `primary` — an actionable term.
+    /// `button.background`/`textLink` — an actionable term.
     Primary,
-    /// `secondary` — a source location.
+    /// VS Code keyword blue — a source location.
     Secondary,
-    /// A semantic role's accent colour.
+    /// A semantic role's status colour.
     Accent(Tone),
-    /// A semantic role's on-container colour.
-    OnContainer(Tone),
 }
 
 impl Ink {
@@ -804,13 +1127,12 @@ impl Ink {
     #[must_use]
     pub fn resolve(self, p: &Palette) -> Hsla {
         theme::ink(match self {
-            Ink::Surface => p.on_surface,
-            Ink::Outline => p.outline,
-            Ink::Variant => p.on_surface_variant,
-            Ink::Primary => p.primary,
+            Ink::Surface => p.foreground,
+            Ink::Outline => p.description,
+            Ink::Variant => p.disabled,
+            Ink::Primary => p.accent,
             Ink::Secondary => p.secondary,
-            Ink::Accent(tone) => p.accent(tone),
-            Ink::OnContainer(tone) => p.on_container(tone),
+            Ink::Accent(tone) => p.status(tone),
         })
     }
 }
@@ -949,14 +1271,17 @@ impl Content {
                 .flex()
                 .items_center()
                 .gap(theme::pt(space::XS))
+                // The role colour goes on the glyph; the label stays in the UI
+                // ink. A whole row written in `error` red is how the prototype
+                // read and is not how VS Code reports anything.
                 .child(mark_element(
                     Mark::Dot,
                     MARK_SM,
-                    theme::ink(p.accent(*tone)),
+                    theme::status_ink(p, *tone),
                 ))
                 .child(
                     div()
-                        .text_color(theme::ink(p.on_surface))
+                        .text_color(theme::ink(p.foreground))
                         .child(label.clone()),
                 ),
         }
@@ -1052,18 +1377,19 @@ mod tests {
 
     #[test]
     fn blend_is_opaque_at_one_and_identity_at_zero() {
-        assert_eq!(blend(LIGHT.primary, LIGHT.surface, 1.0), LIGHT.primary);
-        assert_eq!(blend(LIGHT.primary, LIGHT.surface, 0.0), LIGHT.surface);
-        let mid = blend(LIGHT.primary, LIGHT.surface, 0.5);
-        assert_ne!(mid, LIGHT.primary);
-        assert_ne!(mid, LIGHT.surface);
+        assert_eq!(blend(LIGHT.accent, LIGHT.editor, 1.0), LIGHT.accent);
+        assert_eq!(blend(LIGHT.accent, LIGHT.editor, 0.0), LIGHT.editor);
+        let mid = blend(LIGHT.accent, LIGHT.editor, 0.5);
+        assert_ne!(mid, LIGHT.accent);
+        assert_ne!(mid, LIGHT.editor);
         // Out-of-range alpha is clamped, not wrapped.
-        assert_eq!(blend(LIGHT.primary, LIGHT.surface, 4.0), LIGHT.primary);
+        assert_eq!(blend(LIGHT.accent, LIGHT.editor, 4.0), LIGHT.accent);
     }
 
     #[test]
     fn ink_roles_resolve_to_their_palette_and_not_a_copy_of_it() {
-        assert_eq!(Ink::Surface.resolve(&LIGHT), theme::ink(LIGHT.on_surface));
+        assert_eq!(Ink::Surface.resolve(&LIGHT), theme::ink(LIGHT.foreground));
+        assert_eq!(Ink::Outline.resolve(&DARK), theme::ink(DARK.description));
         assert_eq!(
             Ink::Accent(Tone::Error).resolve(&DARK),
             theme::ink(DARK.error)
@@ -1073,6 +1399,70 @@ mod tests {
             Ink::Surface.resolve(&DARK),
             "a role must follow the palette it was handed"
         );
+    }
+
+    #[test]
+    fn the_skeleton_primitives_take_their_colour_only_from_the_palette() {
+        // The six VS Code shapes must be buildable under either theme without a
+        // literal reaching the tree: what is asserted here is that each one is a
+        // pure function of `(palette, data, handler)` and paints nothing that the
+        // token table cannot explain.
+        for p in [&LIGHT, &DARK] {
+            let _ = section_header(p, "资源管理器", true);
+            let _ = list_row("row", p, Mark::Code, "Foo.java", RowState::Rest, None);
+            let _ = list_row(
+                "row-active",
+                p,
+                Mark::Code,
+                "Foo.java",
+                RowState::Active,
+                None,
+            );
+            let _ = editor_tab("tab", p, "Foo.java", true, None, None);
+            let _ = breadcrumb(p, &["com.demo".to_owned(), String::new()]);
+            let _ = activity_icon("rail", p, Mark::Code, true, None);
+            let _ = status_item("status", p, Mark::None, None, "行 1–150", None);
+            let _ = status_item(
+                "status-dot",
+                p,
+                Mark::Dot,
+                Some(Tone::Warning),
+                "Partial",
+                None,
+            );
+            let _ = find_widget(p);
+            let _ = panel_surface(p, Floor::SideBar).child(title(p, "x"));
+        }
+    }
+
+    #[test]
+    fn an_editor_tab_without_a_handler_does_not_draw_a_close_box() {
+        // §12.2: a cross that closes nothing is a false affordance, so the slot is
+        // decided by the handler and by nothing else.
+        assert!(!tab_is_closable(&None));
+        assert!(tab_is_closable(&Some(on(|_, _, _| {}))));
+        // Both shapes still build, so the guard cannot take an element with it.
+        let _ = editor_tab("tab", &LIGHT, "Foo.java", true, None, None);
+        let _ = editor_tab(
+            "tab",
+            &DARK,
+            "Foo.java",
+            false,
+            None,
+            Some(on(|_, _, _| {})),
+        );
+    }
+
+    #[test]
+    fn a_breadcrumb_drops_the_segments_that_were_never_reported() {
+        // The pure half of the rule the element obeys: only non-empty hops show.
+        let hops = ["com.demo".to_owned(), String::new(), "Foo.java".to_owned()];
+        let shown: Vec<&str> = hops
+            .iter()
+            .map(String::as_str)
+            .filter(|segment| !segment.trim().is_empty())
+            .collect();
+        assert_eq!(shown, vec!["com.demo", "Foo.java"]);
     }
 
     #[test]

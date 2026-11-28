@@ -7,10 +7,18 @@
 //! task the pipeline needs are background machinery behind [`crate::runtime`];
 //! none of those concepts surface here.
 //!
+//! The body is laid out the way VS Code lays an editor group out: an explorer
+//! column holding the source list and the outline of the focused file, then the
+//! editor column itself — tab strip, breadcrumb, source rows, bottom panel — with
+//! the find overlay floating over its top-right corner. Which of those columns
+//! show is decided by the shell ([`Workbench::layout_plan`],
+//! [`Workbench::panel_plan`]) and projected here, so a headless test and a painted
+//! frame can never disagree about what is on screen.
+//!
 //! Nothing in this module queries a service, spawns a job or decides a business
 //! rule — every value already sits in a [`crate::view`] model or an app field,
 //! and every press turns back into one call on the shell that owns the services.
-//! A column, chip or line appears only when the data really reports it (§9.3).
+//! A column, row or line appears only when the data really reports it (§9.3).
 //!
 //! Each primitive here is a *pure function of the frame*: it returns an element
 //! tree rather than drawing into a retained UI. The source rows come from
@@ -23,50 +31,74 @@
 
 use classveil_application::common::ArtifactId;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, StyledText,
-    TextRun, UniformList, Window, div, prelude::*, uniform_list,
+    AnyElement, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
+    StyledText, TextRun, UniformList, Window, div, prelude::*, uniform_list,
 };
 
-use crate::app::{BodyPlan, SOURCE_PAGE_ROWS, SOURCE_ROW, Workbench};
+use crate::app::{BodyPlan, PanelPlan, SOURCE_ROW, Workbench};
 use crate::highlight::{self, TokenKind};
-use crate::state::{PickTarget, ViewState};
-use crate::style::{self, Palette, Tone, space, text};
+use crate::state::{BottomTab, PickTarget, ViewState};
+use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::widgets::theme::{self, pt};
-use crate::widgets::{self, ButtonKind, Mark};
+use crate::widgets::{self, ButtonKind, Floor, Mark, RowState};
 
 // ---------------------------------------------------------------------------
 // Colour decisions (pure, so they are testable without a display)
 // ---------------------------------------------------------------------------
 
-/// The Java token colour, taken from the active palette's syntax roles. The
-/// design system keeps the semantic status colours for state only (§14.1).
+/// The Java token colour, taken from the active palette's syntax table.
+///
+/// Ordinary code text is the UI foreground, because that is what `editor.foreground`
+/// is in the theme the tables were transcribed from; every other token keeps its
+/// own syntax colour so state colours stay reserved for state (§14.1).
 ///
 /// Reported as the token rather than as a painted colour: the same value answers
 /// for the row run, the gutter mark and the truth test below.
 #[must_use]
 fn span_color(kind: TokenKind, p: &Palette) -> style::Rgb {
-    let syntax = p.syntax();
     match kind {
-        TokenKind::Keyword => syntax.keyword,
-        TokenKind::Type => syntax.r#type,
-        TokenKind::Annotation => syntax.annotation,
-        TokenKind::String | TokenKind::Char => syntax.literal,
-        TokenKind::Number => syntax.number,
-        TokenKind::Comment => syntax.comment,
-        TokenKind::Normal => p.on_surface,
+        TokenKind::Keyword => p.syntax.keyword,
+        TokenKind::Type => p.syntax.r#type,
+        TokenKind::Annotation => p.syntax.annotation,
+        TokenKind::String | TokenKind::Char => p.syntax.literal,
+        TokenKind::Number => p.syntax.number,
+        TokenKind::Comment => p.syntax.comment,
+        TokenKind::Normal => p.foreground,
     }
 }
 
 /// The ink of a severity label (`Error`, `uncertain`, …) as a design token, so
 /// the caller can paint it as text or as a mark (§14.1). An unknown severity
-/// stays `on-surface-variant`: it never borrows a status colour.
+/// stays the inactive ink: it never borrows a status colour.
 #[must_use]
 fn severity_ink(severity: &str, p: &Palette) -> style::Rgb {
     let tone = style::tone_for_severity(severity);
     if tone == Tone::Neutral {
-        p.on_surface_variant
+        p.disabled
     } else {
-        p.accent(tone)
+        p.status(tone)
+    }
+}
+
+/// The 1-based source line a finding resolves to, read off the position text the
+/// Artifact layer published (`L123`, `L123:4`, `@0x1f`).
+///
+/// A bytecode offset anchors nowhere in the generated file, so it returns `None`
+/// and the row is drawn without a jump — the panel never scrolls to a line it
+/// guessed (§9.3, §12.2).
+#[must_use]
+fn reported_line(position: Option<&str>) -> Option<usize> {
+    let rest = position?.strip_prefix('L')?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    // `L123` and `L123:4` both name a line; a bare `L` or `Lx` names nothing.
+    let tail = &rest[digits.len()..];
+    if tail.is_empty() || (tail.starts_with(':') && tail.len() > 1) {
+        digits.parse().ok()
+    } else {
+        None
     }
 }
 
@@ -111,9 +143,10 @@ impl Workbench {
         }
     }
 
-    /// The idle screen: a prompt to open an input. An artifact-index error (a
-    /// finished task with no readable source) is reported above the prompt,
-    /// never hidden (§9.1).
+    /// The idle screen: a prompt to open an input, set as VS Code's welcome empty
+    /// state is — the editor floor, no card border, `description` copy. An
+    /// artifact-index error (a finished task with no readable source) is reported
+    /// above the prompt, never hidden (§9.1).
     fn render_open_prompt(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
         let entity = cx.entity();
         let open = |target: PickTarget| {
@@ -129,128 +162,361 @@ impl Workbench {
             ),
             _ => None,
         };
-        let card = widgets::card(p).child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(pt(space::SM))
-                .pt(pt(space::XL))
-                .pb(pt(space::XL))
-                .child(widgets::title(p, "Classveil · Java 反编译器"))
-                .child(widgets::muted(
-                    p,
-                    "打开一个 jar / war / zip / class 文件或目录，反编译后在此浏览生成的 Java 源码。",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(pt(space::SM))
-                        .pt(pt(space::SM))
-                        .child(widgets::button_mark(
-                            "idle-open-file",
-                            p,
-                            ButtonKind::Primary,
-                            Mark::Folder,
-                            "打开文件…",
-                            Some(open(PickTarget::DecompileFile)),
-                        ))
-                        .child(widgets::button_mark(
-                            "idle-open-dir",
-                            p,
-                            ButtonKind::Outlined,
-                            Mark::Inbox,
-                            "打开目录…",
-                            Some(open(PickTarget::DecompileDirectory)),
-                        )),
-                )
-                .child(widgets::caption(p, "也可以把文件直接拖到窗口上。")),
-        );
+        let welcome = widgets::panel_padded(p, Floor::Editor, pt(space::XL))
+            .flex_1()
+            .w_full()
+            .items_center()
+            .gap(pt(space::SM))
+            .child(widgets::title(p, "Classveil · Java 反编译器"))
+            .child(widgets::muted(
+                p,
+                "打开一个 jar / war / zip / class 文件或目录，反编译后在此浏览生成的 Java 源码。",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(pt(space::SM))
+                    .pt(pt(space::SM))
+                    .child(widgets::button_mark(
+                        "idle-open-file",
+                        p,
+                        ButtonKind::Primary,
+                        Mark::Folder,
+                        "打开文件…",
+                        Some(open(PickTarget::DecompileFile)),
+                    ))
+                    .child(widgets::button_mark(
+                        "idle-open-dir",
+                        p,
+                        ButtonKind::Secondary,
+                        Mark::Inbox,
+                        "打开目录…",
+                        Some(open(PickTarget::DecompileDirectory)),
+                    )),
+            )
+            .child(widgets::caption(p, "也可以把文件直接拖到窗口上。"));
         div()
             .size_full()
             .flex()
             .flex_col()
             .children(error)
-            .child(card)
+            .child(welcome)
             .into_any_element()
     }
 
     /// The running screen: the shell states only that the engine is working and
     /// echoes the last real progress notice — no fabricated percentage (§9.3).
     fn render_progress(&self, p: &Palette) -> AnyElement {
-        widgets::card(p)
+        widgets::panel_padded(p, Floor::Editor, pt(space::XL))
+            .flex_1()
+            .w_full()
+            .items_center()
+            .gap(pt(space::MD))
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap(pt(space::MD))
-                    .pt(pt(space::XL))
-                    .pb(pt(space::XL))
-                    .child(widgets::title(p, "正在反编译…"))
-                    .child(widgets::muted(
-                        p,
-                        self.notice
-                            .clone()
-                            .unwrap_or_else(|| "引擎正在处理输入，请稍候".to_owned()),
+                    .gap(pt(space::SM))
+                    .child(widgets::mark_element(
+                        Mark::Ring,
+                        widgets::MARK_LG,
+                        theme::ink(p.info),
                     )),
+            )
+            .child(widgets::title(p, "正在反编译…"))
+            .child(widgets::muted(
+                p,
+                self.notice
+                    .clone()
+                    .unwrap_or_else(|| "引擎正在处理输入，请稍候".to_owned()),
+            ))
+            .into_any_element()
+    }
+
+    /// The loaded screen: the explorer column beside the editor column, which is
+    /// the split VS Code makes. Which of them show is the shell's decision —
+    /// [`Workbench::layout_plan`] — and this only projects it, so the sidebar the
+    /// rail toggles and the sidebar the body draws cannot fall out of step.
+    fn render_browser(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+        let (sidebar, _, _) = self.layout_plan();
+        // Built before the editor column because the explorer only borrows the
+        // shell state, while the column has to adopt the focused tab's source
+        // cache and therefore needs `&mut self`.
+        let explorer = sidebar.then(|| self.render_sidebar(cx, p));
+        let editor = self.render_editor(cx, p);
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .overflow_hidden()
+            .children(explorer)
+            .child(editor)
+            .into_any_element()
+    }
+
+    /// The 268px explorer column: the generated source files and the outline of
+    /// the focused one, on `sideBar.background` behind a 1px right divider.
+    ///
+    /// The index is walked by reference and each row copies only the two strings
+    /// its own press needs — the code this replaces cloned the entire artifact list
+    /// to build a frame that threw the copy away (M6-WF-02 render budget).
+    fn render_sidebar(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
+        let entity = cx.entity();
+        let chrome = self.chrome();
+        let active = self.state.active_tab.clone();
+        let files: &[(ArtifactId, String)] = match &self.artifact_index {
+            ViewState::Ready(rows) => rows,
+            _ => &[],
+        };
+        let types: &[crate::outline::ClassOutline] = active
+            .as_deref()
+            .and_then(|id| self.tab_outlines.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (badge, badge_ink) = theme::count_badge(p);
+
+        let column = widgets::panel_surface(p, Floor::SideBar)
+            .w(pt(layout::SIDEBAR))
+            .flex_none()
+            .h_full()
+            .border_r_1()
+            .border_color(chrome.divider)
+            .overflow_hidden()
+            .child(widgets::section_header(p, "资源管理器", false));
+
+        // --- 源文件 ---
+        let header = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .flex_none()
+            .child(widgets::section_header(p, "源文件", false))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(pt(space::XS))
+                    .h(pt(16.))
+                    .mr(pt(space::XS))
+                    .flex_none()
+                    .bg(badge)
+                    .text_color(badge_ink)
+                    .text_size(pt(text::LABEL_SM))
+                    .child(files.len().to_string()),
+            );
+        let column = column.child(header).child(
+            div()
+                .id("explorer-files")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&self.class_scroll)
+                .children(files.iter().enumerate().map(|(ix, (artifact, name))| {
+                    let id = artifact.to_string();
+                    let is_active = active.as_deref() == Some(id.as_str());
+                    let picked = id.clone();
+                    let named = name.clone();
+                    let row_entity = entity.clone();
+                    widgets::list_row(
+                        ("class-row", ix),
+                        p,
+                        Mark::Code,
+                        widgets::fit_text(name, 30),
+                        if is_active {
+                            RowState::Active
+                        } else {
+                            RowState::Rest
+                        },
+                        Some(widgets::press(row_entity, move |this, _window, app| {
+                            if this.state.active_tab.as_deref() != Some(picked.as_str()) {
+                                this.open_source_tab(&picked, &named, app);
+                            }
+                        })),
+                    )
+                    .flex_none()
+                    .into_any_element()
+                }))
+                .children(
+                    (files.is_empty())
+                        .then(|| widgets::caption(p, "没有已生成的源文件").px(pt(space::SM))),
+                ),
+        );
+
+        // --- 大纲 ---
+        column
+            .child(widgets::section_header(p, "大纲", types.is_empty()))
+            .child(
+                div()
+                    .id("explorer-outline")
+                    .flex_none()
+                    .w_full()
+                    .children(types.iter().enumerate().flat_map(|(ix, class)| {
+                        // Collected eagerly rather than chained lazily: the member
+                        // rows need this class's index to keep their element ids
+                        // unique across classes, and an iterator that captured it
+                        // would outlive the frame that built it.
+                        let mut rows = Vec::new();
+                        let type_line = class.line;
+                        // The type row first, then its members indented one step:
+                        // the shape VS Code's outline tree paints, built from the
+                        // lines [`crate::outline`] actually reports.
+                        rows.push(
+                            widgets::list_row(
+                                ("outline-type", ix),
+                                p,
+                                Mark::Code,
+                                format!("{} {}", class.kind, class.name),
+                                RowState::Rest,
+                                Some(widgets::press(entity.clone(), move |this, _, _| {
+                                    this.locate(type_line);
+                                })),
+                            )
+                            .flex_none()
+                            .into_any_element(),
+                        );
+                        for (member, field) in class.fields.iter().enumerate() {
+                            let line = field.line;
+                            rows.push(
+                                widgets::list_row(
+                                    (ElementId::from("outline-field"), format!("{ix}-{member}")),
+                                    p,
+                                    Mark::Dot,
+                                    format!("  {}", widgets::fit_text(&field.name, 26)),
+                                    RowState::Rest,
+                                    Some(widgets::press(entity.clone(), move |this, _, _| {
+                                        this.locate(line);
+                                    })),
+                                )
+                                .flex_none()
+                                .into_any_element(),
+                            );
+                        }
+                        for (member, method) in class.methods.iter().enumerate() {
+                            let line = method.line;
+                            rows.push(
+                                widgets::list_row(
+                                    (ElementId::from("outline-method"), format!("{ix}-{member}")),
+                                    p,
+                                    Mark::Play,
+                                    format!("  {}", widgets::fit_text(&method.name, 26)),
+                                    RowState::Rest,
+                                    Some(widgets::press(entity.clone(), move |this, _, _| {
+                                        this.locate(line);
+                                    })),
+                                )
+                                .flex_none()
+                                .into_any_element(),
+                            );
+                        }
+                        rows
+                    }))
+                    .children(types.is_empty().then(|| {
+                        widgets::caption(p, "选择一个源文件后显示大纲").px(pt(space::SM))
+                    })),
             )
             .into_any_element()
     }
 
-    /// The loaded screen: a class list on the left, the selected class's source
-    /// on the right, plus open-another and export-to-file actions.
-    fn render_browser(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+    /// The editor column: tab strip, breadcrumb, the source rows, the bottom panel
+    /// and — drawn last, which is how gpui raises it — the find overlay.
+    fn render_editor(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+        let tab_bar = self.render_tab_bar(cx, p);
+        let hops = self.breadcrumb();
+        let crumbs = widgets::breadcrumb(p, &hops);
+        let pane = self.render_source_pane(cx, p);
+        let panel = self.render_panel(cx, p);
+        let find = self.state.find_open.then(|| self.render_find(cx, p));
+        widgets::panel_surface(p, Floor::Editor)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .child(tab_bar)
+            .child(crumbs)
+            .child(pane)
+            .children(panel)
+            .children(find)
+            .into_any_element()
+    }
+
+    /// The 35px tab strip: one [`widgets::editor_tab`] per open tab and, at its
+    /// right end, the two actions that belong to the file rather than to the
+    /// shell. The 打开… buttons are not repeated here — the title bar and the
+    /// activity rail already run them, and a third copy is chrome, not a control.
+    fn render_tab_bar(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
         let entity = cx.entity();
-        let index: Vec<(ArtifactId, String)> = match &self.artifact_index {
-            ViewState::Ready(rows) => rows.clone(),
-            _ => return gpui::Empty.into_any_element(),
-        };
-        let active = self.state.active_tab.clone();
+        let chrome = self.chrome();
+        let tabs = self.tab_bar_model();
         let export_dir = self.paths.export_dir.trim().to_string();
-        let count = index.len();
         let shown = if export_dir.is_empty() {
             "导出目录：未设置".to_owned()
         } else {
-            format!("导出目录：{}", widgets::fit_text(&export_dir, 28))
+            format!("导出目录：{}", widgets::fit_text(&export_dir, 24))
         };
-        let export_index = index.clone();
         let export_entity = entity.clone();
-        let export_dir_for_press = export_dir.clone();
-        let open = |target: PickTarget| {
-            widgets::press(entity.clone(), move |this, _window, app| {
-                this.open_and_decompile(target, app);
-            })
-        };
-
-        // --- action row ---
-        let actions = div()
+        div()
             .flex_none()
             .w_full()
+            .h(pt(layout::TABS))
             .flex()
             .items_center()
-            .gap(pt(space::SM))
-            .child(widgets::button_mark(
-                "browser-open-file",
-                p,
-                ButtonKind::Outlined,
-                Mark::Folder,
-                "打开文件…",
-                Some(open(PickTarget::DecompileFile)),
-            ))
-            .child(widgets::button_mark(
-                "browser-open-dir",
-                p,
-                ButtonKind::Outlined,
-                Mark::Inbox,
-                "打开目录…",
-                Some(open(PickTarget::DecompileDirectory)),
-            ))
-            .child(widgets::vsep(p))
-            .child(widgets::caption(p, format!("{count} 个类")))
-            .child(div().flex_1())
-            .child(widgets::mono_muted(p, shown))
+            .bg(chrome.tab_bar)
+            .border_b_1()
+            .border_color(chrome.divider)
+            .child(
+                div()
+                    .id("editor-tabs")
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .children(
+                        tabs.into_iter()
+                            .enumerate()
+                            .map(|(ix, (id, label, active))| {
+                                let activate = {
+                                    let entity = entity.clone();
+                                    let (picked, named) = (id.clone(), label.clone());
+                                    Some(widgets::press(entity, move |this, _window, app| {
+                                        if this.state.active_tab.as_deref() != Some(picked.as_str())
+                                        {
+                                            this.open_source_tab(&picked, &named, app);
+                                        }
+                                    }))
+                                };
+                                // The cross closes the tab it is painted on, not
+                                // whichever tab happens to be focused — VS Code's own
+                                // behaviour, and the only reading a reader expects
+                                // (§12.2).
+                                let close = {
+                                    let entity = entity.clone();
+                                    Some(widgets::press(entity, move |this, _window, app| {
+                                        this.drop_tab(&id, app);
+                                    }))
+                                };
+                                widgets::editor_tab(
+                                    ("editor-tab", ix),
+                                    p,
+                                    widgets::fit_text(&label, 26),
+                                    active,
+                                    activate,
+                                    close,
+                                )
+                                .into_any_element()
+                            }),
+                    ),
+            )
+            .child(widgets::mono_muted(p, shown).flex_none().px(pt(space::XS)))
             .child(widgets::button(
                 "browser-pick-export",
                 p,
@@ -267,82 +533,252 @@ impl Workbench {
                 Mark::Clipboard,
                 "导出当前 .java",
                 Some(widgets::press(export_entity, move |this, _window, _app| {
-                    this.export_active_source(&export_index, &export_dir_for_press);
+                    this.export_active_source(&export_dir);
                 })),
             ))
-            .mb(pt(space::MD));
+            .into_any_element()
+    }
 
-        // --- class list ---
-        let list = widgets::card_padded(p, pt(space::SM))
-            .w(pt(264.))
+    /// The find overlay, floating at the top-right of the editor column.
+    ///
+    /// ⌘F (or the rail's search icon) raises it and the cross puts it away. The
+    /// query survives a hide on purpose: clearing it silently would make the next
+    /// ⌘F a different search from the one the user left, which is exactly the kind
+    /// of state a reader cannot see (§9.3).
+    fn render_find(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
+        let entity = cx.entity();
+        let step = |forward: bool| {
+            let entity = entity.clone();
+            Some(widgets::press(entity, move |this, _window, _app| {
+                this.step_search(forward);
+            }))
+        };
+        let close = {
+            let entity = entity.clone();
+            Some(widgets::press(entity, |this, _window, _app| {
+                this.state.toggle_find();
+            }))
+        };
+        // The readout is the same figure the status rail carries, so the two can
+        // never disagree about how many hits there are.
+        let report = self.hit_readout().or_else(|| {
+            (!self.search.is_empty() && self.search_applied == self.search)
+                .then(|| "没有匹配".to_owned())
+        });
+        widgets::find_widget(p)
+            .child(div().w(pt(180.)).flex_none().child(self.find_input.clone()))
+            .children(report.map(|label| widgets::caption(p, label).flex_none()))
+            .child(widgets::button(
+                "find-prev",
+                p,
+                ButtonKind::Text(Tone::Primary),
+                "上一个",
+                step(false),
+            ))
+            .child(widgets::button(
+                "find-next",
+                p,
+                ButtonKind::Text(Tone::Primary),
+                "下一个",
+                step(true),
+            ))
+            .child(widgets::button_mark(
+                "find-close",
+                p,
+                ButtonKind::Text(Tone::Neutral),
+                Mark::Cross,
+                "关闭",
+                close,
+            ))
+            .into_any_element()
+    }
+
+    /// The bottom panel: a 24px tab strip over a 160px list, on the panel floor
+    /// behind a 1px top border.
+    ///
+    /// Two tabs, because two have a source of truth on this screen. `SourceMap`
+    /// stays off the strip: its rows come from a per-class source-map query the
+    /// single-screen flow never runs, so a tab for it would open an empty panel
+    /// about data nobody loaded (§12.2).
+    fn render_panel(&self, cx: &Context<Self>, p: &Palette) -> Option<AnyElement> {
+        let open = self.state.bottom_tab?;
+        let entity = cx.entity();
+        let chrome = self.chrome();
+        let strip = div()
             .flex_none()
-            .h_full()
-            .overflow_hidden()
-            .child(widgets::title(p, "类 Classes"))
-            .child(
-                div()
-                    .id("class-list")
-                    .flex_1()
-                    .w_full()
-                    .mt(pt(space::XS))
-                    .flex()
-                    .flex_col()
-                    .gap(pt(space::XS))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.class_scroll)
-                    .children(index.iter().enumerate().map(|(ix, (artifact, name))| {
-                        let id = artifact.to_string();
-                        let is_active = active.as_deref() == Some(id.as_str());
-                        let label = widgets::fit_text(name, 30);
-                        let picked = id.clone();
-                        let named = name.clone();
-                        let row_entity = entity.clone();
-                        widgets::pill(
-                            ("class-row", ix),
-                            p,
-                            label,
-                            is_active,
-                            Some(widgets::press(row_entity, move |this, _window, app| {
-                                if this.state.active_tab.as_deref() != Some(picked.as_str()) {
-                                    let (id, name) = (picked.clone(), named.clone());
-                                    this.open_source_tab(&id, &name, app);
-                                }
-                            })),
-                        )
-                        .flex_none()
-                        .into_any_element()
-                    })),
-            );
+            .w_full()
+            .h(pt(layout::PANEL_BAR))
+            .flex()
+            .items_center()
+            .gap(pt(space::SM))
+            .px(pt(space::SM))
+            .bg(chrome.panel)
+            .border_t_1()
+            .border_color(chrome.border);
+        let strip = [BottomTab::Diagnostics, BottomTab::Recovery]
+            .into_iter()
+            .fold(strip, |strip, tab| {
+                let selected = open == tab;
+                let press = {
+                    let entity = entity.clone();
+                    Some(widgets::press(entity, move |this, _window, _app| {
+                        let opening = this.state.toggle_bottom(tab).is_some();
+                        // The load runs the first time the tab opens: a panel that
+                        // re-queried on every collapse would do IO behind a click
+                        // that only changes geometry (§7.1).
+                        if tab == BottomTab::Diagnostics
+                            && opening
+                            && matches!(this.diagnostics, ViewState::Idle)
+                        {
+                            this.load_diagnostics();
+                        }
+                    }))
+                };
+                strip.child(widgets::list_row(
+                    ("panel-tab", tab as usize),
+                    p,
+                    Mark::None,
+                    tab.label(),
+                    if selected {
+                        RowState::Active
+                    } else {
+                        RowState::Rest
+                    },
+                    press,
+                ))
+            });
+        let body = match open {
+            BottomTab::Recovery => self.render_recovery_rows(p, &entity),
+            _ => self.render_diagnostic_rows(p, &entity),
+        };
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .h(pt(layout::PANEL + layout::PANEL_BAR))
+                .flex()
+                .flex_col()
+                .bg(chrome.panel)
+                .child(strip)
+                .child(body)
+                .into_any_element(),
+        )
+    }
 
-        // --- source pane ---
-        let source = div()
-            .child(self.render_source_pane(cx, p))
+    /// The panel's diagnostics list, driven by [`Workbench::panel_plan`] so the
+    /// headless assertion and the painted rows are the same decision (§9.3).
+    fn render_diagnostic_rows(&self, p: &Palette, entity: &Entity<Self>) -> AnyElement {
+        let plan = self.panel_plan();
+        let rows: &[crate::view::DiagnosticItem] = match &self.diagnostics {
+            ViewState::Ready(rows) => rows,
+            _ => &[],
+        };
+        let list = div()
+            .id("panel-diagnostics")
             .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden();
-
-        div()
-            .size_full()
+            .w_full()
             .flex()
             .flex_col()
-            .child(actions)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .gap(pt(space::MD))
-                    .overflow_hidden()
-                    .child(list)
-                    .child(source),
+            .overflow_y_scroll();
+        match plan {
+            PanelPlan::Loading => widgets::loading_state(p, "读取诊断…")
+                .px(pt(space::SM))
+                .into_any_element(),
+            PanelPlan::Error { message } => {
+                let retry = {
+                    let entity = entity.clone();
+                    Some(widgets::press(entity, |this, _window, _app| {
+                        this.load_diagnostics();
+                    }))
+                };
+                widgets::error_state("panel-error", p, &message, true, retry).into_any_element()
+            }
+            _ => list
+                .children(rows.iter().enumerate().map(|(ix, row)| {
+                    let jump = reported_line(row.position.as_deref());
+                    let handler = jump.map(|line| {
+                        let entity = entity.clone();
+                        widgets::press(entity, move |this, _window, _app| {
+                            this.locate(line);
+                        })
+                    });
+                    // A finding that resolves no source line is still listed, but it
+                    // earns no pointer and no jump — the panel cannot scroll to a line
+                    // the data did not report (§9.3).
+                    let label = match &row.position {
+                        Some(position) => format!("{position} · {} · {}", row.code, row.title),
+                        None => format!("{} · {}", row.code, row.title),
+                    };
+                    widgets::list_row(
+                        ("diag-row", ix),
+                        p,
+                        Mark::for_severity(&row.severity),
+                        label,
+                        if self.state.selected_diagnostic.as_deref() == Some(row.id.as_str()) {
+                            RowState::Active
+                        } else {
+                            RowState::Rest
+                        },
+                        handler,
+                    )
+                    .flex_none()
+                    .into_any_element()
+                }))
+                .children(
+                    (plan == PanelPlan::Empty)
+                        .then(|| widgets::caption(p, "没有诊断记录").px(pt(space::SM))),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// The panel's recovery list: the inline markers the focused source actually
+    /// carries, each one jumpable to its own line.
+    fn render_recovery_rows(&self, p: &Palette, entity: &Entity<Self>) -> AnyElement {
+        let markers: Vec<&crate::view::SourceMarker> = match self.body.as_ref() {
+            Some(body) => {
+                let mut rows: Vec<&crate::view::SourceMarker> = body.markers.values().collect();
+                rows.sort_by_key(|marker| marker.line);
+                rows
+            }
+            None => Vec::new(),
+        };
+        let none = markers.is_empty();
+        div()
+            .id("panel-recovery")
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .children(markers.into_iter().enumerate().map(|(ix, marker)| {
+                let line = marker.line;
+                let handler = {
+                    let entity = entity.clone();
+                    widgets::press(entity, move |this, _window, _app| {
+                        this.locate(line);
+                    })
+                };
+                widgets::list_row(
+                    ("recovery-row", ix),
+                    p,
+                    Mark::for_severity(&marker.severity),
+                    format!("L{line} · {} · {}", marker.code, marker.text),
+                    RowState::Rest,
+                    Some(handler),
+                )
+                .flex_none()
+                .into_any_element()
+            }))
+            .children(
+                none.then(|| widgets::caption(p, "该文件没有需要恢复的位置").px(pt(space::SM))),
             )
             .into_any_element()
     }
 
     /// Writes the focused class's published source bytes to the export dir. A
     /// missing dir or focus is reported, never guessed at (§9.3).
-    fn export_active_source(&mut self, index: &[(ArtifactId, String)], export_dir: &str) {
+    fn export_active_source(&mut self, export_dir: &str) {
         let Some(id) = self.state.active_tab.clone() else {
             self.notice = Some("没有可导出的源码".into());
             return;
@@ -351,24 +787,34 @@ impl Workbench {
             self.notice = Some("先选择一个导出目录".into());
             return;
         }
-        let name = index
-            .iter()
-            .find(|(artifact, _)| artifact.to_string() == id)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| "Source.java".to_owned());
+        // Read through a borrow of the loaded index: the name belongs to the data,
+        // and copying the whole list to find one row is what the old frame did.
+        let name = match &self.artifact_index {
+            ViewState::Ready(rows) => rows
+                .iter()
+                .find(|(artifact, _)| artifact.to_string() == id)
+                .map(|(_, name)| name.clone()),
+            _ => None,
+        };
+        let Some(name) = name else {
+            self.notice = Some("该类不在当前索引里，无法导出".into());
+            return;
+        };
         self.export_one(id, name);
     }
 
-    /// The right pane: the focused class's source, paged, searchable and
-    /// syntax-coloured. Line numbers, colours and inline markers all read from
-    /// the published content; nothing is fabricated (§9.3).
+    /// The editor's source pane: the focused class's lines, virtualised, syntax
+    /// coloured and gutter-numbered. The search row and the paging buttons that
+    /// used to sit above it are gone — ⌘F floats an overlay over the column, the
+    /// wheel moves the viewport and the status rail reports `行 N–M / 总行`, which
+    /// is how VS Code spends the same 22px of chrome (§12.1).
     fn render_source_pane(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
         let Some(id) = self.state.active_tab.clone() else {
             return widgets::empty_state(
                 "no-source-tab",
                 p,
                 "未选择类",
-                "从左侧列表选择一个类查看反编译源码。",
+                "从资源管理器的源文件列表选择一个类查看反编译源码。",
                 None,
                 None,
             )
@@ -384,112 +830,6 @@ impl Workbench {
         if self.body.as_ref().is_none_or(|body| body.id != id) {
             return self.render_source_state(&id, p, cx);
         }
-
-        let entity = cx.entity();
-        let total = self.body.as_ref().map_or(0, |body| body.text.line_count());
-        // The list owns the scroll position; the shell only asks it to move.
-        let top = self.top_row().min(total.saturating_sub(1));
-        let from = (top + 1).min(total);
-        let to = (top + SOURCE_PAGE_ROWS).min(total);
-        let hits = if self.search_hits.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "{} / {} 命中",
-                self.search_pos + 1,
-                self.search_hits.len()
-            ))
-        };
-        let misses =
-            hits.is_none() && !self.search.is_empty() && self.search_applied == self.search;
-        let file_name = self
-            .body
-            .as_ref()
-            .map_or_else(String::new, |body| body.text.display_name.clone());
-        let source_entity = entity.clone();
-
-        // --- search row ---
-        let search = div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(pt(space::SM))
-            .child(widgets::title(p, widgets::fit_text(&file_name, 40)))
-            .child(div().flex_1())
-            .child(
-                hits.map(|label| widgets::caption(p, label).into_any_element())
-                    .unwrap_or_else(|| {
-                        if misses {
-                            widgets::caption(p, "没有匹配").into_any_element()
-                        } else {
-                            gpui::Empty.into_any_element()
-                        }
-                    }),
-            )
-            .child(div().w(pt(180.)).flex_none().child(self.find_input.clone()))
-            .child(widgets::button(
-                "find-prev",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "上一个",
-                Some(widgets::press(
-                    source_entity.clone(),
-                    |this, _window, _app| {
-                        this.step_search(false);
-                    },
-                )),
-            ))
-            .child(widgets::button(
-                "find-next",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "下一个",
-                Some(widgets::press(source_entity, |this, _window, _app| {
-                    this.step_search(true);
-                })),
-            ))
-            .mb(pt(space::SM));
-
-        // --- paging row ---
-        let paging = div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(pt(space::SM))
-            .child(widgets::button(
-                "page-prev",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "上一页",
-                Some(widgets::press(entity.clone(), |this, _window, _app| {
-                    this.turn_page(this.first_row.saturating_sub(SOURCE_PAGE_ROWS));
-                })),
-            ))
-            .child(widgets::button(
-                "page-next",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "下一页",
-                Some(widgets::press(entity.clone(), |this, _window, _app| {
-                    let total = this.body.as_ref().map_or(0, |body| body.text.line_count());
-                    this.turn_page(
-                        (this.first_row + SOURCE_PAGE_ROWS).min(total.saturating_sub(1)),
-                    );
-                })),
-            ))
-            .child(widgets::button(
-                "page-top",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "回到顶部",
-                Some(widgets::press(entity, |this, _window, _app| {
-                    this.turn_page(0);
-                })),
-            ))
-            .child(widgets::mono_muted(p, format!("行 {from}–{to} / {total}")))
-            .mb(pt(space::SM));
 
         // --- the virtualised rows ---
         let palette = *p;
@@ -507,8 +847,14 @@ impl Workbench {
                         return Vec::new();
                     };
                     let mono = theme::font_for(&window.text_style(), true);
-                    let primary = theme::ink(palette.primary);
-                    let gutter = theme::ink(palette.outline);
+                    // Three tokens and no invented ink: `editorLineNumber.foreground`
+                    // for a resting row, `.activeForeground` for a hit's number, and
+                    // `editor.findMatchBackground` — which VS Code paints *behind* the
+                    // match rather than in place of its text, so it becomes a band.
+                    let gutter = theme::ink(palette.gutter);
+                    let current = theme::ink(palette.gutter_active);
+                    let matched = theme::ink(palette.find_match);
+                    let band = theme::alpha(palette.find_match, 0.9);
                     range
                         .map(|ix| {
                             let line = body.text.line(ix);
@@ -523,14 +869,18 @@ impl Workbench {
                                 .h(SOURCE_ROW)
                                 .w_full()
                                 .overflow_hidden()
+                                .px(pt(space::XS))
+                                // Only a hit row leaves the editor floor, so the
+                                // band cannot be mistaken for a selection.
+                                .when(hit, |row| row.bg(band))
                                 .child(
-                                    // A hit is marked before the number instead of under a
-                                    // band: the row stays readable in both palettes.
+                                    // The leading mark names the hit; the band makes
+                                    // it findable at a glance in both palettes.
                                     if hit {
                                         widgets::mark_element(
                                             Mark::Right,
                                             widgets::MARK_SM,
-                                            primary,
+                                            matched,
                                         )
                                         .into_any_element()
                                     } else {
@@ -542,7 +892,7 @@ impl Workbench {
                                         .flex_none()
                                         .text_size(pt(text::MONO_MD))
                                         .font_family(theme::mono_family())
-                                        .text_color(if hit { primary } else { gutter })
+                                        .text_color(if hit { current } else { gutter })
                                         .child(format!("{number:>4}")),
                                 )
                                 .child(
@@ -578,18 +928,11 @@ impl Workbench {
             ),
         )
         .flex_1()
+        .min_h_0()
         .w_full()
         .track_scroll(self.source_scroll.clone());
 
-        widgets::card_padded(p, pt(space::MD))
-            .flex_1()
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .child(search)
-            .child(paging)
-            .child(rows)
-            .into_any_element()
+        rows.into_any_element()
     }
 
     /// The four non-ready states of the source pane's data, kept visibly apart
@@ -635,12 +978,6 @@ impl Workbench {
         }
     }
 
-    /// Scrolls the source list to `row` and keeps the paging readout in step.
-    pub(crate) fn turn_page(&mut self, row: usize) {
-        self.first_row = row;
-        self.pending_scroll = Some(row);
-    }
-
     /// Runs the find cycle from a button press, reporting the same way the
     /// shortcut does (§9.3: a press that cannot be honoured says so).
     pub(crate) fn step_search(&mut self, forward: bool) {
@@ -671,16 +1008,28 @@ mod tests {
         let p = style::palette(Theme::Light);
         assert_eq!(severity_ink("Error", p), p.error);
         assert_eq!(severity_ink("Fatal", p), p.error);
-        // An unrecognised severity stays neutral instead of guessing a colour.
-        assert_eq!(severity_ink("nonsense", p), p.on_surface_variant);
+        // An unrecognised severity stays the inactive ink instead of guessing.
+        assert_eq!(severity_ink("nonsense", p), p.disabled);
     }
 
     #[test]
     fn span_color_follows_the_palette_syntax_roles() {
         let p = style::palette(Theme::Light);
-        assert_eq!(span_color(TokenKind::Normal, p), p.on_surface);
-        assert_eq!(span_color(TokenKind::Keyword, p), p.syntax().keyword);
-        assert_eq!(span_color(TokenKind::Comment, p), p.syntax().comment);
+        assert_eq!(span_color(TokenKind::Normal, p), p.foreground);
+        assert_eq!(span_color(TokenKind::Keyword, p), p.syntax.keyword);
+        assert_eq!(span_color(TokenKind::Comment, p), p.syntax.comment);
+    }
+
+    #[test]
+    fn a_panel_row_only_jumps_to_a_line_the_data_reported() {
+        // `L123` and `L123:4` name a source line; a bytecode offset and a missing
+        // position do not, so those rows must earn no jump (§9.3).
+        assert_eq!(reported_line(Some("L1")), Some(1));
+        assert_eq!(reported_line(Some("L123:40")), Some(123));
+        assert_eq!(reported_line(Some("@0x1f")), None);
+        assert_eq!(reported_line(Some("L")), None);
+        assert_eq!(reported_line(Some("L12x")), None);
+        assert_eq!(reported_line(None), None);
     }
 
     /// Every span sequence tiles its line, which is what keeps

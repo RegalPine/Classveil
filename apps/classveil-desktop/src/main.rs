@@ -17,6 +17,7 @@ use classveil_desktop::bootstrap::DesktopBootstrap;
 use classveil_desktop::commands;
 use classveil_desktop::fonts;
 use classveil_desktop::input;
+use classveil_desktop::style::layout;
 use gpui::{
     App, AppContext, Application, Bounds, Pixels, Size, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
@@ -35,13 +36,21 @@ fn build_info() -> classveil_infrastructure::BuildInfo {
 /// `pixels_per_point` and report it instead (TECH-019 §10.4). `Bounds::centered`
 /// asks the platform for the target display, falling back to a sane origin when
 /// there is none (headless, remote).
+///
+/// Both numbers come from [`crate::style`]'s layout table rather than being
+/// written here: the minimum is the geometry the VS Code skeleton (48px rail +
+/// 268px sidebar + a readable editor column) was verified against, and a second
+/// copy of it could silently drift from the layout it protects. The title bar
+/// stays native — no `appears_transparent` — because hiding it would move the
+/// traffic lights inward and need a per-platform check the harness cannot run.
 fn window_options(cx: &App) -> WindowOptions {
-    let initial: Size<Pixels> = size(px(1024.), px(640.));
+    let initial: Size<Pixels> = size(px(1280.), px(800.));
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial, cx))),
-        // Keeps the source pane readable when the window is shrunk; the UI never
-        // renders a clipped layout that the checklist cannot verify.
-        window_min_size: Some(size(px(720.), px(420.))),
+        // Keeps the rail, the sidebar and the source pane all on screen when the
+        // window is shrunk; the UI never renders a clipped layout that the
+        // checklist cannot verify.
+        window_min_size: Some(size(px(layout::MIN_WIDTH), px(layout::MIN_HEIGHT))),
         titlebar: Some(TitlebarOptions {
             title: Some("Classveil".into()),
             ..Default::default()

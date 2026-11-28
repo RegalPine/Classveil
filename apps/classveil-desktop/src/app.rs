@@ -1,8 +1,9 @@
 //! The gpui application shell (JRX-M5-WF-110 §4, §12.1).
 //!
-//! This module is the workbench *shell* — the toolbar, the status rail and the
-//! message plumbing — and one of the four modules that form the crate's render
-//! surface, with [`crate::widgets`] (component primitives), [`crate::pages`]
+//! This module is the workbench *shell* — the VS Code title bar, the activity
+//! rail, the status rail, the layout decisions that tie them to the editor column
+//! and the message plumbing — and one of the four modules that form the crate's
+//! render surface, with [`crate::widgets`] (component primitives), [`crate::pages`]
 //! (the screen body) and [`crate::input`] (the text field gpui 0.2.2 does not
 //! ship). It is a thin projection: it renders [`crate::view`] models and folds
 //! [`crate::message`] events into [`crate::state`]. No business rule, no
@@ -10,8 +11,10 @@
 //! background loader thread and every decompile on the [`crate::runtime`]
 //! worker, so the UI thread never blocks (§7.1, §13.3, DT-018). gpui exposes no
 //! list of draw commands to assert on, so what the headless tests cover is the
-//! render *decision* ([`Workbench::body_plan`]), the decision layers this shell
-//! projects (`commands`, `fonts`, `filedialog` — DT-027, DT-028) and, through
+//! render *decision* ([`Workbench::body_plan`], [`Workbench::layout_plan`],
+//! [`Workbench::tab_bar_model`], [`Workbench::breadcrumb`],
+//! [`Workbench::panel_plan`]), the decision layers this shell projects
+//! (`commands`, `fonts`, `filedialog` — DT-027, DT-028) and, through
 //! `#[gpui::test]`, one real first frame (`tests/gpui_smoke.rs`).
 //!
 //! The shell is a gpui *view*: [`Render`] replaces `eframe::App::update`, and
@@ -48,13 +51,13 @@ use crate::input::TextInput;
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
-use crate::state::{DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
+use crate::state::{BottomTab, DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
 use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::view::{
     self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
     IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
 };
-use crate::widgets::theme::{self, fill, pt};
+use crate::widgets::theme::{self, pt};
 use crate::widgets::{self, ButtonKind, Mark};
 
 /// The application context id used when none is selected yet (§4.3). The UI
@@ -62,13 +65,14 @@ use crate::widgets::{self, ButtonKind, Mark};
 const DEFAULT_PROJECT: &str = "desktop";
 
 /// Rows one viewport step moves by (M6-WF-02 render budget). The source list is
-/// virtualised, so this is no longer how many rows are *painted* — it is how
-/// far 上一页/下一页 travel, and the width of the `行 N–M` readout.
+/// virtualised, so this is no longer how many rows are *painted* — it is the
+/// width of the `行 N–M / 总行` readout the status rail carries.
 pub const SOURCE_PAGE_ROWS: usize = 150;
 
 /// The fixed height of one source row. `uniform_list` requires every item to be
-/// the same height, so the number is a contract rather than an estimate.
-pub const SOURCE_ROW: Pixels = px(33.0);
+/// the same height, so the number is a contract rather than an estimate — and it
+/// is the editor metric from `style::layout`, not a per-frame measurement.
+pub const SOURCE_ROW: Pixels = px(layout::SOURCE_ROW);
 
 /// A background query job: runs off the UI thread and returns a typed result.
 pub type Job = Box<dyn FnOnce() -> Loaded + Send>;
@@ -120,6 +124,35 @@ pub enum BodyPlan {
         selected: Option<String>,
         /// How many source rows the viewport covers.
         rows: usize,
+    },
+}
+
+/// What the bottom panel would show, as data (§9.3).
+///
+/// Same shape of contract as [`BodyPlan`]: the panel's five appearances stay
+/// distinguishable and a failed load is *never* folded into an empty list, which
+/// is the one way a diagnostics panel can lie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelPlan {
+    /// No panel tab is pressed, so the panel is collapsed.
+    Hidden,
+    /// A diagnostics load is in flight.
+    Loading,
+    /// The panel is open and has nothing to report.
+    Empty,
+    /// Findings are on screen, with the two counts a reader triages them by.
+    Ready {
+        /// Rows the panel paints.
+        rows: usize,
+        /// Rows whose severity maps to the error role.
+        errors: usize,
+        /// Rows whose severity maps to the warning role.
+        warnings: usize,
+    },
+    /// The load failed: the message is shown verbatim, not downgraded (§9.3).
+    Error {
+        /// The failure text as the shared error model reported it.
+        message: String,
     },
 }
 
@@ -790,6 +823,10 @@ impl Workbench {
                     self.notice = Some("no source tab is open to search".into());
                 } else {
                     self.state.navigate(Page::SourceViewer);
+                    // The overlay must exist before the caret can move into it, so
+                    // raising the layer and focusing the field are one decision —
+                    // otherwise ⌘F would focus a field the frame does not draw.
+                    self.state.find_open = true;
                     self.focus_find = true;
                 }
             }
@@ -818,20 +855,7 @@ impl Workbench {
                 }
             }
             Command::CloseTab => match self.state.active_tab.clone() {
-                Some(id) => {
-                    self.tab_content.remove(&id);
-                    self.tab_outlines.remove(&id);
-                    self.tab_markers.remove(&id);
-                    let remains = self.state.close_tab(&id).is_some();
-                    if remains {
-                        self.reset_viewport(cx);
-                    }
-                    self.notice = Some(if remains {
-                        "tab closed".into()
-                    } else {
-                        "all tabs closed".into()
-                    });
-                }
+                Some(id) => self.drop_tab(&id, cx),
                 None => self.notice = Some("no tab to close".into()),
             },
             Command::NextTab | Command::PrevTab => {
@@ -953,6 +977,30 @@ impl Workbench {
         if created || !self.tab_content.contains_key(artifact_id) {
             self.ensure_tab_loaded(artifact_id);
         }
+    }
+
+    /// Removes one tab and everything the render surface cached for it.
+    ///
+    /// `⌘W` and a tab's own close box both land here, so closing a tab that is
+    /// *not* focused cannot leave its source, outline or markers behind. The
+    /// viewport belongs to the focused file, so only losing the focus resets it:
+    /// shutting a background tab must not wipe a search the user still sees, and
+    /// closing the last tab has to drop the body — otherwise the breadcrumb would
+    /// keep naming a file no tab has open (§9.3).
+    pub(crate) fn drop_tab(&mut self, artifact_id: &str, cx: &mut App) {
+        let was_active = self.state.active_tab.as_deref() == Some(artifact_id);
+        self.tab_content.remove(artifact_id);
+        self.tab_outlines.remove(artifact_id);
+        self.tab_markers.remove(artifact_id);
+        let remains = self.state.close_tab(artifact_id).is_some();
+        if was_active {
+            self.reset_viewport(cx);
+        }
+        self.notice = Some(if remains {
+            "tab closed".into()
+        } else {
+            "all tabs closed".into()
+        });
     }
 
     pub(crate) fn ensure_tab_loaded(&mut self, artifact_id: &str) {
@@ -1239,6 +1287,18 @@ impl Workbench {
         style::palette(self.state.theme)
     }
 
+    /// The shell's chrome as gpui colours: the six floors, their hairlines and the
+    /// ink each one carries, resolved once per frame from [`Workbench::palette`].
+    ///
+    /// The four chrome surfaces this module draws read their background, border and
+    /// ink from here rather than re-deriving `fill(p.…)` at each call site, so a
+    /// floor can be renamed in the token table without one surface quietly keeping
+    /// the old colour.
+    #[must_use]
+    pub(crate) fn chrome(&self) -> theme::ChromeColors {
+        theme::ChromeColors::new(self.palette())
+    }
+
     /// The field colours the current palette resolves to, handed to every
     /// [`TextInput`] so a theme switch cannot leave a box in the old colours.
     #[must_use]
@@ -1298,12 +1358,168 @@ impl Workbench {
         }
     }
 
-    /// The 44px main toolbar: identity, the actions that belong to no single page
-    /// and the resolved data root. The prototype's `Help` icon is deliberately
-    /// absent — the Desktop has no help target to open, and a control that nothing
-    /// backs is a false affordance (§12.2).
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Which columns the frame lays out, as data.
+    ///
+    /// The three independent decisions the VS Code skeleton is built from — the
+    /// explorer column, the panel's tab, the strip's width — read back rather
+    /// than inferred from the element tree, which gpui 0.2.2 exposes to nobody.
+    /// Same contract shape as [`Workbench::body_plan`]: a headless test can state
+    /// the layout the shell will produce.
+    #[must_use]
+    pub fn layout_plan(&self) -> (bool, Option<BottomTab>, usize) {
+        (
+            self.state.sidebar_open,
+            self.state.bottom_tab,
+            self.state.tabs.len(),
+        )
+    }
+
+    /// The editor strip's contents, in open order, as
+    /// `(artifact id, label, is active)`.
+    ///
+    /// The active flag is compared against [`DesktopState::active_tab`] instead of
+    /// against the render-side cache, so the strip cannot highlight a tab the body
+    /// has already moved on from (§9.3).
+    #[must_use]
+    pub fn tab_bar_model(&self) -> Vec<(String, String, bool)> {
+        self.state
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab.artifact_id.clone(),
+                    tab.label.clone(),
+                    self.state.active_tab.as_deref() == Some(tab.artifact_id.as_str()),
+                )
+            })
+            .collect()
+    }
+
+    /// The breadcrumb's hops: `package › type › file`.
+    ///
+    /// Only what the data reports appears. A class in the default package has no
+    /// package and a source with no declaration has no type, so those hops drop out
+    /// instead of showing an empty slot the outline never claimed (§9.3). The type
+    /// is the file's *first* declared type, because the pane has no caret to pick a
+    /// deeper hop from — anything more precise would be invented.
+    #[must_use]
+    pub fn breadcrumb(&self) -> Vec<String> {
+        let mut hops = Vec::new();
+        if let Some(outline) = self
+            .state
+            .active_tab
+            .as_deref()
+            .and_then(|id| self.tab_outlines.get(id))
+            .and_then(|types| types.first())
+        {
+            if !outline.package.trim().is_empty() {
+                hops.push(outline.package.clone());
+            }
+            if !outline.name.trim().is_empty() {
+                hops.push(outline.name.clone());
+            }
+        }
+        if let Some(body) = self.body.as_ref() {
+            hops.push(body.text.display_name.clone());
+        }
+        hops
+    }
+
+    /// What the bottom panel's diagnostics tab would show, as data (§9.3).
+    ///
+    /// The `Recovery` tab is deliberately not modelled here: it lists the focused
+    /// source's own inline markers, which the body already holds and the panel only
+    /// projects, so there is no separate load state that could start lying. This
+    /// plan is the one that reads a view state a background loader can fail to
+    /// fill, and an `Error` there must never collapse into `Empty`.
+    #[must_use]
+    pub fn panel_plan(&self) -> PanelPlan {
+        if self.state.bottom_tab.is_none() {
+            return PanelPlan::Hidden;
+        }
+        match &self.diagnostics {
+            ViewState::Loading => PanelPlan::Loading,
+            ViewState::Error(message) => PanelPlan::Error {
+                message: message.clone(),
+            },
+            ViewState::Idle | ViewState::Empty => PanelPlan::Empty,
+            ViewState::Ready(rows) => {
+                if rows.is_empty() {
+                    return PanelPlan::Empty;
+                }
+                PanelPlan::Ready {
+                    rows: rows.len(),
+                    errors: rows
+                        .iter()
+                        .filter(|row| style::tone_for_severity(&row.severity) == Tone::Error)
+                        .count(),
+                    warnings: rows
+                        .iter()
+                        .filter(|row| style::tone_for_severity(&row.severity) == Tone::Warning)
+                        .count(),
+                }
+            }
+        }
+    }
+
+    /// The `行 N–M / 总行` readout of the source viewport, or nothing at all when
+    /// no source is showing. The range is the page the list can scroll to, not the
+    /// handful of rows currently on screen — the figure the wheel agrees with.
+    #[must_use]
+    pub(crate) fn line_readout(&self) -> Option<String> {
+        let total = self.body.as_ref().map_or(0, |body| body.text.line_count());
+        if total == 0 {
+            return None;
+        }
+        let top = self.top_row().min(total.saturating_sub(1));
+        let from = (top + 1).min(total);
+        let to = (top + SOURCE_PAGE_ROWS).min(total);
+        Some(format!("行 {from}–{to} / {total}"))
+    }
+
+    /// The `K / M 命中` readout, absent while the find holds no hits. A failed
+    /// search reports nothing here rather than a `0 / 0` the reader could take for
+    /// a search that ran (§9.3).
+    #[must_use]
+    pub(crate) fn hit_readout(&self) -> Option<String> {
+        if self.search_hits.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} / {} 命中",
+            self.search_pos + 1,
+            self.search_hits.len()
+        ))
+    }
+
+    /// The format the Artifact Service reports for the focused tab's artifact.
+    ///
+    /// Read from the loaded artifact list and nothing else: with no list, no
+    /// focused tab or a blank format field, the rail has no language to name and
+    /// the segment is not drawn (§12.2).
+    #[must_use]
+    pub(crate) fn active_format(&self) -> Option<String> {
+        let id = self.state.active_tab.as_deref()?;
+        let ViewState::Ready(rows) = &self.artifacts else {
+            return None;
+        };
+        rows.iter()
+            .find(|item| item.id == id)
+            .map(|item| item.format.clone())
+            .filter(|format| !format.trim().is_empty())
+    }
+
+    /// The 30px title bar (`titleBar`): the identity tile, the two entry actions
+    /// and the resolved data root.
+    ///
+    /// The prototype's `Help` icon is still absent — the Desktop has no help target
+    /// to open, and a control that nothing backs is a false affordance (§12.2). The
+    /// element ids stay `toolbar-open-file` / `toolbar-open-dir`, because they are
+    /// the handles the smoke test and the keymap reasoning refer to, not a claim
+    /// about which strip the buttons sit in.
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
+        let chrome = self.chrome();
         let root = self.data_root();
         let entity = cx.entity();
         let open = |target: PickTarget| {
@@ -1313,19 +1529,18 @@ impl Workbench {
         };
         div()
             .flex_none()
-            .h(pt(layout::TOOLBAR))
+            .h(pt(layout::TITLEBAR))
             .w_full()
             .flex()
             .items_center()
             .gap(pt(space::SM))
-            .px(pt(space::LG))
-            .bg(fill(p.container_low))
+            .px(pt(space::SM))
+            .bg(chrome.title_bar)
+            .text_color(chrome.foreground)
             .border_b_1()
-            .border_color(theme::ink(p.outline_variant))
+            .border_color(chrome.divider)
             .child(widgets::logomark(p, Mark::Code))
             .child(widgets::title(p, "Classveil"))
-            .child(widgets::faint(p, "Java 反编译器"))
-            .child(widgets::vsep(p))
             .child(widgets::button_mark(
                 "toolbar-open-file",
                 p,
@@ -1337,32 +1552,136 @@ impl Workbench {
             .child(widgets::button_mark(
                 "toolbar-open-dir",
                 p,
-                ButtonKind::Outlined,
+                ButtonKind::Secondary,
                 Mark::Inbox,
                 "打开目录…",
                 Some(open(PickTarget::DecompileDirectory)),
             ))
             .child(div().flex_1())
+            // The data root is a readout, not a control: VS Code draws the strip's
+            // trailing facts as a bordered slot rather than a chip with a fill, so
+            // nothing here looks pressable that is not.
             .child(
-                widgets::chip(p, p.container_lowest)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(pt(space::XS))
+                    .px(pt(space::XS))
+                    .h(pt(20.))
+                    .flex_none()
+                    .border_1()
+                    .border_color(chrome.border)
+                    .text_color(chrome.description)
+                    .truncate()
                     .child(widgets::mark_element(
                         Mark::Folder,
                         widgets::MARK_SM,
-                        theme::ink(p.primary),
+                        chrome.description,
                     ))
-                    .child(widgets::mono(p, widgets::fit_text(&root, 44)))
-                    .truncate(),
+                    .child(widgets::mono(p, widgets::fit_text(&root, 44))),
             )
             .into_any_element()
     }
 
-    /// The 28px status rail. Left: the lifecycle dot, the busy marker and the
-    /// current notice. Right: the platform facts the cross-platform checklist has
-    /// to make visible — the verified font chain and the reported scale — because
-    /// both are measured, never assumed (§10.4, §10.5).
+    /// The 48px activity rail.
+    ///
+    /// Exactly five icons, because exactly five commands have a real backend
+    /// (§12.2). VS Code's own rail carries 源代码管理 / 运行和调试 / 扩展 among
+    /// others; none of them exists here, so none is drawn. Two icons report a
+    /// selection because two *are* selections — the explorer icon is current while
+    /// the sidebar column shows and the problems icon while its panel tab is open —
+    /// and the remaining three are commands, so they never light up.
+    fn render_activity_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let chrome = self.chrome();
+        let entity = cx.entity();
+        let open = |target: PickTarget| {
+            widgets::press(entity.clone(), move |this, _window, app| {
+                this.open_and_decompile(target, app);
+            })
+        };
+        let sidebar = self.state.sidebar_open;
+        let explorer = widgets::press(entity.clone(), move |this, _window, _app| {
+            this.state.toggle_sidebar();
+        });
+        let problems = widgets::press(entity.clone(), move |this, _window, _app| {
+            let opening = this.state.toggle_bottom(BottomTab::Diagnostics).is_some();
+            // The load runs the first time the tab opens and never again for a
+            // toggle: re-reading on every collapse would be IO behind a click that
+            // only changes geometry (§7.1).
+            if opening && matches!(this.diagnostics, ViewState::Idle) {
+                this.load_diagnostics();
+            }
+        });
+        let find = widgets::press(entity.clone(), move |this, _window, app| {
+            // The same path ⌘F takes, so the rail cannot open a search the
+            // keyboard would then fail to focus.
+            this.apply_action(Command::FindFocus, app);
+        });
+        let selected = self.state.bottom_tab == Some(BottomTab::Diagnostics);
+
+        div()
+            .flex_none()
+            .w(pt(layout::ACTIVITY))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(chrome.activity_bar)
+            .border_r_1()
+            .border_color(chrome.divider)
+            .child(widgets::activity_icon(
+                "activity-open-file",
+                p,
+                Mark::Folder,
+                false,
+                Some(open(PickTarget::DecompileFile)),
+            ))
+            .child(widgets::activity_icon(
+                "activity-open-dir",
+                p,
+                Mark::Inbox,
+                false,
+                Some(open(PickTarget::DecompileDirectory)),
+            ))
+            .child(widgets::activity_icon(
+                "activity-explorer",
+                p,
+                Mark::Panel,
+                sidebar,
+                Some(explorer),
+            ))
+            .child(widgets::activity_icon(
+                "activity-search",
+                p,
+                Mark::Search,
+                false,
+                Some(find),
+            ))
+            .child(widgets::activity_icon(
+                "activity-problems",
+                p,
+                Mark::Bug,
+                selected,
+                Some(problems),
+            ))
+            .into_any_element()
+    }
+
+    /// The 22px status rail: `statusBar.background` carrying the rail's own white
+    /// ink, exactly as VS Code draws it.
+    ///
+    /// Left: the state the engine reports — lifecycle, the in-flight marker, the
+    /// current notice. Right: the readouts a reader needs to trust the pane (the
+    /// visible line range, the find position, the artifact format) plus the two
+    /// platform facts the cross-platform checklist has to make visible, the
+    /// measured scale and the verified font chain (§10.4, §10.5). A segment with no
+    /// data behind it is not drawn rather than drawn as a dash (§9.3).
     fn render_statusbar(&self) -> AnyElement {
         let p = self.palette();
+        let chrome = self.chrome();
         let lifecycle = self.lifecycle_label();
+        let tone = style::tone_for_status(&lifecycle);
         let scale = format!("{:.2}x", self.scale);
         let mut rail = div()
             .flex_none()
@@ -1370,35 +1689,90 @@ impl Workbench {
             .w_full()
             .flex()
             .items_center()
-            .gap(pt(space::SM))
-            .px(pt(space::LG))
-            .bg(fill(p.container_low))
+            .gap(pt(space::XS))
+            .px(pt(space::XS))
+            .bg(chrome.status_bar)
+            .text_color(chrome.status_ink)
             .border_t_1()
-            .border_color(theme::ink(p.outline_variant))
-            .child(widgets::dot_status(
+            .border_color(chrome.divider)
+            .child(widgets::status_item(
+                "status-lifecycle",
                 p,
-                style::tone_for_status(&lifecycle),
-                &lifecycle,
+                Mark::Dot,
+                Some(tone),
+                lifecycle.clone(),
+                None,
             ));
         if self.state.busy {
-            rail =
-                rail.child(widgets::vsep(p))
-                    .child(widgets::dot_status(p, Tone::Info, "反编译中"));
+            rail = rail.child(widgets::status_item(
+                "status-busy",
+                p,
+                Mark::Ring,
+                Some(Tone::Info),
+                "反编译中",
+                None,
+            ));
         }
         if let Some(notice) = &self.notice {
-            rail = rail
-                .child(widgets::vsep(p))
-                .child(widgets::muted(p, notice.clone()).truncate());
+            rail = rail.child(widgets::status_item(
+                "status-notice",
+                p,
+                Mark::None,
+                None,
+                notice.clone(),
+                None,
+            ));
         }
-        rail.child(div().flex_1())
-            .child(widgets::mono_muted(p, scale))
-            .child(
-                self.font_report
-                    .as_ref()
-                    .map(|report| widgets::mono_muted(p, report.clone()).into_any_element())
-                    .unwrap_or_else(|| gpui::Empty.into_any_element()),
-            )
-            .into_any_element()
+        rail = rail.child(div().flex_1());
+        if let Some(lines) = self.line_readout() {
+            rail = rail.child(widgets::status_item(
+                "status-lines",
+                p,
+                Mark::None,
+                None,
+                lines,
+                None,
+            ));
+        }
+        if let Some(hits) = self.hit_readout() {
+            rail = rail.child(widgets::status_item(
+                "status-hits",
+                p,
+                Mark::Search,
+                None,
+                hits,
+                None,
+            ));
+        }
+        if let Some(format) = self.active_format() {
+            rail = rail.child(widgets::status_item(
+                "status-language",
+                p,
+                Mark::Code,
+                None,
+                format,
+                None,
+            ));
+        }
+        rail.child(widgets::status_item(
+            "status-scale",
+            p,
+            Mark::None,
+            None,
+            scale,
+            None,
+        ))
+        .children(self.font_report.as_ref().map(|report| {
+            widgets::vsep(p).child(widgets::status_item(
+                "status-fonts",
+                p,
+                Mark::None,
+                None,
+                report.clone(),
+                None,
+            ))
+        }))
+        .into_any_element()
     }
 }
 
@@ -1409,10 +1783,12 @@ impl Focusable for Workbench {
 }
 
 impl Render for Workbench {
-    /// Lays the workbench out: a fixed 44px toolbar, a fixed 28px rail and one
-    /// body between them. The body is the *only* thing that scrolls, which is how
-    /// the prototype's exact geometry survives a retained-mode tree — gpui has no
-    /// panel that enforces a height, so `flex_none` plus `h(px(…))` does (§12.1).
+    /// Lays the workbench out the way VS Code does: a fixed 30px title bar, a
+    /// fixed 22px status rail, and one middle band between them holding the 48px
+    /// activity rail and the body. The body is the *only* thing that scrolls,
+    /// which is how the prototype's exact geometry survives a retained-mode tree
+    /// — gpui has no panel that enforces a height, so `flex_none` plus `h(px(…))`
+    /// does (§12.1).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
@@ -1444,8 +1820,9 @@ impl Render for Workbench {
             window.focus(&self.focus_handle);
         }
 
-        let p = self.palette();
-        let header = self.render_toolbar(cx);
+        let chrome = self.chrome();
+        let title_bar = self.render_title_bar(cx);
+        let activity = self.render_activity_bar(cx);
         let body = self.render_body(cx);
         let footer = self.render_statusbar();
 
@@ -1472,9 +1849,9 @@ impl Render for Workbench {
             .size_full()
             .flex()
             .flex_col()
-            .bg(fill(p.surface))
+            .bg(chrome.editor)
             .text_size(pt(text::BODY_MD))
-            .text_color(theme::ink(p.on_surface))
+            .text_color(chrome.foreground)
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &commands::FindFocus, _window, cx| {
                 this.apply_action(Command::FindFocus, cx);
@@ -1530,14 +1907,18 @@ impl Render for Workbench {
                     FileDropEvent::Pending { .. } => {}
                 }
             }))
-            .child(header)
+            .child(title_bar)
+            // The rail and the body share the middle band and nothing pads them:
+            // VS Code's panels butt against one another and the 1px dividers each
+            // one draws are what separate them (§12.1).
             .child(
                 div()
                     .flex_1()
                     .w_full()
+                    .min_h_0()
+                    .flex()
                     .overflow_hidden()
-                    .px(pt(space::SECTION))
-                    .py(pt(space::SM))
+                    .child(activity)
                     .child(body),
             )
             .child(footer)
@@ -1584,6 +1965,41 @@ mod tests {
             display_name: "Generated.java".into(),
             text,
             line_count,
+        }
+    }
+
+    /// One diagnostics row, with only the fields the panel's counts and its jump
+    /// actually read filled in.
+    fn diagnostic(severity: &str) -> DiagnosticItem {
+        DiagnosticItem {
+            id: format!("diag-{severity}"),
+            severity: severity.into(),
+            code: "CVL0001".into(),
+            title: "unverifiable branch".into(),
+            message: "the engine could not prove this branch".into(),
+            position: Some("L7".into()),
+            ..DiagnosticItem::default()
+        }
+    }
+
+    /// One artifact row, carrying only the id and the format the Artifact Service
+    /// reports — the two fields the status rail reads.
+    fn artifact_with_format(id: &str, format: &str) -> ArtifactItem {
+        ArtifactItem {
+            id: id.into(),
+            artifact_type: "SOURCE".into(),
+            role: "DECOMPILED_SOURCE".into(),
+            display_name: "Generated.java".into(),
+            status: "AVAILABLE".into(),
+            size_bytes: Some(1_024),
+            readable: true,
+            format: format.into(),
+            content_hash: None,
+            hash_text: "—".into(),
+            size_text: "1.0 KB".into(),
+            owner: "Generated".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            published_at: None,
         }
     }
 
@@ -1751,6 +2167,261 @@ mod tests {
         assert_eq!(
             view.read_with(cx, |this, _| this.body_plan()),
             BodyPlan::Idle { error: true }
+        );
+    }
+
+    #[gpui::test]
+    fn the_layout_plan_reports_the_columns_the_shell_lays_out(cx: &mut TestAppContext) {
+        // The skeleton's three visibility decisions have exactly one owner. The body
+        // reads them from here instead of re-deriving them from the element tree it
+        // is about to build, so the rail and the column can never disagree (§9.3).
+        let (view, _tmp) = workbench(cx);
+        assert_eq!(
+            view.read_with(cx, |this, _| this.layout_plan()),
+            (true, None, 0),
+            "VS Code opens the explorer, keeps the panel collapsed and starts with no editor"
+        );
+
+        view.update(cx, |this, _| {
+            this.state.toggle_sidebar();
+            this.state.open_tab("artifact", "Generated.java");
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.layout_plan()),
+            (false, None, 1),
+            "hiding the explorer removes a column without touching the strip"
+        );
+
+        view.update(cx, |this, _| {
+            this.state.toggle_bottom(BottomTab::Diagnostics);
+            // Opening a class that is already up must not widen the strip.
+            this.state.open_tab("artifact", "Generated.java");
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.layout_plan()),
+            (false, Some(BottomTab::Diagnostics), 1),
+            "the panel rides on top of the same single tab"
+        );
+    }
+
+    #[gpui::test]
+    fn the_tab_bar_model_keeps_one_focus_and_drops_only_its_own_tab(cx: &mut TestAppContext) {
+        // The strip is a model, not a side effect of painting: it reports open order,
+        // its labels and exactly one focused tab, and closing one background tab
+        // leaves the focus alone.
+        let (view, _tmp) = workbench(cx);
+        assert!(
+            view.read_with(cx, |this, _| this.tab_bar_model())
+                .is_empty(),
+            "no tab, no strip"
+        );
+        view.update(cx, |this, _| {
+            this.tab_content
+                .insert("a".into(), ViewState::Ready(source_view(8)));
+            this.tab_content
+                .insert("b".into(), ViewState::Ready(source_view(12)));
+            this.state.open_tab("a", "A.java");
+            this.state.open_tab("b", "B.java");
+            this.adopt_source("b");
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.tab_bar_model()),
+            vec![
+                ("a".to_owned(), "A.java".to_owned(), false),
+                ("b".to_owned(), "B.java".to_owned(), true),
+            ],
+            "the tab last opened holds the focus"
+        );
+
+        // Closing a background tab must not move the focus or empty the viewport.
+        view.update(cx, |this, app| this.drop_tab("a", app));
+        assert_eq!(
+            view.read_with(cx, |this, _| this.tab_bar_model()),
+            vec![("b".to_owned(), "B.java".to_owned(), true)],
+            "only the pressed tab leaves the strip"
+        );
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.body.as_ref().map(|body| body.id.clone()),
+                Some("b".to_owned()),
+                "the focused editor keeps the generation it was showing"
+            );
+        });
+
+        // Closing the focused one drops to a neighbour that is still drawn.
+        view.update(cx, |this, app| {
+            this.state.open_tab("c", "C.java");
+            this.drop_tab("c", app);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.tab_bar_model()),
+            vec![("b".to_owned(), "B.java".to_owned(), true)],
+            "the fallback is a tab the strip actually still shows"
+        );
+
+        view.update(cx, |this, app| this.drop_tab("b", app));
+        assert_eq!(
+            view.read_with(cx, |this, _| (this.tab_bar_model(), this.breadcrumb())),
+            (Vec::new(), Vec::new()),
+            "with the last tab gone the strip and the breadcrumb both go quiet"
+        );
+    }
+
+    #[gpui::test]
+    fn the_breadcrumb_only_hops_over_what_the_outline_reported(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        assert!(
+            view.read_with(cx, |this, _| this.breadcrumb()).is_empty(),
+            "nothing focused, nothing to name"
+        );
+
+        // A class in the default package has no package hop: the row is dropped
+        // rather than drawn as an empty slot (§9.3).
+        view.update(cx, |this, _| {
+            this.tab_content
+                .insert("artifact".into(), ViewState::Ready(source_view(6)));
+            this.state.open_tab("artifact", "Generated.java");
+            this.adopt_source("artifact");
+            this.tab_outlines.insert(
+                "artifact".into(),
+                vec![ClassOutline {
+                    name: "Generated".into(),
+                    kind: "class".into(),
+                    package: String::new(),
+                    line: 1,
+                    methods: Vec::new(),
+                    fields: Vec::new(),
+                }],
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.breadcrumb()),
+            vec!["Generated".to_owned(), "Generated.java".to_owned()],
+            "type then file, with the package hop missing because none was declared"
+        );
+
+        // A declared package prepends the first hop.
+        view.update(cx, |this, _| {
+            if let Some(types) = this.tab_outlines.get_mut("artifact") {
+                types[0].package = "com.demo".into();
+            }
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.breadcrumb()),
+            vec![
+                "com.demo".to_owned(),
+                "Generated".to_owned(),
+                "Generated.java".to_owned(),
+            ],
+            "package › type › file, in the order VS Code reads the declaration"
+        );
+    }
+
+    #[gpui::test]
+    fn the_panel_plan_keeps_a_failed_load_apart_from_an_empty_list(cx: &mut TestAppContext) {
+        // The one way a diagnostics panel can lie is to show "没有诊断" after a
+        // failed query, so the five appearances stay pairwise distinguishable here.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.diagnostics = ViewState::Ready(vec![
+                diagnostic("Error"),
+                diagnostic("Warning"),
+                diagnostic("Note"),
+            ]);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.panel_plan()),
+            PanelPlan::Hidden,
+            "with no panel tab pressed the rows are not on screen at all"
+        );
+
+        view.update(cx, |this, _| {
+            this.state.toggle_bottom(BottomTab::Diagnostics);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.panel_plan()),
+            PanelPlan::Ready {
+                rows: 3,
+                errors: 1,
+                warnings: 1
+            },
+            "the heading counts are derived from the rows the panel paints"
+        );
+
+        for (state, expected) in [
+            (ViewState::Loading, PanelPlan::Loading),
+            (
+                ViewState::Error("诊断服务不可用".into()),
+                PanelPlan::Error {
+                    message: "诊断服务不可用".into(),
+                },
+            ),
+            (ViewState::Idle, PanelPlan::Empty),
+            (ViewState::Empty, PanelPlan::Empty),
+            (ViewState::Ready(Vec::new()), PanelPlan::Empty),
+        ] {
+            view.update(cx, |this, _| this.diagnostics = state);
+            assert_eq!(
+                view.read_with(cx, |this, _| this.panel_plan()),
+                expected,
+                "each load state keeps its own appearance"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_status_rail_reports_only_figures_the_data_supports(cx: &mut TestAppContext) {
+        // The three right-hand segments replaced the paging row. Each of them is
+        // absent rather than placeholder when the workbench cannot say more (§12.2).
+        let (view, _tmp) = workbench(cx);
+        assert_eq!(
+            view.read_with(cx, |this, _| {
+                (
+                    this.line_readout(),
+                    this.hit_readout(),
+                    this.active_format(),
+                )
+            }),
+            (None, None, None),
+            "an empty workbench has no line range, no hits and no language"
+        );
+
+        view.update(cx, |this, app| {
+            this.tab_content
+                .insert("artifact".into(), ViewState::Ready(source_view(400)));
+            this.artifacts = ViewState::Ready(vec![artifact_with_format("artifact", "Java")]);
+            this.state.open_tab("artifact", "Generated.java");
+            this.adopt_source("artifact");
+            this.search_hits = vec![7, 21];
+            this.search_pos = 1;
+            // The list reports where it is scrolled to; the rail follows it.
+            this.pending_scroll = Some(0);
+            let _ = app;
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| {
+                (
+                    this.line_readout(),
+                    this.hit_readout(),
+                    this.active_format(),
+                )
+            }),
+            (
+                Some(format!("行 1–{SOURCE_PAGE_ROWS} / 400")),
+                Some("2 / 2 命中".to_owned()),
+                Some("Java".to_owned()),
+            ),
+            "the page range, the hit position and the format the Artifact Service reports"
+        );
+
+        // A blank format is not a language, so the segment disappears.
+        view.update(cx, |this, _| {
+            this.artifacts = ViewState::Ready(vec![artifact_with_format("artifact", "  ")]);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.active_format()),
+            None,
+            "an unnamed format is left off the rail rather than rendered blank"
         );
     }
 

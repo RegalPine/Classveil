@@ -194,12 +194,12 @@ impl BottomTab {
         BottomTab::Recovery,
     ];
 
-    /// The tab label, verbatim from the prototype.
+    /// The tab label, verbatim from the VS Code panel tab bar.
     pub fn label(self) -> &'static str {
         match self {
-            BottomTab::Diagnostics => "Diagnostics",
+            BottomTab::Diagnostics => "诊断",
             BottomTab::SourceMap => "Source Map",
-            BottomTab::Recovery => "Recovery Details",
+            BottomTab::Recovery => "恢复详情",
         }
     }
 }
@@ -282,15 +282,15 @@ pub struct SourceTab {
 /// UI theme preference (M6-WF-01, TECH-013 §14.1). Persistence of the choice
 /// is a registered M7 follow-up; within a session it applies immediately.
 ///
-/// Light is the default: the prototype is explicitly a *light-first*
-/// engineering workbench (`#FBF9F6` ivory surfaces), and Settings still offers
-/// the dark variant.
+/// Dark is the default, because the product targets Visual Studio Code and its
+/// workbench opens in Default Dark+ on a machine with no theme preference set.
+/// Light+ is kept as the alternate variant; no UI switch is offered for it yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
-    /// Ivory Precision light visuals (default).
-    #[default]
+    /// The VS Code Default Light+ variant.
     Light,
-    /// The design system's dark variant.
+    /// The VS Code Default Dark+ variant (default).
+    #[default]
     Dark,
 }
 
@@ -563,10 +563,13 @@ pub struct DesktopState {
     pub task_filter: TaskFilter,
     /// Expanded bottom panel tab of the Source Viewer; `None` means collapsed.
     pub bottom_tab: Option<BottomTab>,
-    /// Whether the right Inspector column is shown (prototype `属性检查器`).
-    pub inspector_open: bool,
-    /// Whether the Source Tree column is shown.
-    pub tree_open: bool,
+    /// Whether the explorer sidebar column is shown (VS Code `workbench.action
+    /// .toggleSidebar`, driven by the activity rail's explorer icon).
+    pub sidebar_open: bool,
+    /// Whether the editor's find overlay is raised (VS Code `actions.find`).
+    /// ⌘F opens and focuses it, the overlay's own cross closes it; the query text
+    /// is kept either way, so hiding the layer never loses a search.
+    pub find_open: bool,
     /// Selected Inputs row (manifest table).
     pub selected_input: Option<String>,
     /// Selected Artifacts row.
@@ -599,8 +602,8 @@ impl Default for DesktopState {
             project_form_open: false,
             task_filter: TaskFilter::default(),
             bottom_tab: None,
-            inspector_open: true,
-            tree_open: true,
+            sidebar_open: true,
+            find_open: false,
             selected_input: None,
             selected_artifact: None,
             selected_diagnostic: None,
@@ -629,6 +632,19 @@ impl DesktopState {
         let opened = self.bottom_tab != Some(tab);
         self.bottom_tab = opened.then_some(tab);
         self.bottom_tab
+    }
+
+    /// Shows or hides the explorer column, returning the state after the press.
+    /// Pure, so the rail's toggle is unit-testable without a window.
+    pub fn toggle_sidebar(&mut self) -> bool {
+        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_open
+    }
+
+    /// Raises or puts away the find overlay, returning the state after the press.
+    pub fn toggle_find(&mut self) -> bool {
+        self.find_open = !self.find_open;
+        self.find_open
     }
 
     /// Navigates to a page (§4.2). Returns the newly active page.
@@ -962,15 +978,34 @@ mod tests {
     }
 
     #[test]
-    fn the_workbench_starts_light_as_the_prototype_does() {
-        assert_eq!(Theme::default(), Theme::Light);
-        assert_eq!(DesktopState::default().theme, Theme::Light);
-        // Both panels the prototype shows by default are open; the bottom
-        // panel only exists once a tab is pressed.
+    fn the_workbench_starts_dark_as_vs_code_does() {
+        assert_eq!(Theme::default(), Theme::Dark);
+        assert_eq!(DesktopState::default().theme, Theme::Dark);
+        // The explorer column is open from the first frame — VS Code ships with
+        // the sidebar showing — and the bottom panel only exists once a tab is
+        // pressed.
         let state = DesktopState::default();
-        assert!(state.inspector_open);
-        assert!(state.tree_open);
+        assert!(state.sidebar_open);
         assert_eq!(state.bottom_tab, None);
+    }
+
+    #[test]
+    fn the_sidebar_toggle_reports_the_state_it_left() {
+        let mut state = DesktopState::default();
+        assert!(!state.toggle_sidebar());
+        assert!(state.toggle_sidebar());
+        assert!(!state.toggle_sidebar());
+        assert!(!state.sidebar_open, "the last press closed the column");
+    }
+
+    #[test]
+    fn the_find_overlay_starts_away_and_returns_the_state_it_left() {
+        // ⌘F raises it, the cross puts it away: the flag is the only thing that
+        // decides whether the editor column paints the layer (§12.2).
+        let mut state = DesktopState::default();
+        assert!(!state.find_open, "VS Code opens with no find layer");
+        assert!(state.toggle_find());
+        assert!(!state.toggle_find());
     }
 
     #[test]
