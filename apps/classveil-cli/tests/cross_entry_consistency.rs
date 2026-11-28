@@ -8,24 +8,28 @@
 //! a single product:
 //!
 //! * §15.2 — the same business case driven through the in-process Application
-//!   Services harness (the exact path the Desktop uses) and through the shipped
-//!   CLI binary (the exact path the Agent Skill uses) yields *identical*
-//!   persisted business semantics: same task status, same class aggregation,
-//!   and the same Source Artifact (verified by content hash).
+//!   Services harness (the exact path the Desktop uses, with its persisted task)
+//!   and through the shipped CLI binary (the exact path the Agent Skill uses,
+//!   which persists nothing) yields *identical* business semantics: same terminal
+//!   run status, same class aggregation, and the same recovered Java text —
+//!   proven by hashing the file the CLI exported against the content hash of the
+//!   artifact the Services path published.
 //! * §15.3 — no entry re-implements business logic: the frozen dependency
 //!   matrix keeps CLI/Desktop off the engine, the SQLite driver and the
 //!   platform layer, and the Skill only drives the CLI, never the database.
 //! * §16.2/§16.3 — an accepted task is never silently lost across a restart:
 //!   a task left `Running` by an unclean shutdown is reconciled to a definite,
 //!   inspectable terminal state and is never fabricated as `Completed`.
-//! * M6-WF-07 / JRX-PLAN-001 §10.4 — the three product forms agree on the
-//!   *stream* as well as the final state: the JSONL events the CLI publishes are
-//!   the Services record of the same run (CE-005), and every `Executable:` /
-//!   `Arguments:` block in the seven Skill workflow documents runs against the
-//!   real binary and reproduces that same business outcome (CE-006).
+//! * M6-WF-07 / JRX-PLAN-001 §10.4 — the two entry forms agree on the *stream*
+//!   as well as the final state: the JSONL events the CLI publishes carry the
+//!   same terminal status and the same findings the Services record holds for
+//!   that run (CE-005), and every `Executable:` / `Arguments:` block in the
+//!   seven Skill workflow documents runs against the real binary and reproduces
+//!   that same business outcome (CE-006).
 //!
 //! Nothing is mocked for the product path: real SQLite, real artifact storage,
-//! real task/pipeline runtimes and the real Core Engine.
+//! real task/pipeline runtimes and the real Core Engine. The CLI side is driven
+//! as a child process, exactly as an Agent would drive it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -91,12 +95,34 @@ fn result_status_of_task(status: &str) -> &str {
 /// across homes, but the *semantics* they point at must be identical.
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
-    task_status: String,
+    /// The terminal status word of the run (`Completed`, `Partial`, …).
+    run_status: String,
     class_count: u64,
     successful_class_count: u64,
     partial_class_count: u64,
     failed_class_count: u64,
-    /// SHA-256 of the published Java source, hex, or `None` if unpublished.
+    /// SHA-256 of the Java source the entry delivered, hex, or `None` when the
+    /// entry produced no file (the one-shot CLI only writes sources with `-o`).
+    source_sha256: Option<String>,
+}
+
+/// The authoritative Services view of one finished task: the append-only
+/// lifecycle history, the stored task state and the persisted findings. Read
+/// through the same services and repositories the Desktop uses, so it is the
+/// product's own record rather than a test-side reconstruction.
+struct ServicesRecord {
+    /// Lifecycle event kinds in sequence order.
+    lifecycle: Vec<String>,
+    /// The stored task's terminal status.
+    status: String,
+    /// The persisted result's status, on the result vocabulary (§3.5).
+    result_status: String,
+    /// Stored progress counts, as the runtime left them.
+    completed: Option<u64>,
+    total: Option<u64>,
+    /// Persisted findings as `(code, severity)`.
+    findings: Vec<(String, String)>,
+    /// SHA-256 of the published SourceCode artifact, if one was published.
     source_sha256: Option<String>,
 }
 
@@ -104,9 +130,9 @@ struct Outcome {
 
 /// Runs the whole "decompile one class" business case through the in-process
 /// Application Services stack (the identical path the Desktop drives). Returns
-/// the normalized outcome. Polls the shared Task Service exactly as the CLI's
-/// own decompile handler does, so both entries exercise the same runtime.
-fn harness_decompile(home: &Path, class: &Path) -> Outcome {
+/// the normalized outcome together with the record the runtime itself kept, so
+/// a caller can compare either half against another entry.
+fn harness_run(home: &Path, class: &Path) -> (Outcome, ServicesRecord) {
     let context = ApplicationBootstrap::build(BootstrapOptions::for_test(home.to_path_buf()))
         .expect("bootstrap must reach Ready");
     let services = &context.services;
@@ -160,7 +186,7 @@ fn harness_decompile(home: &Path, class: &Path) -> Outcome {
     let source_sha256 = published_source_hash(services, &task_id);
 
     let outcome = Outcome {
-        task_status: format!("{:?}", final_task.status),
+        run_status: format!("{:?}", final_task.status),
         class_count: result.class_count,
         successful_class_count: result.successful_class_count,
         partial_class_count: result.partial_class_count,
@@ -168,10 +194,51 @@ fn harness_decompile(home: &Path, class: &Path) -> Outcome {
         source_sha256,
     };
 
+    let history = SqliteTaskEventRepository::new(Arc::clone(&context.database))
+        .list(&task_id)
+        .expect("task history");
+    // The sequence must be dense and monotonic, or "append-only history" is a
+    // claim the storage does not keep (§17.4).
+    let expected: Vec<u64> = (1..=history.len() as u64).collect();
+    let actual: Vec<u64> = history.iter().map(|e| e.sequence).collect();
+    assert_eq!(
+        actual, expected,
+        "task history sequences are dense and ordered"
+    );
+    let page = services
+        .diagnostics_application
+        .query(DiagnosticQuery {
+            filter: DiagnosticFilter {
+                task_id: Some(task_id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("diagnostics query");
+    let mut findings: Vec<(String, String)> = page
+        .items
+        .iter()
+        .map(|d| (d.code.as_str().to_string(), format!("{:?}", d.severity)))
+        .collect();
+    findings.sort();
+
+    let record = ServicesRecord {
+        lifecycle: history
+            .iter()
+            .map(|e| format!("{:?}", e.event_type))
+            .collect(),
+        status: format!("{:?}", final_task.status),
+        result_status: format!("{:?}", result.status),
+        completed: final_task.progress.completed_units,
+        total: final_task.progress.total_units,
+        findings,
+        source_sha256: outcome.source_sha256.clone(),
+    };
+
     context
         .shutdown(ShutdownPolicy::Graceful)
         .expect("graceful shutdown");
-    outcome
+    (outcome, record)
 }
 
 /// Polls the shared Task Service until the task reaches a terminal state.
@@ -246,24 +313,10 @@ fn classveil(home: &Path, args: &[&str]) -> Run {
 }
 
 /// Runs the same business case through the shipped CLI binary and returns the
-/// normalized outcome, reading the artifact hash back through `artifact list`.
+/// normalized outcome. The one-shot form delivers its sources as files, so the
+/// content the Services path keeps as an artifact is read back off disk here.
 fn cli_decompile(home: &Path, class: &Path) -> Outcome {
-    let prj = {
-        let r = classveil(
-            home,
-            &[
-                "--output",
-                "json",
-                "project",
-                "create",
-                "--name",
-                "consistency",
-            ],
-        );
-        assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-        r.data()["id"].as_str().expect("project id").to_string()
-    };
-
+    let dest = home.join("src");
     let r = classveil(
         home,
         &[
@@ -272,8 +325,8 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
             "decompile",
             "class",
             class.to_str().expect("utf8 path"),
-            "--project",
-            &prj,
+            "-o",
+            dest.to_str().expect("utf8 dest"),
         ],
     );
     assert!(
@@ -283,36 +336,56 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
         r.stderr
     );
     let data = r.data();
-    let task_status = data["task"]["status"]
-        .as_str()
-        .expect("task status")
-        .to_string();
-    let result = &data["result"];
-    let task_id = data["task"]["id"].as_str().expect("task id").to_string();
+    let run_status = data["status"].as_str().expect("run status").to_string();
+    let classes = &data["classes"];
 
-    // Read the published source hash back through the Artifact listing command,
-    // so the comparison uses the CLI's own authoritative artifact view.
-    let listing = classveil(
-        home,
-        &["--output", "json", "artifact", "list", "--task", &task_id],
+    // The exported file *is* the published source, so hash it with the very
+    // helper the artifact service uses for its content addressing.
+    let source_sha256 = exported_source_hash(&dest, &data);
+
+    // A decompilation must not leave a database behind — that is the whole point
+    // of the one-shot entry, and it is what makes the Desktop's stored path a
+    // genuinely different form rather than a duplicate.
+    let residue = residue_of(home);
+    assert!(
+        residue.iter().all(|rel| rel.starts_with("src")),
+        "the CLI wrote {residue:?} into its data root"
     );
-    assert_eq!(listing.status, 0, "{}", listing.stdout);
-    let source_sha256 = listing.data()["items"]
-        .as_array()
-        .expect("artifact items array")
-        .iter()
-        .find(|a| a["artifact_type"] == Value::String("SourceCode".into()))
-        .and_then(|a| a["content_hash"]["value"].as_str())
-        .map(str::to_string);
 
     Outcome {
-        task_status,
-        class_count: result["class_count"].as_u64().expect("class_count"),
-        successful_class_count: result["successful_class_count"].as_u64().unwrap_or(0),
-        partial_class_count: result["partial_class_count"].as_u64().unwrap_or(0),
-        failed_class_count: result["failed_class_count"].as_u64().unwrap_or(0),
+        run_status,
+        class_count: classes["total"].as_u64().expect("classes.total"),
+        successful_class_count: classes["completed"].as_u64().unwrap_or(0),
+        partial_class_count: classes["partial"].as_u64().unwrap_or(0),
+        failed_class_count: classes["failed"].as_u64().unwrap_or(0),
         source_sha256,
     }
+}
+
+/// Every file under `dir`, recursively, as relative paths.
+fn residue_of(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(
+                    path.strip_prefix(dir)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 // --- §15.2 Cross-entry semantic equivalence --------------------------------
@@ -320,7 +393,9 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
 /// CE-001: the Application Services harness (Desktop's path) and the shipped
 /// CLI binary (the Skill's path) produce byte-identical business semantics for
 /// the same input, because they share one Application Layer. This is the
-/// central "no three implementations" proof.
+/// central "no three implementations" proof — and the two paths really are
+/// different: one persists a project, input, task, result and artifact; the
+/// other persists nothing at all and hands the same Java over as files.
 #[test]
 fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     let class = nodebug_class("Minimal");
@@ -332,33 +407,42 @@ fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     let harness_home = tempfile::tempdir().expect("harness temp");
     let cli_home = tempfile::tempdir().expect("cli temp");
 
-    let harness = harness_decompile(harness_home.path(), &class);
+    let (harness, record) = harness_run(harness_home.path(), &class);
     let cli = cli_decompile(cli_home.path(), &class);
 
     // Both must reach a definite terminal state and report the honest Partial
     // outcome for an input that cannot be fully recovered (no LocalVariableTable,
     // §11.1 / AC-021) — never an inflated Complete (§9.1, DT-010, SK-011 all
     // assert the same invariant per entry).
-    assert_eq!(harness.task_status, "Partial", "harness task status");
-    assert_eq!(cli.task_status, "Partial", "cli task status");
+    assert_eq!(harness.run_status, "Partial", "harness task status");
+    assert_eq!(cli.run_status, "Partial", "cli run status");
 
-    // The persisted aggregation is identical across entries.
+    // The aggregation is identical across entries.
     assert_eq!(harness.class_count, 1);
     assert_eq!(cli.class_count, 1);
     assert_eq!(
         harness, cli,
         "cross-entry outcomes must be identical (§15.2)"
     );
+    // The Services half is self-consistent on its own two vocabularies, which is
+    // what the deleted `result.inspect` used to be trusted to report.
+    assert_eq!(
+        record.result_status,
+        result_status_of_task(record.status.as_str()),
+        "the stored result projects the stored task status (§3.5)"
+    );
 
-    // The published Java source is the *same* artifact in both: engine output is
+    // The delivered Java is the *same* bytes in both: engine output is
     // deterministic, so the content hash must match across the two entries.
     let harness_hash = harness
         .source_sha256
         .expect("harness published a source artifact");
-    let cli_hash = cli.source_sha256.expect("cli published a source artifact");
+    let cli_hash = cli
+        .source_sha256
+        .expect("cli exported the recovered source file");
     assert_eq!(
         harness_hash, cli_hash,
-        "the Source Artifact reference must resolve to the same content across entries (§15.2)"
+        "the exported file must be the content the Source Artifact holds (§15.2)"
     );
     assert_eq!(harness_hash.len(), 64, "sha256 hex digest");
 }
@@ -566,98 +650,28 @@ fn jsonl_events(run: &Run) -> Vec<Value> {
         .collect()
 }
 
-/// The authoritative Services view of one finished task, read back out of the
-/// very data directory the CLI wrote: the append-only lifecycle history, the
-/// stored task state and the persisted findings.
-struct ServicesRecord {
-    /// Lifecycle event kinds in sequence order.
-    lifecycle: Vec<String>,
-    /// The stored task's terminal status.
-    status: String,
-    /// Stored progress counts, as the runtime left them.
-    completed: Option<u64>,
-    total: Option<u64>,
-    /// Persisted findings as `(code, severity)`.
-    findings: Vec<(String, String)>,
-}
-
-/// Reopens `home` in-process (the Desktop/Services path) and reads what the
-/// runtime actually recorded for `task_id`.
-fn services_record(home: &Path, task_id: &str) -> ServicesRecord {
-    let context = ApplicationBootstrap::build(BootstrapOptions::for_test(home.to_path_buf()))
-        .expect("the CLI data directory must reopen through the same composition root");
-    let services = &context.services;
-    let id = TaskId::from(task_id);
-
-    let history = SqliteTaskEventRepository::new(Arc::clone(&context.database))
-        .list(&id)
-        .expect("task history");
-    // The sequence must be dense and monotonic, or "append-only history" is a
-    // claim the storage does not keep (§17.4).
-    let expected: Vec<u64> = (1..=history.len() as u64).collect();
-    let actual: Vec<u64> = history.iter().map(|e| e.sequence).collect();
-    assert_eq!(
-        actual, expected,
-        "task history sequences are dense and ordered"
-    );
-
-    let task = services.task.get_task(&id).expect("stored task");
-    let page = services
-        .diagnostics_application
-        .query(DiagnosticQuery {
-            filter: DiagnosticFilter {
-                task_id: Some(id.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .expect("diagnostics query");
-    let mut findings: Vec<(String, String)> = page
-        .items
-        .iter()
-        .map(|d| (d.code.as_str().to_string(), format!("{:?}", d.severity)))
-        .collect();
-    findings.sort();
-
-    let record = ServicesRecord {
-        lifecycle: history
-            .iter()
-            .map(|e| format!("{:?}", e.event_type))
-            .collect(),
-        status: format!("{:?}", task.status),
-        completed: task.progress.completed_units,
-        total: task.progress.total_units,
-        findings,
-    };
-    context
-        .shutdown(ShutdownPolicy::Graceful)
-        .expect("graceful shutdown");
-    record
-}
-
 /// CE-005 (M6-WF-07, JRX-TECH-014 §7.4): the JSONL event sequence the CLI
-/// publishes is a faithful projection of the Services-side record of the *same*
-/// run — no invented events, nothing real omitted. CE-001 compares the final
-/// business state; this compares the *stream*, which is what an Agent consuming
-/// `--output jsonl` actually sees.
+/// publishes is a faithful projection of what the same business case produces on
+/// the Services side — no invented events, nothing real omitted. CE-001 compares
+/// the final business state; this compares the *stream*, which is what an Agent
+/// consuming `--output jsonl` actually sees.
+///
+/// The CLI persists no task row any more, so there is no shared database to read
+/// back. The Services half is an in-process run of the identical input, and what
+/// is being proven is the equivalence a stream consumer cares about: the events
+/// report the findings the engine produced and the status the run ended with.
 #[test]
-fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
+fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_case() {
     let class = nodebug_class("Minimal");
     assert!(
         class.exists(),
         "corpus java8-nodebug Minimal.class must exist"
     );
     let home = tempfile::tempdir().expect("jsonl home");
+    let services_home = tempfile::tempdir().expect("services home");
     let path = class.to_str().expect("utf8 path");
+    let dest = home.path().join("stream-out");
 
-    let project = {
-        let r = classveil(
-            home.path(),
-            &["--output", "json", "project", "create", "--name", "stream"],
-        );
-        assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-        r.data()["id"].as_str().expect("project id").to_string()
-    };
     let run = classveil(
         home.path(),
         &[
@@ -666,8 +680,8 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
             "decompile",
             "class",
             path,
-            "--project",
-            &project,
+            "-o",
+            dest.to_str().expect("utf8 dest"),
             "--timeout",
             "300",
         ],
@@ -681,7 +695,7 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
     let events = jsonl_events(&run);
     assert!(
         !events.is_empty(),
-        "a long task streams events, not an envelope"
+        "a streaming run emits events, not an envelope"
     );
 
     // --- the frozen per-type key sets (§7.4, jsonl-event.schema.json) --------
@@ -750,40 +764,33 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         Value::String("task_completed".into()),
         "the stream ends with its terminal event"
     );
-    let task_id = started[0]["task_id"].as_str().expect("task id").to_string();
+    let run_id = started[0]["task_id"].as_str().expect("run id").to_string();
     for event in events
         .iter()
         .filter(|e| e["type"] != Value::String("diagnostic".into()))
     {
         assert_eq!(
             event["task_id"].as_str(),
-            Some(task_id.as_str()),
-            "every task-scoped event names the same task"
+            Some(run_id.as_str()),
+            "every task-scoped event names the same run"
         );
     }
-    // Progress is real and never walks backwards (§7.6: no estimated counts).
-    let mut last_completed: Option<u64> = None;
-    for event in events.iter().filter(|e| e["type"] == "progress") {
-        if let Some(completed) = event["completed"].as_u64() {
-            if let Some(previous) = last_completed {
-                assert!(
-                    completed >= previous,
-                    "progress went backwards: {previous} → {completed}"
-                );
-            }
-            last_completed = Some(completed);
-            if let Some(total) = event["total"].as_u64() {
-                assert!(completed <= total, "completed exceeds the unit total");
-            }
-        }
-    }
+    // A one-shot run publishes no progress at all: the pipeline reports nothing
+    // before it finishes, so any interim count could only be invented (§7.6).
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == Value::String("progress".into())),
+        "one-shot runs must not stream a progress event: {}",
+        run.stdout
+    );
 
-    // --- the same run, as the Services layer recorded it --------------------
-    let record = services_record(home.path(), &task_id);
+    // --- the same case, as the Services runtime records it -------------------
+    let (_, record) = harness_run(services_home.path(), &class);
     assert_eq!(
         last["status"].as_str(),
         Some(record.status.as_str()),
-        "the terminal event reports the stored task status"
+        "the terminal event reports the status the services path reaches"
     );
     assert_eq!(
         record.status, "Partial",
@@ -794,9 +801,8 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         Value::Bool(true),
         "`success` mirrors the status, and a published partial result is usable"
     );
-    // The lifecycle history agrees with the stream: a run started exactly once
-    // and landed in exactly one terminal event, and no lifecycle transition the
-    // stream published was never recorded.
+    // The lifecycle history is dense: a run started exactly once and landed in
+    // exactly one terminal event, and nothing the stream published is unrecorded.
     assert_eq!(
         record
             .lifecycle
@@ -817,13 +823,6 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         "history begins with the task's creation, got {:?}",
         record.lifecycle
     );
-    assert!(
-        record
-            .lifecycle
-            .iter()
-            .any(|e| e == &expected_terminal && e != "TaskCreated"),
-        "the terminal transition is in the history exactly once at the end"
-    );
     assert_eq!(
         record
             .lifecycle
@@ -833,31 +832,17 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         1,
         "a task has one terminal lifecycle event"
     );
-
-    // The last progress the CLI published equals what the runtime stored.
-    let streamed_progress: Vec<&Value> =
-        events.iter().filter(|e| e["type"] == "progress").collect();
-    if let Some(final_progress) = streamed_progress.last() {
-        assert_eq!(
-            final_progress["completed"].as_u64(),
-            record.completed,
-            "the stream's last progress is the stored progress"
-        );
-        assert_eq!(
-            final_progress["total"].as_u64(),
-            record.total,
-            "the stream's unit total is the stored one"
-        );
-    } else {
+    // The Services side may keep real unit counts; they must at least be honest.
+    if let (Some(completed), Some(total)) = (record.completed, record.total) {
         assert!(
-            record.completed.is_none() && record.total.is_none(),
-            "a stream that published no progress must not hide real counts"
+            completed <= total,
+            "stored progress {completed}/{total} cannot exceed its total"
         );
     }
 
-    // The diagnostics the run produced are all three: persisted, counted and
-    // streamed. Before M6-WF-07 the pipeline kept only counts, so this set was
-    // empty for every real run and the `diagnostic` event could never fire.
+    // The diagnostics the run produced are both streamed and persisted: same
+    // codes, same severities, none invented and none omitted. Before M6-WF-07 the
+    // pipeline kept only counts, so this set was empty for every real run.
     assert!(
         !record.findings.is_empty(),
         "a run's engine findings must reach the diagnostics store (§15.2)"
@@ -878,19 +863,26 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_run() {
         "the streamed findings are exactly the persisted ones — no extras, none omitted"
     );
 
-    // And the same business state CE-001 compares still holds for this run.
-    let listing = classveil(
-        home.path(),
-        &["--output", "json", "artifact", "list", "--task", &task_id],
+    // And the streamed run delivered the same Java the Services run published.
+    let exported = residue_of(&dest);
+    assert_eq!(
+        exported.len(),
+        1,
+        "one class exports one unit, got {exported:?}"
     );
-    assert_eq!(listing.status, 0, "{}", listing.stdout);
+    let bytes = std::fs::read(dest.join(&exported[0])).expect("exported source");
+    assert_eq!(
+        classveil_application::artifact::sha256_hex(&bytes).value,
+        record
+            .source_sha256
+            .expect("the services path published a SourceCode artifact"),
+        "a streamed run must write the content the stored path archived"
+    );
+    // Streaming changes nothing about persistence: still no database behind it.
+    let residue = residue_of(home.path());
     assert!(
-        listing.data()["items"]
-            .as_array()
-            .expect("artifact items")
-            .iter()
-            .any(|a| a["artifact_type"] == Value::String("SourceCode".into())),
-        "the streamed run published its source artifact"
+        residue.iter().all(|rel| rel.starts_with("stream-out")),
+        "the jsonl run wrote {residue:?} into its data root"
     );
 }
 
@@ -1005,30 +997,20 @@ fn take_block(out: &mut Vec<DocCommand>, file: &str, body: &[String], program: &
     out.extend(commands);
 }
 
-/// `<class|jar|directory>` → the listed alternatives; anything else → `None`.
-fn split_alternatives(token: &str) -> Option<Vec<String>> {
-    if !token.starts_with('<') || !token.ends_with('>') {
-        return None;
-    }
-    let inner = &token[1..token.len() - 1];
-    inner
-        .contains('|')
-        .then(|| inner.split('|').map(str::to_string).collect())
-}
-
 /// Concrete values for every placeholder the workflow documents use, filled in
 /// as the documented sequence produces them. An unregistered placeholder fails
 /// the test, so the documents and the CLI cannot drift apart quietly.
 #[derive(Debug, Clone)]
 struct DocContext {
+    /// The CLI data root. `doctor` and the `config` subcommands create the store
+    /// there; every other documented command has to leave it alone.
     home: PathBuf,
+    /// Where a documented `-o <DEST_DIR>` writes, deliberately outside `home` so
+    /// an exported file can never be mistaken for persistence.
+    out: PathBuf,
     class: PathBuf,
     jar: PathBuf,
     dir: PathBuf,
-    project: String,
-    task: String,
-    artifact: String,
-    diagnostic: String,
 }
 
 impl DocContext {
@@ -1050,25 +1032,14 @@ impl DocContext {
     /// Maps a documented placeholder onto its concrete value for this run.
     fn resolve(&self, token: &str, built: &[String], seq: usize) -> String {
         match token {
-            "<NAME>" => "skill-doc".to_string(),
-            "<PROJECT_ID>" | "<ID>" => self.project.clone(),
-            "<TASK_ID>" => self.task.clone(),
-            "<ARTIFACT_ID>" => self.artifact.clone(),
-            "<DIAGNOSTIC_ID>" => self.diagnostic.clone(),
             "<PATH.jar>" => self.jar.to_string_lossy().into_owned(),
             "<PATH-dir>" => self.dir.to_string_lossy().into_owned(),
             "<PATH>" => self.path_for(built).to_string_lossy().into_owned(),
-            "<DEST_PATH>" => self
-                .home
-                .join(format!("export-{seq}.out"))
-                .to_string_lossy()
-                .into_owned(),
             "<DEST_DIR>" | "<DIR>" => self
-                .home
+                .out
                 .join(format!("drop-{seq}"))
                 .to_string_lossy()
                 .into_owned(),
-            "<SECONDS>" => "120".to_string(),
             other if other.starts_with('<') && other.ends_with('>') => {
                 panic!("documented placeholder `{other}` is not registered in CE-006")
             }
@@ -1076,43 +1047,14 @@ impl DocContext {
         }
     }
 
-    /// Expands one documented block into runnable argv lists; `<a|b|c>`
-    /// alternatives fan out into one command each.
-    fn expand(&self, cmd: &DocCommand, seq: usize) -> Vec<Vec<String>> {
-        let alternatives = cmd.args.iter().find_map(|token| split_alternatives(token));
-        let choices = alternatives.unwrap_or_else(|| vec![String::new()]);
-        choices
-            .into_iter()
-            .map(|choice| {
-                let mut argv: Vec<String> = Vec::with_capacity(cmd.args.len());
-                for token in &cmd.args {
-                    if split_alternatives(token).is_some() {
-                        argv.push(choice.clone());
-                    } else {
-                        argv.push(self.resolve(token, &argv, seq));
-                    }
-                }
-                argv
-            })
-            .collect()
-    }
-
-    /// Expands one documented block, pinned to one alternative of an `<a|b|c>`
-    /// placeholder. Used where each run needs its own destination directory.
-    fn expand_variant(&self, cmd: &DocCommand, seq: usize, variant: usize) -> Vec<String> {
-        let options = cmd
-            .args
-            .iter()
-            .find_map(|token| split_alternatives(token))
-            .unwrap_or_default();
-        let choice = options.get(variant).cloned().unwrap_or_default();
+    /// Expands one documented block into the argv it actually runs. Every block
+    /// the seven workflows carry is a single concrete command — the one-shot
+    /// surface removed the `<class|jar|directory>` alternation — so there is
+    /// nothing left to fan out, and a leftover placeholder is a hard failure.
+    fn argv_for(&self, cmd: &DocCommand, seq: usize) -> Vec<String> {
         let mut argv = Vec::with_capacity(cmd.args.len());
         for token in &cmd.args {
-            if split_alternatives(token).is_some() {
-                argv.push(choice.clone());
-            } else {
-                argv.push(self.resolve(token, &argv, seq));
-            }
+            argv.push(self.resolve(token, &argv, seq));
         }
         argv
     }
@@ -1121,19 +1063,13 @@ impl DocContext {
     /// returns its envelope. Parsing failures (exit 2) fail the call site.
     fn run_documented(&self, commands: &[DocCommand], head: &[&str], seq: usize) -> Run {
         let cmd = find_block(commands, head);
-        let expanded = self.expand(cmd, seq);
-        assert_eq!(
-            expanded.len(),
-            1,
-            "{}: expected exactly one command",
-            cmd.file
-        );
-        let run = classveil_args(&self.home, &expanded[0]);
+        let argv = self.argv_for(cmd, seq);
+        let run = classveil_args(&self.home, &argv);
         assert_ne!(
             run.status,
             2,
             "the documented argv {} was rejected by the CLI: {}",
-            expanded[0].join(" "),
+            argv.join(" "),
             run.stderr
         );
         run
@@ -1158,16 +1094,16 @@ fn classveil_args(home: &Path, args: &[String]) -> Run {
 /// Builds the documented archive fixtures: one jar and one directory holding the
 /// same two corpus classes, which `decompile-archive.md` treats as equivalent
 /// input shapes.
-fn archive_fixtures(home: &Path) -> (PathBuf, PathBuf) {
+fn archive_fixtures(root: &Path) -> (PathBuf, PathBuf) {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    let jar = home.join("two.jar");
+    let jar = root.join("two.jar");
     let file = std::fs::File::create(&jar).expect("create jar");
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let dir = home.join("classes");
+    let dir = root.join("classes");
     std::fs::create_dir_all(&dir).expect("create class dir");
     for name in ["Constants", "Minimal"] {
         let bytes = std::fs::read(corpus_class(name)).expect("read corpus class");
@@ -1181,42 +1117,52 @@ fn archive_fixtures(home: &Path) -> (PathBuf, PathBuf) {
     (jar, dir)
 }
 
-/// Reads the normalized business outcome through the exact envelope fields the
-/// workflow documents name: `data.task.id`, `data.task.status`, `data.result.*`,
-/// and the source hash via the documented `artifact list` command.
-fn doc_outcome(home: &Path, run: &Run) -> (Outcome, String) {
+/// The path a unit's file lands at inside an export directory: the package the
+/// recovered file declares for itself, turned into directories, then its name —
+/// the layout `export-artifacts.md` §4 promises and `source_export` writes.
+fn unit_relative_path(unit: &Value) -> Option<PathBuf> {
+    let file = unit["file"].as_str()?;
+    let mut path = PathBuf::new();
+    for segment in unit["package"].as_str().unwrap_or_default().split('.') {
+        if !segment.is_empty() {
+            path.push(segment);
+        }
+    }
+    path.push(file);
+    Some(path)
+}
+
+/// SHA-256 of the first exported source, read back off disk with the same helper
+/// the artifact service uses for content addressing. `None` when the run exported
+/// nothing, which is what a one-shot run without `-o` does.
+fn exported_source_hash(dest: &Path, data: &Value) -> Option<String> {
+    let unit = data["units"].as_array()?.first()?;
+    let bytes = std::fs::read(dest.join(unit_relative_path(unit)?)).ok()?;
+    Some(classveil_application::artifact::sha256_hex(&bytes).value)
+}
+
+/// Reads the normalized business outcome through the exact one-shot envelope
+/// fields the workflow documents name: `data.status`, the
+/// `data.classes { total, completed, partial, failed }` roll-up, and — only when
+/// the documented command carried `-o` — the content of the file it wrote.
+fn doc_outcome(run: &Run) -> Outcome {
     let data = run.data();
-    let task_id = data["task"]["id"]
+    let classes = &data["classes"];
+    let source_sha256 = data["exported_dir"]
         .as_str()
-        .expect("decompile-class.md §4 names data.task.id as the join key")
-        .to_string();
-    let result = &data["result"];
-    let listing = classveil(
-        home,
-        &["--output", "json", "artifact", "list", "--task", &task_id],
-    );
-    assert_eq!(listing.status, 0, "{}", listing.stdout);
-    let source_sha256 = listing.data()["items"]
-        .as_array()
-        .expect("artifact items")
-        .iter()
-        .find(|a| a["artifact_type"] == Value::String("SourceCode".into()))
-        .and_then(|a| a["content_hash"]["value"].as_str())
-        .map(str::to_string);
-    (
-        Outcome {
-            task_status: data["task"]["status"]
-                .as_str()
-                .expect("data.task.status")
-                .to_string(),
-            class_count: result["class_count"].as_u64().expect("class_count"),
-            successful_class_count: result["successful_class_count"].as_u64().unwrap_or(0),
-            partial_class_count: result["partial_class_count"].as_u64().unwrap_or(0),
-            failed_class_count: result["failed_class_count"].as_u64().unwrap_or(0),
-            source_sha256,
-        },
-        task_id,
-    )
+        .map(PathBuf::from)
+        .and_then(|dest| exported_source_hash(&dest, &data));
+    Outcome {
+        run_status: data["status"]
+            .as_str()
+            .expect("decompile-class.md §3 names data.status")
+            .to_string(),
+        class_count: classes["total"].as_u64().expect("data.classes.total"),
+        successful_class_count: classes["completed"].as_u64().unwrap_or(0),
+        partial_class_count: classes["partial"].as_u64().unwrap_or(0),
+        failed_class_count: classes["failed"].as_u64().unwrap_or(0),
+        source_sha256,
+    }
 }
 
 /// CE-006 (M6-WF-07, JRX-PLAN-001 §10.4 criteria 3 and 5): an Agent that only
@@ -1230,7 +1176,7 @@ fn doc_outcome(home: &Path, run: &Run) -> (Outcome, String) {
 fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     let commands = documented_commands();
     assert!(
-        commands.len() >= 15,
+        commands.len() >= 11,
         "the workflows document {n} executable blocks",
         n = commands.len()
     );
@@ -1251,6 +1197,23 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
             "{}: an `Arguments:` line with no arguments",
             cmd.file
         );
+        // The removed surface must not survive anywhere in a documented command,
+        // not even as a token an Agent would obediently type.
+        assert!(
+            !cmd.args.iter().any(|token| [
+                "project",
+                "task",
+                "result",
+                "artifact",
+                "diagnostic",
+                "init",
+                "report"
+            ]
+            .contains(&token.as_str())),
+            "{}: documents the removed command `{}`",
+            cmd.file,
+            cmd.args.join(" ")
+        );
     }
 
     let class = nodebug_class("Minimal");
@@ -1259,34 +1222,43 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
         "corpus java8-nodebug Minimal.class must exist"
     );
     let home = tempfile::tempdir().expect("skill doc home");
-    let (jar, dir) = archive_fixtures(home.path());
-    let mut ctx = DocContext {
+    let out = tempfile::tempdir().expect("skill doc exports");
+    let fixtures = tempfile::tempdir().expect("skill doc fixtures");
+    let (jar, dir) = archive_fixtures(fixtures.path());
+    let ctx = DocContext {
         home: home.path().to_path_buf(),
+        out: out.path().to_path_buf(),
         class: class.clone(),
-        jar,
-        dir,
-        project: String::new(),
-        task: String::new(),
-        artifact: String::new(),
-        diagnostic: String::new(),
+        jar: jar.clone(),
+        dir: dir.clone(),
     };
 
     // 1. environment-check.md — every field it tells the reader to inspect.
     let version = ctx.run_documented(&commands, &["version"], 1);
     assert_eq!(version.status, 0, "{}", version.stderr);
-    for key in ["product_version", "target", "rustc_version", "git_commit"] {
+    for key in [
+        "product_version",
+        "component",
+        "build_identifier",
+        "target",
+        "rustc_version",
+        "git_commit",
+        "channel",
+    ] {
         assert!(
             version.data().get(key).is_some(),
             "`version` does not report the documented `data.{key}`"
         );
     }
-    let init = ctx.run_documented(&commands, &["init"], 2);
-    assert_eq!(init.data()["initialized"], Value::Bool(true));
-    // `data.schema_version` is the storage migration level (the envelope's own
-    // `schema_version` is the contract version), so it must be a number.
-    assert!(init.data()["schema_version"].is_number());
-    assert!(init.data()["paths"].is_object());
-    let doctor = ctx.run_documented(&commands, &["doctor"], 3);
+    // §2 states there is no `classveil init` any more: `doctor` performs the
+    // first-run setup on demand, so nothing may document the removed command.
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| cmd.args.first().map(String::as_str) == Some("init")),
+        "a workflow still documents the removed `init` command"
+    );
+    let doctor = ctx.run_documented(&commands, &["doctor"], 2);
     assert_eq!(
         doctor.data()["healthy"],
         Value::Bool(true),
@@ -1295,249 +1267,272 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     for key in ["os", "architecture", "target"] {
         assert!(doctor.data()["platform"][key].is_string());
     }
+    // `data.schema_version` is the storage migration level (an integer) and the
+    // envelope's own `schema_version` is the contract version (a string); §2 warns
+    // against reading one as the other.
     assert!(doctor.data()["schema_version"].is_number());
-    let cfg = ctx.run_documented(&commands, &["config", "validate"], 4);
+    assert!(doctor.json()["schema_version"].is_string());
+    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+        assert!(
+            doctor.data()["paths"][key].is_string(),
+            "`doctor` omits the documented `data.paths.{key}`"
+        );
+    }
+    let cfg = ctx.run_documented(&commands, &["config", "validate"], 3);
     assert_eq!(cfg.data()["valid"], Value::Bool(true));
-    let paths = ctx.run_documented(&commands, &["config", "path"], 5);
-    assert!(paths.data()["data_root"].is_string());
+    let paths = ctx.run_documented(&commands, &["config", "path"], 4);
+    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+        assert!(
+            paths.data()[key].is_string(),
+            "`config path` omits the documented `data.{key}`"
+        );
+    }
+    // Booting the application is what creates the store, and these environment
+    // commands are the only documented ones allowed to.
+    assert!(
+        residue_of(home.path())
+            .iter()
+            .any(|rel| rel.ends_with(".sqlite")),
+        "the environment workflow did not create the data root it reports: {:?}",
+        residue_of(home.path())
+    );
 
-    // 2. inspect-input.md — the document says to save `data.id`.
-    let project = ctx.run_documented(&commands, &["project", "create"], 6);
-    assert_eq!(project.status, 0, "{}", project.stderr);
-    ctx.project = project.data()["id"]
-        .as_str()
-        .expect("inspect-input.md §1 names data.id as the project id")
-        .to_string();
-    let inspected = ctx.run_documented(&commands, &["input", "inspect"], 7);
+    // 2. inspect-input.md — §2 lists the envelope fields, and they are the only
+    //    ones an Agent is told to read.
+    let inspected = ctx.run_documented(&commands, &["inspect"], 5);
     assert_eq!(inspected.status, 0, "{}", inspected.stderr);
+    let input = inspected.data();
     assert_eq!(
-        inspected.data()["input"]["status"],
-        Value::String("Ready".into()),
-        "decompile-class.md only proceeds when the input is Ready"
+        input["input"],
+        Value::String(class.to_string_lossy().into_owned()),
+        "`data.input` is the path exactly as it was given"
     );
+    for key in [
+        "total_entries",
+        "class_entries",
+        "rejected_entries",
+        "listed",
+    ] {
+        assert!(
+            input[key].is_u64(),
+            "`inspect` omits the documented whole-input count `{key}`"
+        );
+    }
     assert_eq!(
-        inspected.data()["input"]["source_kind"],
-        Value::String("ClassFile".into())
+        input["source_hash"]["algorithm"],
+        Value::String("Sha256".into()),
+        "§2 names source_hash {{ algorithm, value }} for a single input"
     );
+    let entry = &input["entries"].as_array().expect("entries")[0];
+    for key in ["binary_name", "size", "status", "locator"] {
+        assert!(
+            entry.get(key).is_some(),
+            "`entries[]` omits the documented `{key}`"
+        );
+    }
+    assert_eq!(entry["status"], Value::String("Accepted".into()));
+    assert_eq!(
+        entry["locator"].as_object().expect("locator").len(),
+        1,
+        "a locator names exactly one origin"
+    );
+    assert!(entry["locator"].get("StandaloneFile").is_some());
+    assert!(
+        input["listed"].as_u64().unwrap() <= input["total_entries"].as_u64().unwrap(),
+        "the bounded list cannot show more entries than the input holds (§2)"
+    );
+    assert!(input["warnings"].is_array());
 
-    // 3. decompile-class.md — the documented argv, flags and all.
-    let decompile = ctx.run_documented(&commands, &["decompile", "class"], 8);
+    // 3. decompile-class.md — the documented argv, continuation lines and all.
+    let decompile =
+        ctx.run_documented(&commands, &["decompile", "class", "<PATH>", "--timeout"], 6);
     assert!(
         decompile.status == 0 || decompile.status == 9,
         "documented decompile exited {}: {}",
         decompile.status,
         decompile.stderr
     );
-    let (doc, task_id) = doc_outcome(home.path(), &decompile);
-    ctx.task = task_id;
-
-    // 4. analyze-results.md — status/summary/class_results are the contract.
-    let result = ctx.run_documented(&commands, &["result", "inspect"], 9);
-    assert_eq!(result.status, 0, "{}", result.stderr);
-    let data = result.data();
-    assert_eq!(
-        data["status"].as_str(),
-        Some(result_status_of_task(doc.task_status.as_str())),
-        "the result status is the recovery truth the envelope reported"
-    );
+    let mut doc = doc_outcome(&decompile);
+    let payload = decompile.data();
+    assert_eq!(payload["kind"], Value::String("class".into()));
     assert!(
-        data["summary"].is_object(),
-        "`data.summary` must carry the counts"
-    );
-    let first_class = &data["class_results"].as_array().expect("class_results")[0];
-    for key in [
-        "class_name",
-        "status",
-        "method_summary",
-        "diagnostics",
-        "quality",
-        "artifacts",
-    ] {
-        assert!(
-            first_class.get(key).is_some(),
-            "`class_results[]` omits the documented `{key}`"
-        );
-    }
-    assert_eq!(first_class["class_name"], Value::String("Minimal".into()));
-
-    // 5. inspect-diagnostics.md — count, filtered list, then one finding.
-    let count = ctx.run_documented(&commands, &["diagnostic", "count"], 10);
-    let counts = count.data();
-    for key in ["total", "fatal", "error", "warning", "info", "trace"] {
-        assert!(
-            counts[key].is_u64(),
-            "`diagnostic count` does not report the documented `{key}`"
-        );
-    }
-    assert!(
-        counts["total"].as_u64().unwrap_or(0) > 0,
-        "a Partial run must have something to cite (§step 1)"
-    );
-    let filtered = ctx.run_documented(&commands, &["diagnostic", "list"], 11);
-    assert_eq!(
-        filtered.data()["total"].as_u64(),
-        counts["warning"]
-            .as_u64()
-            .map(|w| w + counts["error"].as_u64().unwrap_or(0)),
-        "the documented warning/error page must agree with the reported counts"
-    );
-    // Step 3 needs a `<DIAGNOSTIC_ID>`. For this input every finding is Info, so
-    // the documented warning/error view is legitimately empty; the id is
-    // therefore threaded from the *same* documented list command with its filter
-    // widened — never dropped, which the documents forbid.
-    let all = classveil(
-        home.path(),
-        &[
-            "--output",
-            "json",
-            "diagnostic",
-            "list",
-            "--task",
-            &ctx.task,
-            "--severity",
-            "trace,info,warning,error,fatal",
-            "--limit",
-            "50",
-        ],
-    );
-    assert_eq!(all.status, 0, "{}", all.stderr);
-    ctx.diagnostic = all.data()["items"][0]["id"]
-        .as_str()
-        .expect("a diagnostic id")
-        .to_string();
-    let shown = ctx.run_documented(&commands, &["diagnostic", "show"], 12);
-    assert_eq!(shown.status, 0, "{}", shown.stderr);
-    for key in [
-        "category", "title", "message", "context", "location", "evidence",
-    ] {
-        assert!(
-            shown.data().get(key).is_some(),
-            "`diagnostic show` omits the documented `{key}`"
-        );
-    }
-    for key in ["bytecode_offset", "source_span", "line"] {
-        assert!(
-            shown.data()["location"].get(key).is_some(),
-            "`location` omits the documented `{key}`"
-        );
-    }
-    assert_eq!(shown.data()["id"], Value::String(ctx.diagnostic.clone()));
-
-    // 6. export-artifacts.md — list, verify, export, and the drop-directory form.
-    let artifacts = ctx.run_documented(&commands, &["artifact", "list"], 13);
-    let payload = artifacts.data();
-    let items = payload["items"].as_array().expect("artifact items");
-    let source = items
-        .iter()
-        .find(|a| {
-            a["artifact_type"] == Value::String("SourceCode".into())
-                && a["status"] == Value::String("Available".into())
-        })
-        .expect("only Available artifacts may be exported (§step 3)");
-    ctx.artifact = source["id"].as_str().expect("artifact id").to_string();
-    let verified = ctx.run_documented(&commands, &["artifact", "verify"], 14);
-    assert_eq!(verified.data()["status"], Value::String("Valid".into()));
-    assert_eq!(
-        verified.data()["observed_hash"]["value"],
-        source["content_hash"]["value"],
-        "verify must re-observe the hash the listing reported"
-    );
-    let exported = ctx.run_documented(&commands, &["artifact", "export"], 15);
-    let written = PathBuf::from(
-        exported.data()["output"]
+        payload["run_id"]
             .as_str()
-            .expect("documented data.output"),
+            .unwrap_or_default()
+            .starts_with("run-"),
+        "§3 names data.run_id as this run's identifier"
     );
-    let bytes = std::fs::read(&written).expect("the documented export must write the file");
-    assert_eq!(
-        bytes.len() as u64,
-        exported.data()["bytes"].as_u64().unwrap()
-    );
-    assert_eq!(
-        classveil_application::artifact::sha256_hex(&bytes).value,
-        source["content_hash"]["value"]
-            .as_str()
-            .expect("content hash"),
-        "the exported bytes must be the artifact the CLI hashed"
-    );
-    let diag_report = ctx.run_documented(&commands, &["diagnostic", "export"], 16);
-    assert!(
-        diag_report.data()["artifact"]["artifact_type"] == Value::String("DiagnosticReport".into()),
-        "inspect-diagnostics.md cites the returned artifact"
-    );
-    // The whole-source drop, in each documented input shape.
-    let drop = find_block(&commands, &["decompile", "<class|jar|directory>"]);
-    let expanded = ctx.expand(drop, 17);
-    assert_eq!(expanded.len(), 3, "the block documents three input shapes");
-    for index in 0..expanded.len() {
-        // A distinct `--output-dir` per shape, so "files written" is attributable.
-        let argv = ctx.expand_variant(drop, 170 + index, index);
-        let run = classveil_args(home.path(), &argv);
-        assert_ne!(
-            run.status,
-            2,
-            "documented argv `{}` rejected",
-            argv.join(" ")
-        );
-        assert!(
-            run.status == 0 || run.status == 9,
-            "documented drop argv `{}` exited {}: {}",
-            argv.join(" "),
-            run.status,
-            run.stderr
-        );
-        let data = run.data();
-        let dest = PathBuf::from(data["exported_dir"].as_str().expect("data.exported_dir"));
-        let on_disk = std::fs::read_dir(&dest)
-            .expect("the documented output dir must exist")
-            .flatten()
-            .count();
+    for key in ["exported_dir", "exported_count", "export_skipped"] {
         assert_eq!(
-            data["exported_count"].as_u64(),
-            Some(on_disk as u64),
-            "`data.exported_count` must be the number of files actually written"
+            payload[key],
+            Value::Null,
+            "`{key}` is null unless --output-dir was given (§3)"
         );
-        assert!(on_disk > 0, "shape {} exported nothing", argv[1]);
     }
+    assert_eq!(
+        doc.run_status, "Partial",
+        "an input with no LocalVariableTable stays Partial (§11.1)"
+    );
+
+    // 4. analyze-results.md — the profile's roll-up is the same business truth the
+    //    decompile of the same input reported, or the two documents disagree.
+    let analyzed = ctx.run_documented(&commands, &["analyze", "class"], 7);
+    assert!(
+        analyzed.status == 0 || analyzed.status == 9,
+        "documented analyze exited {}: {}",
+        analyzed.status,
+        analyzed.stderr
+    );
+    let data = analyzed.data();
+    assert!(data["status"].is_string(), "§2 says to quote data.status");
+    for key in ["total", "completed", "partial", "failed"] {
+        assert!(
+            data["classes"][key].is_u64(),
+            "`data.classes` omits the documented `{key}`"
+        );
+    }
+    let unit = &data["units"].as_array().expect("standard generates source")[0];
+    for key in ["file", "package", "status", "lines"] {
+        assert!(
+            unit.get(key).is_some(),
+            "`units[]` omits the documented `{key}`"
+        );
+    }
+    assert_eq!(
+        data["exported_dir"],
+        Value::Null,
+        "analyze-results.md §1: `analyze` reports, it does not deliver files"
+    );
+    assert_eq!(
+        doc_outcome(&analyzed),
+        doc,
+        "the documented `analyze` and `decompile` of one input report one truth (§15.2)"
+    );
+
+    // 5. inspect-diagnostics.md — the findings travel inside the run's envelope,
+    //    completely, because a one-shot run stores nothing to query afterwards.
+    let findings_run =
+        ctx.run_documented(&commands, &["decompile", "class", "<PATH>", "--output"], 8);
+    let payload = findings_run.data();
+    let findings = payload["diagnostics"]
+        .as_array()
+        .expect("data.diagnostics is an array");
+    assert!(
+        !findings.is_empty(),
+        "a Partial run must carry the findings that explain it (§4)"
+    );
+    for finding in findings {
+        for key in [
+            "code",
+            "severity",
+            "message",
+            "class_id",
+            "method_id",
+            "stage",
+            "bytecode_offset",
+        ] {
+            assert!(
+                finding.get(key).is_some(),
+                "a diagnostic omits the documented `{key}`"
+            );
+        }
+        assert!(
+            matches!(
+                finding["severity"].as_str().unwrap_or_default(),
+                "Fatal" | "Error" | "Warning" | "Info" | "Trace"
+            ),
+            "`{}` is outside the documented severity scale",
+            finding["severity"]
+        );
+    }
+    // §3 ties each finding to the source it affects: a `class_id` names one of the
+    // units the same envelope reported.
+    let stems: Vec<&str> = payload["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .filter_map(|u| u["file"].as_str())
+        .map(|file| file.strip_suffix(".java").unwrap_or(file))
+        .collect();
+    for finding in findings {
+        if let Some(class_id) = finding["class_id"].as_str() {
+            assert!(
+                stems.contains(&class_id),
+                "a diagnostic names `{class_id}`, which no unit reports"
+            );
+        }
+    }
+    for key in ["has_more", "page", "total"] {
+        assert!(
+            payload.get(key).is_none(),
+            "`data.diagnostics` is complete for the run, not a page (`{key}`)"
+        );
+    }
+
+    // 6. export-artifacts.md — the same command that recovered the source is the
+    //    only way to place it on disk, and it reports what actually landed.
+    let exported = ctx.run_documented(&commands, &["decompile", "class", "<PATH>", "-o"], 9);
+    assert!(
+        exported.status == 0 || exported.status == 9,
+        "documented export exited {}: {}",
+        exported.status,
+        exported.stderr
+    );
+    let data = exported.data();
+    let dest = PathBuf::from(
+        data["exported_dir"]
+            .as_str()
+            .expect("documented data.exported_dir"),
+    );
+    let on_disk = residue_of(&dest);
+    assert_eq!(
+        data["exported_count"].as_u64(),
+        Some(on_disk.len() as u64),
+        "`data.exported_count` must be the number of files actually written"
+    );
+    assert_eq!(
+        data["export_skipped"],
+        Value::Array(Vec::new()),
+        "a fresh destination clashes with nothing (§3)"
+    );
+    assert_eq!(
+        on_disk,
+        ["Minimal.java".to_string()],
+        "§4: a default-package file lands at the root of the tree"
+    );
+    doc.source_sha256 = doc_outcome(&exported).source_sha256;
 
     // 7. decompile-archive.md — the two documented alternatives must agree, since
     //    the document offers one or the other for the same job.
-    let from_jar = ctx.run_documented(&commands, &["decompile", "jar"], 18);
-    let from_dir = ctx.run_documented(&commands, &["decompile", "directory"], 19);
-    let (jar_outcome, _) = doc_outcome(home.path(), &from_jar);
-    let (dir_outcome, _) = doc_outcome(home.path(), &from_dir);
+    let from_jar = ctx.run_documented(&commands, &["decompile", "jar"], 10);
+    let from_dir = ctx.run_documented(&commands, &["decompile", "directory"], 11);
+    let jar_outcome = doc_outcome(&from_jar);
+    let dir_outcome = doc_outcome(&from_dir);
     assert_eq!(jar_outcome.class_count, 2, "the fixture holds two classes");
     assert_eq!(
-        jar_outcome.task_status, dir_outcome.task_status,
-        "the documented jar/directory alternatives reach the same status"
+        jar_outcome, dir_outcome,
+        "the documented jar/directory alternatives reach the same business outcome"
     );
+    // …while the envelope still says which shape each command actually read.
     assert_eq!(
-        (
-            jar_outcome.successful_class_count,
-            jar_outcome.partial_class_count,
-            jar_outcome.failed_class_count
-        ),
-        (
-            dir_outcome.successful_class_count,
-            dir_outcome.partial_class_count,
-            dir_outcome.failed_class_count
-        ),
-        "the documented jar/directory alternatives report the same counts"
+        from_jar.data()["kind"],
+        Value::String("archive".into()),
+        "decompile-class.md §3: kind comes from the input shape"
     );
+    assert_eq!(from_dir.data()["kind"], Value::String("directory".into()));
 
     // 8. Every documented block, executed: none may fail argument parsing.
     for (index, cmd) in commands.iter().enumerate() {
-        for argv in ctx.expand(cmd, 100 + index) {
-            let run = classveil_args(home.path(), &argv);
-            assert_ne!(
-                run.status,
-                2,
-                "{}: `{}` is not accepted by the frozen CLI contract: {}",
-                cmd.file,
-                argv.join(" "),
-                run.stderr
-            );
-        }
+        let argv = ctx.argv_for(cmd, 100 + index);
+        let run = classveil_args(&ctx.home, &argv);
+        assert_ne!(
+            run.status,
+            2,
+            "{}: `{}` is not accepted by the frozen CLI contract: {}",
+            cmd.file,
+            argv.join(" "),
+            run.stderr
+        );
     }
 
     // 9. The documented path lands on the same business truth as the other two
@@ -1545,10 +1540,10 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     let direct_home = tempfile::tempdir().expect("direct cli home");
     let services_home = tempfile::tempdir().expect("services home");
     let direct = cli_decompile(direct_home.path(), &class);
-    let via_services = harness_decompile(services_home.path(), &class);
+    let (via_services, _) = harness_run(services_home.path(), &class);
     assert!(
         doc.source_sha256.is_some(),
-        "the documented path must publish a SourceCode artifact"
+        "the documented `-o` run must deliver a source file to hash"
     );
     assert_eq!(
         doc, direct,
@@ -1557,5 +1552,39 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     assert_eq!(
         doc, via_services,
         "following the Skill documents and the Desktop's Application Services path must agree"
+    );
+
+    // 10. The one-shot half of the documented surface persists nothing, which is
+    //     what keeps the stored path a genuinely different form (§15.2). Run in a
+    //     data root nothing has booted in yet.
+    let one_shot = tempfile::tempdir().expect("one-shot doc home");
+    let mut driven = 0_usize;
+    for (index, cmd) in commands.iter().enumerate() {
+        if !matches!(
+            cmd.args.first().map(String::as_str),
+            Some("inspect") | Some("decompile") | Some("analyze")
+        ) {
+            continue;
+        }
+        driven += 1;
+        let argv = ctx.argv_for(cmd, 200 + index);
+        let run = classveil_args(one_shot.path(), &argv);
+        assert_ne!(
+            run.status,
+            2,
+            "{}: `{}` rejected: {}",
+            cmd.file,
+            argv.join(" "),
+            run.stderr
+        );
+    }
+    assert!(
+        driven >= 6,
+        "the workflows document {driven} one-shot blocks"
+    );
+    assert!(
+        residue_of(one_shot.path()).is_empty(),
+        "the documented one-shot commands wrote {:?} into a pristine data root",
+        residue_of(one_shot.path())
     );
 }

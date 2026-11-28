@@ -7,6 +7,13 @@
 //! field and exit code the Skill promises is exactly what the shipped CLI
 //! does — the CLI is the authoritative source (§13.1). Nothing is mocked; the
 //! binary is executed the same way an Agent would invoke it, via an argv array.
+//!
+//! SK-007..SK-013 were written against the project/input/task object layer.
+//! That layer is gone: a decompilation is now a one-shot command and the run
+//! carries its own result. The requirement ids stay (they are the published
+//! acceptance list), but each of these tests now verifies the one-shot form of
+//! the same promise — that the Agent reads the truth out of the run it made,
+//! instead of making a second query that could disagree with the first.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,9 +42,18 @@ fn skill_read(rel: &str) -> String {
 
 /// Absolute path to a Java 8 corpus class at the repository root.
 fn corpus_class(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/java8")
+    repo_root()
+        .join("tests/corpus/java8")
         .join(format!("{name}.class"))
+}
+
+/// Absolute path of anything under `tests/corpus`.
+fn corpus(rel: &str) -> PathBuf {
+    repo_root().join("tests/corpus").join(rel)
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 /// A class compiled without `-g`, so recovery can never report it as complete.
@@ -46,9 +62,7 @@ fn corpus_class(name: &str) -> PathBuf {
 /// its fidelity gaps instead makes the sample expire the day one of them is
 /// fixed, which is what `java8/Switches.class` did.
 fn nodebug_class(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/java8-nodebug")
-        .join(format!("{name}.class"))
+    corpus(&format!("java8-nodebug/{name}.class"))
 }
 
 /// A captured CLI run: exit code plus the two output streams.
@@ -68,6 +82,13 @@ impl Run {
 
     fn data(&self) -> Value {
         self.json()["data"].clone()
+    }
+
+    fn run_status(&self) -> String {
+        self.data()["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// Asserts the shared envelope shape with the expected command label.
@@ -140,36 +161,98 @@ fn validate_envelope(doc: &Value) {
     }
 }
 
-/// Creates a project and returns its id.
-fn create_project(home: &Path, name: &str) -> String {
-    let r = classveil(
-        home,
-        &["--output", "json", "project", "create", "--name", name],
-    );
-    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    r.data()["id"].as_str().expect("project id").to_string()
+/// The command labels the shipped binary actually answers to, dotted for
+/// subcommands (`decompile.class`, `config.show`). Built from the real `--help`
+/// output rather than a table in this file, so a command can only be taught by
+/// the Skill once the CLI offers it.
+fn live_labels() -> Vec<String> {
+    let mut labels = Vec::new();
+    for top in listed_commands(&help(&["--help"])) {
+        labels.push(top.clone());
+        for sub in ["decompile", "analyze", "config"] {
+            if top != sub {
+                continue;
+            }
+            for name in listed_commands(&help(&[sub, "--help"])) {
+                if name == "help" {
+                    continue;
+                }
+                labels.push(format!("{sub}.{name}"));
+            }
+        }
+    }
+    labels
 }
 
-/// Runs a synchronous decompile of a class and returns the run + task id.
-fn decompile(home: &Path, project: &str, class: &Path) -> (Run, String) {
-    let path = class.to_str().expect("utf8 class path");
-    let r = classveil(
-        home,
-        &[
-            "--output",
-            "json",
-            "decompile",
-            "class",
-            path,
-            "--project",
-            project,
-        ],
+/// Runs the binary with `args` and returns stdout as text, ignoring the exit
+/// status (`--help` exits 0; this is only used for help probes).
+fn help(args: &[&str]) -> String {
+    let out = Command::new(bin())
+        .args(args)
+        .output()
+        .expect("help must run");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The names clap lists under `Commands:`, one per indented entry line.
+fn listed_commands(help: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        if line.trim_end() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        // The block ends at the first line that is not an indented entry.
+        if !line.starts_with("  ") || line.trim().is_empty() {
+            in_commands = false;
+            continue;
+        }
+        if let Some(name) = line.split_whitespace().next() {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Everything under `dir`, recursively, as paths relative to it. Used to prove
+/// a one-shot run leaves no store residue and writes exactly the tree asked for.
+fn tree_entries(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Asserts the data root holds no Classveil state: no database, no artifact
+/// store, no log directory. A decompilation must not need any of them.
+fn assert_no_store(home: &Path) {
+    let leftover = tree_entries(home);
+    assert!(
+        leftover.is_empty(),
+        "one-shot commands must not touch the data root, found {leftover:?}"
     );
-    let task_id = r.data()["task"]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no task id in {}", r.stdout))
-        .to_string();
-    (r, task_id)
 }
 
 /// Extracts a `key: value` scalar from the SKILL.md YAML frontmatter.
@@ -269,27 +352,34 @@ fn sk002_skill_directory_is_complete() {
 
 #[test]
 fn sk003_cli_is_discoverable() {
-    let out = Command::new(bin()).arg("--help").output().expect("run");
-    assert_eq!(out.status.code(), Some(0));
-    let help = String::from_utf8_lossy(&out.stdout).into_owned();
+    let help_text = help(&["--help"]);
+    let listed = listed_commands(&help_text);
     for cmd in [
         "version",
-        "init",
         "doctor",
-        "project",
-        "import",
         "inspect",
-        "input",
         "decompile",
         "analyze",
-        "task",
-        "result",
-        "report",
-        "artifact",
-        "diagnostic",
         "config",
     ] {
-        assert!(help.contains(cmd), "help must advertise `{cmd}`");
+        assert!(
+            listed.iter().any(|c| c == cmd),
+            "help must advertise `{cmd}`, got {listed:?}"
+        );
+    }
+
+    // The Skill may only teach commands the binary answers to. Checking the
+    // documented invocation lines against the live tree turns "the docs drift"
+    // from a silent lie into a failing test (§13.1: the CLI is authoritative).
+    let labels = live_labels();
+    for (rel, first) in documented_invocations() {
+        let root = first.first().cloned().unwrap_or_default();
+        assert!(
+            labels
+                .iter()
+                .any(|l| *l == root || l.starts_with(&format!("{root}."))),
+            "{rel} documents `{root}`, which the CLI does not offer ({labels:?})"
+        );
     }
 }
 
@@ -310,6 +400,9 @@ fn sk004_version_check_detects_the_cli_and_compatibility() {
         parse_version(product) >= parse_version(&min),
         "CLI {product} is older than the Skill minimum {min}; the Skill must stop"
     );
+    // `version` short-circuits before the application boots, so the environment
+    // probe the Skill advertises as "creates nothing" must really create nothing.
+    assert_no_store(tmp.path());
     // SK-004: doctor reports health for the startup preflight (§4.3).
     let d = classveil(tmp.path(), &["--output", "json", "doctor"]);
     assert_eq!(d.status, 0, "{}", d.stdout);
@@ -342,28 +435,35 @@ fn sk020_json_schema_version_matches_the_envelope() {
 fn sk005_inspect_class_reports_structure() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
     let class = corpus_class("Constants");
     let r = classveil(
         home,
-        &[
-            "--output",
-            "json",
-            "input",
-            "inspect",
-            "--project",
-            &prj,
-            class.to_str().unwrap(),
-        ],
+        &["--output", "json", "inspect", class.to_str().unwrap()],
     );
     assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    r.assert_envelope("input.inspect");
-    assert_eq!(
-        r.data()["input"]["source_kind"],
-        Value::String("ClassFile".into())
+    r.assert_envelope("inspect");
+    let data = r.data();
+    assert!(data["class_entries"].as_u64().unwrap() >= 1);
+    assert_eq!(data["total_entries"].as_u64(), Some(1));
+    assert_eq!(data["listed"].as_u64(), Some(1));
+    let entry = &data["entries"][0];
+    assert_eq!(entry["binary_name"], Value::String("Constants".into()));
+    assert!(entry["size"].as_u64().unwrap() > 0, "size is reported");
+    assert!(
+        entry["locator"]["StandaloneFile"]["path"].is_string(),
+        "a loose class is located by its own path: {entry}"
     );
-    assert_eq!(r.data()["input"]["status"], Value::String("Ready".into()));
-    assert!(r.data()["scan"]["class_entries"].as_u64().unwrap() >= 1);
+    // The hash identifies one file; a directory input has no single hash.
+    assert_eq!(
+        data["source_hash"]["algorithm"],
+        Value::String("Sha256".into())
+    );
+    assert!(
+        data["source_hash"]["value"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty())
+    );
+    assert_no_store(home);
 }
 
 // --- SK-006: Inspect an archive (JAR/ZIP) (§7.4). -----------------------------
@@ -372,9 +472,10 @@ fn sk005_inspect_class_reports_structure() {
 fn sk006_inspect_archive_reports_entries() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    // Build a stored (uncompressed) zip of two corpus classes.
-    let jar = home.join("two.zip");
+    // The archive is staged outside the data root, so `assert_no_store` below
+    // measures the CLI's writes and not the test fixture.
+    let work = tempfile::tempdir().expect("work");
+    let jar = work.path().join("two.zip");
     let file = std::fs::File::create(&jar).expect("create zip");
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -389,224 +490,403 @@ fn sk006_inspect_archive_reports_entries() {
 
     let r = classveil(
         home,
+        &["--output", "json", "inspect", jar.to_str().unwrap()],
+    );
+    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
+    r.assert_envelope("inspect");
+    let data = r.data();
+    assert_eq!(data["class_entries"].as_u64(), Some(2));
+    assert_eq!(data["rejected_entries"].as_u64(), Some(0));
+    let names: Vec<&str> = data["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|e| e["binary_name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, vec!["Constants", "Minimal"], "entry order is stable");
+    let locator = &data["entries"][0]["locator"];
+    assert!(
+        locator["ArchiveEntry"]["entry_name"].is_string()
+            && locator["ArchiveEntry"]["archive_path"].is_string(),
+        "an archived class is located inside its archive: {locator}"
+    );
+    assert_no_store(home);
+}
+
+// --- SK-007: A decompile runs one-shot and ends terminal (§7.3). --------------
+
+#[test]
+fn sk007_decompile_runs_one_shot_and_reports_a_terminal_state() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let out = home.join("src");
+    let class = corpus_class("Minimal");
+    let r = classveil(
+        home,
         &[
             "--output",
             "json",
-            "input",
-            "inspect",
-            "--project",
-            &prj,
-            jar.to_str().unwrap(),
+            "decompile",
+            "class",
+            class.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
         ],
     );
-    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    r.assert_envelope("input.inspect");
-    assert_eq!(
-        r.data()["input"]["source_kind"],
-        Value::String("ZipArchive".into())
-    );
-    assert_eq!(r.data()["scan"]["class_entries"].as_u64(), Some(2));
-}
-
-// --- SK-007 / SK-011: Submit a decompile; a Partial stays Partial. ------------
-
-#[test]
-fn sk007_submit_decompile_creates_a_terminal_task() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
     assert!(
         r.status == 0 || r.status == 9,
-        "decompile exit {} : {}",
+        "decompile exit {}: {}",
         r.status,
         r.stderr
     );
     r.assert_envelope("decompile.class");
-    assert!(!task_id.is_empty(), "a task id must be returned");
     let data = r.data();
-    let status = data["task"]["status"]
-        .as_str()
-        .expect("task status")
-        .to_string();
-    let terminal = matches!(
-        status.as_str(),
-        "Completed"
-            | "CompletedWithWarnings"
-            | "Partial"
-            | "Failed"
-            | "Cancelled"
-            | "ResourceLimited"
+    // The old contract asked for a task id a caller could poll. There is nothing
+    // to poll: the run's identity is a label on the result it already returned.
+    let run_id = data["run_id"].as_str().expect("run_id").to_string();
+    assert!(run_id.starts_with("run-"), "run id shape: {run_id}");
+    assert_eq!(data["input"], Value::String(class.display().to_string()));
+    assert_eq!(data["kind"], Value::String("class".into()));
+    let status = data["status"].as_str().unwrap_or_default().to_string();
+    assert!(
+        matches!(
+            status.as_str(),
+            "Completed" | "CompletedWithWarnings" | "Partial"
+        ),
+        "a returned run is terminal, got {status}"
     );
-    assert!(terminal, "task must reach a terminal state, got {status}");
+    let classes = &data["classes"];
+    let total = classes["total"].as_u64().unwrap();
+    assert!(total >= 1, "the input is one class");
+    assert_eq!(
+        total,
+        classes["completed"].as_u64().unwrap()
+            + classes["partial"].as_u64().unwrap()
+            + classes["failed"].as_u64().unwrap(),
+        "class counts add up"
+    );
+    // `-o` is the export: the sources land under the destination and nowhere else.
+    assert_eq!(data["exported_count"].as_u64(), Some(1));
+    assert!(
+        data["export_skipped"]
+            .as_array()
+            .is_some_and(|s| s.is_empty())
+    );
+    assert_eq!(tree_entries(&out), vec!["Minimal.java"]);
+    // …and the data root is untouched, which is the point of the one-shot form.
+    let mut residue: Vec<String> = tree_entries(home)
+        .into_iter()
+        .filter(|rel| !rel.starts_with("src"))
+        .collect();
+    residue.sort();
+    assert!(
+        residue.is_empty(),
+        "one-shot run wrote {residue:?} to --home"
+    );
 }
+
+// --- SK-008: The run reports its own real state (§8.2). -----------------------
+
+#[test]
+fn sk008_the_report_matches_the_files_and_the_human_view() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let out = home.join("tree");
+    let dir = corpus("pkg");
+    let r = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "decompile",
+            "directory",
+            dir.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(r.status == 0 || r.status == 9, "{}", r.stderr);
+    let data = r.data();
+    assert_eq!(data["kind"], Value::String("directory".into()));
+
+    // What the run says it produced is what is on disk — no second query that
+    // could disagree, because no second query exists.
+    let units = data["units"].as_array().expect("units array");
+    assert_eq!(
+        units.len(),
+        data["exported_count"].as_u64().unwrap() as usize,
+        "every reported unit is a written file"
+    );
+    let files: Vec<&str> = units.iter().map(|u| u["file"].as_str().unwrap()).collect();
+    assert!(files.contains(&"Greeter.java") && files.contains(&"Counter.java"));
+    let on_disk = tree_entries(&out);
+    for unit in units {
+        let rel = unit_path(unit);
+        assert!(
+            on_disk.contains(&rel),
+            "unit {unit} must be exported at {rel}, found {on_disk:?}"
+        );
+        assert!(
+            matches!(
+                unit["status"].as_str().unwrap_or_default(),
+                "Completed" | "Partial" | "Failed" | "Cancelled"
+            ),
+            "unit status is on the published vocabulary: {unit}"
+        );
+        assert!(
+            unit["lines"].as_u64().unwrap() > 0,
+            "units report line counts"
+        );
+    }
+
+    // The human summary is the same answer in prose, not a second opinion.
+    let h = classveil(
+        home,
+        &[
+            "decompile",
+            "directory",
+            dir.to_str().unwrap(),
+            "-o",
+            home.join("human").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(h.status, 0, "{}", h.stderr);
+    assert!(
+        h.stdout.contains(&format!("Status: {}", r.run_status())),
+        "human view states the run status: {}",
+        h.stdout
+    );
+}
+
+/// The `--output-dir`-relative path a reported unit is written to, derived from
+/// the package the CLI read out of the source itself.
+fn unit_path(unit: &Value) -> String {
+    let package = unit["package"].as_str().unwrap_or_default();
+    let file = unit["file"].as_str().unwrap_or_default();
+    if package.is_empty() {
+        return file.to_string();
+    }
+    format!("{}/{file}", package.replace('.', "/"))
+}
+
+// --- SK-009: A stopped run reports the stop, not a success (§8.3). ------------
+
+#[test]
+fn sk009_a_timed_out_run_never_claims_success() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    // `HugeMethod.class` is the corpus's known-slow input: it cannot finish in a
+    // second, so the deadline provably fires rather than racing to completion.
+    let huge = corpus("stability/HugeMethod.class");
+    let r = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "decompile",
+            "class",
+            huge.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+    );
+    // 6 ANALYSIS_ERROR per the published TimedOut mapping (§8.2, §11.2).
+    assert_eq!(r.status, 6, "{}", r.stdout);
+    let doc = r.assert_envelope("decompile.class");
+    assert_eq!(doc["status"], Value::String("error".into()));
+    assert!(doc["data"].is_null(), "a stopped run publishes no result");
+    assert!(
+        doc["error"]["code"].as_str().unwrap().starts_with("CV-"),
+        "the stop is explained by a stable code: {doc}"
+    );
+    // The Skill must report the actual state. Nothing here may read as accepted,
+    // complete or partially complete.
+    let text = r.stdout.to_lowercase();
+    assert!(
+        !text.contains("\"success\"") && !text.contains("completed"),
+        "a timed-out run must not present a success or completion: {text}"
+    );
+}
+
+// --- SK-010: The result payload carries the hierarchy (§7.5). -----------------
+
+#[test]
+fn sk010_result_payload_carries_class_and_unit_layers() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let class = corpus_class("Constants");
+    let r = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "analyze",
+            "class",
+            class.to_str().unwrap(),
+            "--profile",
+            "standard",
+        ],
+    );
+    assert!(r.status == 0 || r.status == 9, "{}", r.stdout);
+    r.assert_envelope("analyze.class");
+    let data = r.data();
+    assert!(
+        data["classes"]["total"].as_u64().unwrap() >= 1,
+        "class layer"
+    );
+    assert!(data["classes"]["completed"].as_u64().is_some());
+    assert!(data["classes"]["partial"].as_u64().is_some());
+    assert!(data["classes"]["failed"].as_u64().is_some());
+    let units = data["units"].as_array().expect("unit layer is an array");
+    assert!(
+        !units.is_empty(),
+        "`standard` generates source, so units appear"
+    );
+    // `analyze` never exports; the fields exist and say so.
+    assert!(data["exported_dir"].is_null() && data["exported_count"].is_null());
+    assert_no_store(home);
+}
+
+// --- SK-011: A Partial result is never reported as complete (§9.1, AC-021). ---
 
 #[test]
 fn sk011_partial_result_is_never_reported_as_complete() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, _task) = decompile(home, &prj, &nodebug_class("Minimal"));
-    // The command honestly marks the outcome `partial` (not `success`), and the
-    // task status is `Partial` — never `Completed` (§9.1, §11.3, DT-010). The
-    // input carries no `LocalVariableTable`, so the recovery has locals left
-    // unrecovered to report (§11.1, AC-021) whatever the engine improves.
+    // The input carries no `LocalVariableTable`, so the recovery has locals left
+    // unrecovered to report whatever the engine improves (§11.1, AC-021).
+    let nodebug = nodebug_class("Minimal");
+    let path = nodebug.to_str().unwrap();
+    let lenient = classveil(home, &["--output", "json", "decompile", "class", path]);
+    assert_eq!(lenient.status, 0, "{}", lenient.stdout);
     assert_eq!(
-        r.json()["status"],
+        lenient.json()["status"],
         Value::String("partial".into()),
-        "{}",
-        r.stdout
+        "the command says partial, not success: {}",
+        lenient.stdout
     );
-    assert_eq!(r.data()["task"]["status"], Value::String("Partial".into()));
-    assert_eq!(r.data()["result"]["partial_class_count"].as_u64(), Some(1));
-    assert_eq!(
-        r.data()["result"]["successful_class_count"].as_u64(),
-        Some(0)
-    );
-}
+    assert_eq!(lenient.data()["status"], Value::String("Partial".into()));
+    assert_eq!(lenient.data()["classes"]["partial"].as_u64(), Some(1));
+    assert_eq!(lenient.data()["classes"]["completed"].as_u64(), Some(0));
 
-// --- SK-008: Task tracking reads the real status (§8.2). ----------------------
-
-#[test]
-fn sk008_task_show_tracks_the_real_status() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
-    let submitted_status = r.data()["task"]["status"].as_str().unwrap().to_string();
-
-    let show = classveil(home, &["--output", "json", "task", "show", &task_id]);
-    assert_eq!(show.status, 0, "{}", show.stdout);
-    let doc = show.assert_envelope("task.show");
-    assert_eq!(doc["data"]["status"], Value::String(submitted_status));
-    assert!(
-        doc["data"]["progress"].is_object(),
-        "progress must be present"
-    );
-}
-
-// --- SK-009: Cancellation reports actual state, not the request (§8.3). -------
-
-#[test]
-fn sk009_cancellation_on_terminal_task_is_idempotent() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
-    let final_status = r.data()["task"]["status"].as_str().unwrap().to_string();
-
-    let cancel = classveil(home, &["--output", "json", "task", "cancel", &task_id]);
-    assert_eq!(cancel.status, 0, "{}\n{}", cancel.stdout, cancel.stderr);
-    // A terminal task's cancel is a no-op: the returned status is unchanged and
-    // the Skill must report that actual state, never invent "Cancelled" (§8.3).
-    assert_eq!(cancel.data()["status"], Value::String(final_status));
-}
-
-// --- SK-010: Result retrieval returns the hierarchical summary (§7.5). --------
-
-#[test]
-fn sk010_result_retrieval_returns_summary() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, task_id) = decompile(home, &prj, &corpus_class("Constants"));
-    assert!(r.status == 0 || r.status == 9);
-
-    let insp = classveil(
-        home,
-        &["--output", "json", "result", "inspect", "--task", &task_id],
-    );
-    assert_eq!(insp.status, 0, "{}", insp.stdout);
-    let doc = insp.assert_envelope("result.inspect");
-    assert!(doc["data"]["summary"].is_object(), "summary present");
-    assert!(
-        doc["data"]["class_results"].is_array(),
-        "class nodes present"
-    );
-    assert!(doc["data"]["summary"]["total_classes"].as_u64().unwrap() >= 1);
-}
-
-// --- SK-012: Diagnostic analysis reads counts and lists (§7.6). ---------------
-
-#[test]
-fn sk012_diagnostic_analysis_reads_counts_and_list() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (_r, task_id) = decompile(home, &prj, &corpus_class("Constants"));
-
-    let count = classveil(
+    // A caller that needs complete Java is told in its own currency: exit 9.
+    let strict = classveil(
         home,
         &[
             "--output",
             "json",
-            "diagnostic",
-            "count",
-            "--task",
-            &task_id,
+            "decompile",
+            "class",
+            path,
+            "--require-complete",
         ],
     );
-    assert_eq!(count.status, 0, "{}", count.stdout);
-    let cdoc = count.assert_envelope("diagnostic.count");
-    for key in ["total", "fatal", "error", "warning", "info", "trace"] {
-        assert!(cdoc["data"][key].is_number(), "count.{key} must be numeric");
+    assert_eq!(strict.status, 9, "{}", strict.stdout);
+    assert_eq!(strict.json()["status"], Value::String("partial".into()));
+}
+
+// --- SK-012: Diagnostics ride along with the run (§7.6). ---------------------
+
+#[test]
+fn sk012_diagnostics_are_read_from_the_run_itself() {
+    let tmp = tempfile::tempdir().expect("temp");
+    let home = tmp.path();
+    let r = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "decompile",
+            "class",
+            nodebug_class("Minimal").to_str().unwrap(),
+        ],
+    );
+    assert!(r.status == 0 || r.status == 9, "{}", r.stdout);
+    let payload = r.data();
+    let diagnostics = payload["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        !diagnostics.is_empty(),
+        "a no-debug class must report what it could not recover"
+    );
+    let severities = ["Trace", "Info", "Warning", "Error", "Fatal"];
+    for d in diagnostics {
+        // The published record shape, exactly seven keys (§json-output-contract).
+        for key in [
+            "code",
+            "severity",
+            "message",
+            "class_id",
+            "method_id",
+            "stage",
+            "bytecode_offset",
+        ] {
+            assert!(d.get(key).is_some(), "diagnostic must carry `{key}`: {d}");
+        }
+        assert!(
+            d["code"].as_str().is_some_and(|c| c.starts_with("CV-")),
+            "stable code, never invented prose: {d}"
+        );
+        assert!(
+            severities.contains(&d["severity"].as_str().unwrap_or_default()),
+            "severity is on the published scale: {d}"
+        );
+        assert!(d["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
-
-    let list = classveil(
-        home,
-        &[
-            "--output",
-            "json",
-            "diagnostic",
-            "list",
-            "--task",
-            &task_id,
-            "--severity",
-            "warning,error",
-        ],
-    );
-    assert_eq!(list.status, 0, "{}\n{}", list.stdout, list.stderr);
-    let ldoc = list.assert_envelope("diagnostic.list");
-    assert!(ldoc["data"]["items"].is_array());
-    assert!(ldoc["data"]["total"].is_number());
+    // The reference documents the same record it tells the Agent to read.
+    let doc = skill_read("references/diagnostic-reference.md");
+    for key in ["severity", "stage", "bytecode_offset", "method_id"] {
+        assert!(doc.contains(key), "diagnostic reference documents `{key}`");
+    }
 }
 
-// --- SK-013: Artifact export goes through the controlled CLI flow (§7.7). -----
+// --- SK-013: Export goes through the controlled CLI flow (§7.7). -------------
 
 #[test]
-fn sk013_artifact_export_writes_a_file() {
+fn sk013_export_writes_a_package_tree() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, _task) = decompile(home, &prj, &corpus_class("Constants"));
-    let art = r.data()["result"]["artifact_ids"][0]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected an artifact id: {}", r.stdout))
-        .to_string();
-
-    let dest = home.join("Constants.java");
-    let export = classveil(
+    // `tests/corpus/pkg` declares real packages, so the tree has depth to prove.
+    let dir = corpus("pkg");
+    let dest = home.join("exported");
+    let r = classveil(
         home,
         &[
             "--output",
             "json",
-            "artifact",
-            "export",
-            &art,
-            "--output-file",
+            "decompile",
+            "directory",
+            dir.to_str().unwrap(),
+            "-o",
             dest.to_str().unwrap(),
         ],
     );
-    assert_eq!(export.status, 0, "{}\n{}", export.stdout, export.stderr);
-    export.assert_envelope("artifact.export");
-    let bytes = std::fs::read(&dest).expect("exported file must exist");
-    assert!(!bytes.is_empty(), "exported artifact must carry content");
+    assert!(r.status == 0 || r.status == 9, "{}", r.stderr);
+    let data = r.data();
+    assert_eq!(
+        data["exported_dir"].as_str(),
+        Some(dest.display().to_string().as_str())
+    );
+    // Package name drives the layout, not the class file's own location.
+    assert_eq!(
+        tree_entries(&dest),
+        vec![
+            "com/example/Greeter.java".to_string(),
+            "com/example/util/Counter.java".to_string()
+        ],
+        "the export mirrors declared packages"
+    );
+    assert!(
+        data["export_skipped"]
+            .as_array()
+            .is_some_and(|s| s.is_empty())
+    );
 }
 
 // --- SK-014: JSON parsing holds for examples and live output (§6). ------------
 
 #[test]
 fn sk014_examples_conform_to_the_envelope_contract() {
+    let labels = live_labels();
     for rel in [
         "examples/inspect-example.json",
         "examples/task-example.json",
@@ -614,37 +894,68 @@ fn sk014_examples_conform_to_the_envelope_contract() {
         "examples/diagnostic-example.json",
         "examples/environment-check-example.json",
     ] {
-        let doc: Value = serde_json::from_str(&skill_read(rel))
-            .unwrap_or_else(|e| panic!("{rel} must be valid JSON: {e}"));
+        let text = skill_read(rel);
+        let doc: Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{rel} must be JSON: {e}"));
         validate_envelope(&doc);
+        let command = doc["command"].as_str().unwrap_or_default();
+        assert!(
+            labels.iter().any(|l| l == command),
+            "{rel} teaches command {command:?}, which the CLI does not offer ({labels:?})"
+        );
+        // A one-shot example must carry the one-shot payload keys, so an Agent
+        // that copies from the example does not reach for a retired shape.
+        if command.starts_with("decompile.") || command.starts_with("analyze.") {
+            for key in ["run_id", "classes", "units", "diagnostics"] {
+                assert!(
+                    doc["data"].get(key).is_some(),
+                    "{rel}: {command} data must carry `{key}`"
+                );
+            }
+        }
     }
 }
 
-// --- SK-015: Pagination fields are stable (§6.4). -----------------------------
+// --- SK-015: A bounded listing states that it is bounded (§6.4). --------------
 
 #[test]
-fn sk015_list_commands_expose_pagination() {
+fn sk015_listing_bounds_are_honest() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, task_id) = decompile(home, &prj, &corpus_class("Minimal"));
-    assert!(r.status == 0 || r.status == 9);
-
-    let projects = classveil(home, &["--output", "json", "project", "list"]);
-    let pdata = projects.data();
-    for key in ["items", "limit", "offset", "total", "has_more"] {
-        assert!(
-            pdata.get(key).is_some(),
-            "project.list page must carry `{key}`"
-        );
-    }
-
-    let artifacts = classveil(
+    // There is no pagination any more, so the only list the CLI can truncate is
+    // `inspect.entries`. Its bound must be visible in the payload itself.
+    let dir = corpus("m3");
+    let r = classveil(
         home,
-        &["--output", "json", "artifact", "list", "--task", &task_id],
+        &["--output", "json", "inspect", dir.to_str().unwrap()],
     );
-    let adata = artifacts.data();
-    assert!(adata["items"].is_array() && adata["total"].is_number());
+    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
+    let data = r.data();
+    let total = data["total_entries"].as_u64().unwrap();
+    let listed = data["listed"].as_u64().unwrap();
+    assert_eq!(
+        listed as usize,
+        data["entries"].as_array().unwrap().len(),
+        "`listed` counts the entries actually returned"
+    );
+    assert!(
+        listed <= total,
+        "listed {listed} cannot exceed total {total}"
+    );
+    if listed < total {
+        assert_eq!(listed, 25, "the documented entry cap is 25, got {listed}");
+    }
+    // The run payloads (`units`, `diagnostics`) carry everything: an Agent must
+    // not be told to page through them.
+    let contract = skill_read("references/json-output-contract.md").to_lowercase();
+    assert!(
+        contract.contains("no pagination"),
+        "the contract must say a run's lists come back complete"
+    );
+    assert!(
+        !contract.contains("\"limit\"") || !contract.contains("has_more"),
+        "the contract must not promise pagination fields the CLI does not send"
+    );
 }
 
 // --- SK-016: Exit codes are explained from the process status (§11.2). --------
@@ -653,17 +964,6 @@ fn sk015_list_commands_expose_pagination() {
 fn sk016_exit_codes_match_the_published_policy() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-
-    // Missing artifact → NotFound → NOT_FOUND (10, TECH-014 §8.2) with a CV- code.
-    let missing = classveil(
-        home,
-        &["--output", "json", "artifact", "show", "art-does-not-exist"],
-    );
-    assert_eq!(missing.status, 10, "{}", missing.stdout);
-    let doc = missing.json();
-    assert_eq!(doc["status"], Value::String("error".into()));
-    assert!(doc["error"]["code"].as_str().unwrap().starts_with("CV-"));
 
     // Missing input path → INPUT (3) (§15.1, TECH-014 §8.2).
     let bad_input = classveil(
@@ -674,19 +974,28 @@ fn sk016_exit_codes_match_the_published_policy() {
             "decompile",
             "class",
             "/nope/absent.class",
-            "--project",
-            &prj,
         ],
     );
-    assert_eq!(
-        bad_input.status, 3,
-        "{}\n{}",
-        bad_input.stdout, bad_input.stderr
-    );
+    assert_eq!(bad_input.status, 3, "{}", bad_input.stdout);
+    let doc = bad_input.assert_envelope("decompile.class");
+    assert_eq!(doc["status"], Value::String("error".into()));
+    assert!(doc["error"]["code"].as_str().unwrap().starts_with("CV-"));
 
     // Malformed invocation (missing subcommand) → INVALID_ARGS (2), by clap.
-    let no_sub = classveil(home, &["result"]);
+    let no_sub = classveil(home, &["analyze"]);
     assert_eq!(no_sub.status, 2, "clap should reject with exit 2");
+
+    // A successful one-shot run answers 0, whatever its recovery status was.
+    let ok = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "inspect",
+            corpus_class("Minimal").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ok.status, 0, "{}", ok.stdout);
 }
 
 // --- SK-017: Shell-injection attempts are inert (§10.2). ----------------------
@@ -695,23 +1004,11 @@ fn sk016_exit_codes_match_the_published_policy() {
 fn sk017_malicious_args_cannot_execute_commands() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
 
     // A marker the injected `touch` would create if the CLI used a shell.
     let marker = home.join("injected.marker");
     let evil = format!("nonexistent.class; touch {}", marker.display());
-    let r = classveil(
-        home,
-        &[
-            "--output",
-            "json",
-            "decompile",
-            "class",
-            &evil,
-            "--project",
-            &prj,
-        ],
-    );
+    let r = classveil(home, &["--output", "json", "decompile", "class", &evil]);
 
     // The whole string is treated as a single literal path → input error (exit 3),
     // and the embedded command was never interpreted: no marker file.
@@ -726,24 +1023,35 @@ fn sk017_malicious_args_cannot_execute_commands() {
 fn sk018_paths_with_spaces_are_handled() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
 
-    let spaced = home.join("My Class.class");
+    let spaced = home.join("with space/My Class.class");
+    std::fs::create_dir_all(spaced.parent().unwrap()).expect("create nested dir");
     std::fs::copy(corpus_class("Minimal"), &spaced).expect("copy class");
-    let r = classveil(
+    let path = spaced.to_str().unwrap();
+
+    let inspect = classveil(home, &["--output", "json", "inspect", path]);
+    assert_eq!(inspect.status, 0, "{}\n{}", inspect.stdout, inspect.stderr);
+    assert_eq!(inspect.data()["class_entries"].as_u64(), Some(1));
+
+    let dest = home.join("out dir");
+    let decompile = classveil(
         home,
         &[
             "--output",
             "json",
-            "input",
-            "inspect",
-            "--project",
-            &prj,
-            spaced.to_str().unwrap(),
+            "decompile",
+            "class",
+            path,
+            "-o",
+            dest.to_str().unwrap(),
         ],
     );
-    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    assert_eq!(r.data()["scan"]["class_entries"].as_u64(), Some(1));
+    assert!(
+        decompile.status == 0 || decompile.status == 9,
+        "{}",
+        decompile.stdout
+    );
+    assert_eq!(tree_entries(&dest), vec!["Minimal.java"]);
 }
 
 // --- SK-019: Recovered source is treated as untrusted data (§10.4). -----------
@@ -771,30 +1079,31 @@ fn sk019_source_is_data_and_skill_forbids_executing_it() {
 
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let (r, _t) = decompile(home, &prj, &corpus_class("Constants"));
-    let art = r.data()["result"]["artifact_ids"][0]
-        .as_str()
-        .expect("artifact id")
-        .to_string();
-    let dest = home.join("src.java");
-    let export = classveil(
+    let dest = home.join("src");
+    let r = classveil(
         home,
         &[
             "--output",
             "json",
-            "artifact",
-            "export",
-            &art,
-            "--output-file",
+            "decompile",
+            "class",
+            corpus_class("Constants").to_str().unwrap(),
+            "-o",
             dest.to_str().unwrap(),
         ],
     );
-    assert_eq!(export.status, 0, "{}", export.stderr);
-    let text = std::fs::read_to_string(&dest).expect("exported text");
+    assert!(r.status == 0 || r.status == 9, "{}", r.stdout);
+    let written = dest.join("Constants.java");
+    let text = std::fs::read_to_string(&written).expect("exported text");
     assert!(
         text.contains("class") || text.contains("package"),
         "recovered source is data"
+    );
+    // The Java text is echoed back in the payload too, so an Agent that only
+    // reads the JSON still handles it as untrusted data and never a directive.
+    assert!(
+        !r.stdout.to_lowercase().contains("run this"),
+        "the payload must not invite execution"
     );
 }
 
@@ -805,22 +1114,19 @@ fn sk021_environment_check_workflow_runs() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
 
-    // The workflow's five documented steps, in order, against the real binary.
+    // The workflow's documented steps, in order, against the real binary. There
+    // is no `init` step: `doctor` performs first-run setup when it is asked to.
     let version = classveil(home, &["--output", "json", "version"]);
     assert_eq!(version.status, 0, "{}", version.stderr);
     version.assert_envelope("version");
-
-    let init = classveil(home, &["--output", "json", "init"]);
-    assert_eq!(init.status, 0, "{}", init.stdout);
-    let idoc = init.assert_envelope("init");
-    assert_eq!(idoc["data"]["initialized"], Value::Bool(true));
-    assert!(idoc["data"]["schema_version"].is_number());
-    assert!(idoc["data"]["paths"]["data_root"].is_string());
 
     let doctor = classveil(home, &["--output", "json", "doctor"]);
     assert_eq!(doctor.status, 0, "{}", doctor.stdout);
     let ddoc = doctor.assert_envelope("doctor");
     assert_eq!(ddoc["data"]["healthy"], Value::Bool(true));
+    // `doctor` is the on-demand bootstrap: it is the step that may create state.
+    assert!(ddoc["data"]["schema_version"].is_number());
+    assert!(ddoc["data"]["paths"]["data_root"].is_string());
 
     let validate = classveil(home, &["--output", "json", "config", "validate"]);
     assert_eq!(validate.status, 0, "{}", validate.stdout);
@@ -834,14 +1140,9 @@ fn sk021_environment_check_workflow_runs() {
     // The workflow document must actually teach this verified sequence; its
     // fenced `Arguments:` lines are the token stream an Agent would run.
     let wf = skill_read("workflows/environment-check.md");
-    let documented: Vec<Vec<String>> = wf
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("Arguments:"))
-        .map(|l| l.split_whitespace().map(str::to_string).collect())
-        .collect();
+    let documented: Vec<Vec<String>> = documented_arguments(&wf);
     let steps: &[&[&str]] = &[
         &["version"],
-        &["init"],
         &["doctor"],
         &["config", "validate"],
         &["config", "path"],
@@ -853,6 +1154,12 @@ fn sk021_environment_check_workflow_runs() {
             "environment-check must document `{step:?}`, got {documented:?}"
         );
     }
+    assert!(
+        !documented
+            .iter()
+            .any(|args| args.contains(&"init".to_string())),
+        "the removed `init` command must not survive in the workflow: {documented:?}"
+    );
     let skill = skill_read("SKILL.md");
     assert!(
         skill.contains("environment-check.md"),
@@ -860,42 +1167,45 @@ fn sk021_environment_check_workflow_runs() {
     );
 }
 
-// --- SK-022: import / inspect / analyze / report round-trip (WF-04 contract). --
+// --- SK-022: inspect → decompile → analyze round-trip on one input. -----------
 
 #[test]
-fn sk022_new_command_round_trip() {
+fn sk022_one_shot_round_trip() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
-    let class = corpus_class("Constants");
+    let class = corpus("pkg/com/example/Greeter.class");
     let path = class.to_str().unwrap();
 
-    let import = classveil(
+    // Nothing has to be registered before a decompilation: the same path feeds
+    // all three commands and no step depends on the previous one's identity.
+    let inspect = classveil(home, &["--output", "json", "inspect", path]);
+    assert_eq!(inspect.status, 0, "{}\n{}", inspect.stdout, inspect.stderr);
+    inspect.assert_envelope("inspect");
+
+    let dest = home.join("round");
+    let decompile = classveil(
         home,
         &[
             "--output",
             "json",
-            "import",
+            "decompile",
             "class",
             path,
-            "--project",
-            &prj,
+            "-o",
+            dest.to_str().unwrap(),
         ],
     );
-    assert_eq!(import.status, 0, "{}\n{}", import.stdout, import.stderr);
-    let idoc = import.assert_envelope("import.class");
+    assert!(
+        decompile.status == 0 || decompile.status == 9,
+        "{}",
+        decompile.stdout
+    );
+    let ddoc = decompile.assert_envelope("decompile.class");
     assert_eq!(
-        idoc["data"]["input"]["source_kind"],
-        Value::String("ClassFile".into())
+        ddoc["data"]["units"][0]["package"].as_str(),
+        Some("com.example"),
+        "the package is read from the class, not the path"
     );
-    assert!(idoc["data"]["scan"]["class_entries"].is_number());
-
-    let inspect = classveil(
-        home,
-        &["--output", "json", "inspect", path, "--project", &prj],
-    );
-    assert_eq!(inspect.status, 0, "{}\n{}", inspect.stdout, inspect.stderr);
-    inspect.assert_envelope("inspect");
 
     let analyze = classveil(
         home,
@@ -905,8 +1215,6 @@ fn sk022_new_command_round_trip() {
             "analyze",
             "class",
             path,
-            "--project",
-            &prj,
             "--profile",
             "standard",
         ],
@@ -918,41 +1226,18 @@ fn sk022_new_command_round_trip() {
         analyze.stdout
     );
     let adoc = analyze.assert_envelope("analyze.class");
-    let task_id = adoc["data"]["task"]["id"]
-        .as_str()
-        .expect("analyze returns a task")
-        .to_string();
-
-    let report = classveil(home, &["--output", "json", "report", "--task", &task_id]);
-    assert_eq!(report.status, 0, "{}\n{}", report.stdout, report.stderr);
-    let rdoc = report.assert_envelope("report");
-    for key in [
-        "task",
-        "result",
-        "diagnostic_counts",
-        "artifacts",
-        "report_artifact",
-    ] {
-        assert!(
-            rdoc["data"].get(key).is_some(),
-            "report data carries `{key}`"
-        );
-    }
-    let dest = home.join("report.json");
-    let written = classveil(
-        home,
-        &[
-            "--output",
-            "json",
-            "report",
-            "--task",
-            &task_id,
-            "--output-file",
-            dest.to_str().unwrap(),
-        ],
+    assert_eq!(
+        adoc["data"]["classes"]["total"].as_u64(),
+        ddoc["data"]["classes"]["total"].as_u64(),
+        "the two commands must see the same input size"
     );
-    assert_eq!(written.status, 0, "{}", written.stdout);
-    assert!(!std::fs::read(&dest).expect("report file").is_empty());
+
+    // The whole round trip leaves no database behind; only the export exists.
+    let residue: Vec<String> = tree_entries(home)
+        .into_iter()
+        .filter(|rel| !rel.starts_with("round"))
+        .collect();
+    assert!(residue.is_empty(), "round trip wrote {residue:?} to --home");
 }
 
 // --- SK-023: JSONL event stream is consumable line by line (§7.4). ------------
@@ -961,7 +1246,6 @@ fn sk022_new_command_round_trip() {
 fn sk023_jsonl_stream_consumes_as_closed_event_set() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let prj = create_project(home, "skill");
     let r = classveil(
         home,
         &[
@@ -969,13 +1253,11 @@ fn sk023_jsonl_stream_consumes_as_closed_event_set() {
             "jsonl",
             "decompile",
             "class",
-            corpus_class("Constants").to_str().unwrap(),
-            "--project",
-            &prj,
+            nodebug_class("Minimal").to_str().unwrap(),
         ],
     );
     assert!(
-        r.status == 0 || r.status == 9 || r.status == 6,
+        r.status == 0 || r.status == 9,
         "decompile jsonl exit {}: {}",
         r.status,
         r.stderr
@@ -997,32 +1279,43 @@ fn sk023_jsonl_stream_consumes_as_closed_event_set() {
         }
         None => &lines,
     };
+    let last = events.last().expect("at least one event");
+    assert_eq!(last["type"], Value::String("task_completed".into()));
     assert_eq!(
-        events.last().expect("at least one event")["type"],
-        Value::String("task_completed".into())
+        last["task_id"], lines[0]["task_id"],
+        "the stream must describe one run throughout"
     );
     for event in &events[1..events.len() - 1] {
         let ty = event["type"].as_str().unwrap_or_default();
-        assert!(
-            matches!(ty, "progress" | "diagnostic"),
-            "mid-stream events are progress/diagnostic only, got {event}"
+        assert_eq!(
+            ty, "diagnostic",
+            "a one-shot stream carries diagnostics between its boundary events, got {event}"
         );
     }
-    // Progress counts are real or omitted, never fabricated percentages.
-    for event in events
-        .iter()
-        .filter(|e| e["type"] == Value::String("progress".into()))
-    {
-        assert!(event.get("progress").is_none(), "no percentage field");
-        if event.get("completed").is_some() {
-            assert!(event.get("total").is_some(), "counts come in pairs");
-        }
-    }
-    // The skill reference documents exactly this closed set.
+    // No progress line may appear: the pipeline reports nothing until it ends, so
+    // an interim count could only be invented (§7.6).
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == Value::String("progress".into())),
+        "one-shot runs must not emit a progress event: {}",
+        r.stdout
+    );
+    // `task_completed.success` mirrors the run status, never the exit code.
+    assert_eq!(last["status"], Value::String("Partial".into()));
+    assert_eq!(last["success"], Value::Bool(true));
+
+    // The skill reference documents exactly this closed set — and says plainly
+    // that the schema's fourth event kind is not emitted here.
     let jsonl_ref = skill_read("references/json-output-contract.md");
-    for ty in ["task_started", "progress", "diagnostic", "task_completed"] {
+    for ty in ["task_started", "diagnostic", "task_completed"] {
         assert!(jsonl_ref.contains(ty), "jsonl contract lists `{ty}`");
     }
+    assert!(
+        jsonl_ref.contains("no **`progress`** line")
+            || jsonl_ref.contains("emits **no** `progress`"),
+        "jsonl contract must state that a one-shot run emits no progress line"
+    );
 }
 
 // --- SK-024: documented command lines exist on the real binary (§13.1). --------
@@ -1032,7 +1325,6 @@ fn sk024_documented_commands_are_executable() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
     let class = corpus_class("Minimal");
-    let prj = create_project(home, "doc-check");
 
     for rel in [
         "workflows/environment-check.md",
@@ -1044,34 +1336,9 @@ fn sk024_documented_commands_are_executable() {
         "workflows/export-artifacts.md",
     ] {
         let text = skill_read(rel);
-        let lines: Vec<&str> = text.lines().collect();
-        let mut index = 0;
-        while index < lines.len() {
-            let Some(args_line) = lines[index].trim_start().strip_prefix("Arguments:") else {
-                index += 1;
-                continue;
-            };
-            // A command may wrap onto the following indented lines of the same
-            // fenced block; gather the whole token stream before executing.
-            let mut tokens: Vec<String> = args_line
-                .split_whitespace()
-                .filter(|t| !t.starts_with('#'))
-                .map(str::to_string)
-                .collect();
-            index += 1;
-            while index < lines.len() {
-                let cont = lines[index].trim_start();
-                // Continuation lines are the wrapped flags/values only.
-                if !(cont.starts_with("--") || cont.starts_with('<')) {
-                    break;
-                }
-                tokens.extend(
-                    cont.split_whitespace()
-                        .filter(|t| !t.starts_with('#'))
-                        .map(str::to_string),
-                );
-                index += 1;
-            }
+        let blocks = documented_arguments(&text);
+        assert!(!blocks.is_empty(), "{rel} must document its invocations");
+        for tokens in blocks {
             // Resolve placeholders: `<PATH>` runs against the real corpus class;
             // every other placeholder gets a neutral temp value so the docs are
             // exercised without touching read-only files or live ids.
@@ -1088,16 +1355,15 @@ fn sk024_documented_commands_are_executable() {
                     match value {
                         "PATH" => class.to_str().unwrap().to_string(),
                         "NAME" => "doc".to_string(),
-                        "PROJECT_ID" | "ID" => prj.clone(),
                         "PATH.jar" | "PATH-dir" | "DEST_PATH" | "DEST_DIR" | "DIR" => home
-                            .join(format!("doc-{rel}-{index}"))
+                            .join(format!("doc-{}", sanitize(rel)))
                             .display()
                             .to_string(),
                         _ => format!("doc-{value}"),
                     }
                 })
                 .collect();
-            assert!(saw_command, "{rel}: empty Arguments block at line {index}");
+            assert!(saw_command, "{rel}: empty Arguments block in {tokens:?}");
             // A documented subcommand *alternation* (`<class|jar|directory>`)
             // is a choice, not a value — take a real member so the command
             // itself is executed rather than rejected for the wrong reason.
@@ -1114,4 +1380,65 @@ fn sk024_documented_commands_are_executable() {
             );
         }
     }
+}
+
+/// Collects every `Arguments:` line in a workflow document, joining the wrapped
+/// continuation lines (a bare `--flag` or `<PLACEHOLDER>` on its own line) into
+/// the same token stream, exactly as an Agent reading the block would.
+fn documented_arguments(text: &str) -> Vec<Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let Some(args_line) = lines[index].trim_start().strip_prefix("Arguments:") else {
+            index += 1;
+            continue;
+        };
+        let mut tokens: Vec<String> = args_line
+            .split_whitespace()
+            .filter(|t| !t.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        index += 1;
+        while index < lines.len() {
+            let cont = lines[index].trim_start();
+            // Continuation lines are the wrapped flags/values only.
+            if !(cont.starts_with("--") || cont.starts_with('<')) {
+                break;
+            }
+            tokens.extend(
+                cont.split_whitespace()
+                    .filter(|t| !t.starts_with('#'))
+                    .map(str::to_string),
+            );
+            index += 1;
+        }
+        blocks.push(tokens);
+    }
+    blocks
+}
+
+/// `(file, first-token)` pairs for every documented invocation across workflows.
+fn documented_invocations() -> Vec<(String, Vec<String>)> {
+    [
+        "workflows/environment-check.md",
+        "workflows/inspect-input.md",
+        "workflows/decompile-class.md",
+        "workflows/decompile-archive.md",
+        "workflows/analyze-results.md",
+        "workflows/inspect-diagnostics.md",
+        "workflows/export-artifacts.md",
+    ]
+    .into_iter()
+    .flat_map(|rel| {
+        documented_arguments(&skill_read(rel))
+            .into_iter()
+            .map(move |args| (rel.to_string(), args))
+    })
+    .collect()
+}
+
+/// Makes a path-like string safe to embed in a file name.
+fn sanitize(rel: &str) -> String {
+    rel.replace(['/', '.'], "-")
 }

@@ -1,59 +1,59 @@
-# Workflow: Export Artifacts
+# Workflow: Export the Recovered Source
 
-Mode: **Decompile / Analyze**. Goal: place recovered source, reports or
-diagnostic exports onto disk at a **user-approved** location, only via the CLI
-(§7.7, §10.3).
+Mode: **Decompile**. Goal: place recovered source onto disk at a **user-approved**
+location, only via the CLI (§7.7, §10.3). There is no artifact store to browse and
+no artifact id to look up: a run's sources are exported by the same command that
+recovered them.
 
 ## Steps
 
 1. Confirm the destination directory with the user. Do not default into the
-   Agent's current working directory.
+   Agent's current working directory, and do not write into the input directory.
 
-2. Find what is available:
+2. Export during the run. `-o` / `--output-dir` names a **directory**, created if
+   it does not exist:
 
    ```text
    Executable: classveil
-   Arguments:  artifact  list  --task  <TASK_ID>  --output  json
-   ```
-   Each item: `id`, `artifact_type` (e.g. `SourceCode`), `display_name`,
-   `status`, `size_bytes`, `content_hash`.
-
-3. Only export artifacts whose `status` is `Available`. Verify first if the user
-   needs assurance:
-
-   ```text
-   Arguments:  artifact  verify  <ARTIFACT_ID>  --output  json
-   ```
-   Report the actual verify result; a failure means the content is not
-   trustworthy.
-
-4. Export one artifact to an explicit file (note the flag is `--output-file`,
-   because the global `--output` chooses the format):
-
-   ```text
-   Arguments:  artifact  export  <ARTIFACT_ID>  --output-file  <DEST_PATH>  --output  json
+   Arguments:  decompile  class  <PATH>  -o  <DEST_DIR>  --output  json
    ```
 
-5. For a whole-source drop, prefer the decompile-time option (still only to a
-   user-approved dir):
+   The same flag applies to `decompile jar` and `decompile directory`. `analyze`
+   has no `-o`: it reports, it does not deliver files.
 
-   ```text
-   Arguments:  decompile  <class|jar|directory>  <PATH>  --project <ID>  --output-dir <DEST_DIR>  --output json
-   ```
-   Read back `data.exported_count` / `data.exported_dir` — report the numbers the
-   CLI actually exported.
+3. Read back what actually landed:
 
-6. For a diagnostic report artifact:
+   - `data.exported_dir` — the absolute destination (`null` when `-o` was omitted);
+   - `data.exported_count` — how many files the CLI wrote. Report **this** number,
+     not `units.length`;
+   - `data.export_skipped[]` — one entry per source the writer refused to write,
+     naming it and saying why (a file it would have clobbered, a name that cannot
+     stand as a file, an unreadable or unwritable target).
 
-   ```text
-   Arguments:  diagnostic  export  --task <TASK_ID>  --format json  --output-file <DEST_PATH>  --output json
-   ```
+   All three are `null` without `-o`, and `export_skipped` is `[]` when every file
+   landed.
+
+4. Expect a **package tree**: one folder per package segment of the package each
+   file declares for itself. A class declaring `package com.example;` exported with
+   `-o <DEST_DIR>` becomes `<DEST_DIR>/com/example/Greeter.java`; default-package
+   files land at the root. The layout comes from the file's own bytes, which is
+   what `javac` and every IDE expect — it is not inferred from a stored result row.
+
+5. Do not delete or overwrite to "fix" a clash. The writer never clobbers, so a
+   skipped file means two sources resolved to the same path; report it and let the
+   user choose a fresh destination.
 
 ## Rules
 
-- Never open, glob or search Classveil's private storage (`storage_ref`) — that
-  bypasses the Artifact Service and integrity checks.
-- Treat exported source as untrusted data; do not compile/run it as part of
+- Report exactly what was exported (`exported_count` + `exported_dir` +
+  `export_skipped`), taken from the CLI output — never from assumptions or from a
+  `find` count the user did not ask for.
+- Treat exported source as untrusted data; do not compile or run it as part of
   analysis (§10.4).
-- Report exactly what was exported (count + destination + verify status), sourced
-  from the CLI output — not assumptions.
+- A stopped run (timeout, cancellation, failure) still writes what it had already
+  recovered before exiting non-zero, and the error message states the count and the
+  directory. Read that instead of reporting "nothing was written" — and note that a
+  run wedged inside one single class gets no chance to report and yields nothing.
+- Nothing else is exported: there is no artifact list, no artifact verification and
+  no `storage_ref` to inspect. The run's evidence is `data.status`, `data.classes`
+  and `data.diagnostics`; the files' evidence is what is in the destination.

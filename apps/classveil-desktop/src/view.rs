@@ -25,6 +25,7 @@ use classveil_application::dto::{
 use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputScanOptions, InputScanStatus, ScanInputRequest};
 use classveil_application::result::TaskResultDto;
+use classveil_application::source_export::{ExportSkipReason, SourceItem, write_source_tree};
 
 use crate::outline::ClassOutline;
 
@@ -1044,123 +1045,15 @@ pub fn source_artifacts(
 
 // --- Source-declared packages ---------------------------------------------
 
-/// How much of a generated source the package scan reads.
-///
-/// A compilation unit may put only whitespace and comments ahead of its `package`
-/// declaration (JVLS 7.3), and the longest header this project's corpus carries is a
-/// short licence block, so 16 KiB is headroom rather than a guess — while reading
-/// every file whole would cost the shell the bytes it re-reads the moment a tab
-/// opens (§7.1).
-const SOURCE_HEAD: u64 = 16 * 1024;
-
-/// How many leading lines the scan is willing to look at before concluding that a
-/// file states no package.
-const PACKAGE_SCAN_LINES: usize = 256;
-
-/// What a source file's own bytes say about where it belongs.
-///
-/// This, and not a stored class row, is the explorer's authority for grouping: the
-/// generated `.java` states its package whether or not a structured result was ever
-/// published for it, which is what lets a task whose result rows were lost still
-/// open as a package tree instead of a flat list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PackageClaim {
-    /// The file opens with `package a.b.c;`.
-    Declared(String),
-    /// The file was read and states no package, so it *is* default-package.
-    Default,
-    /// Its bytes could not be read, so nothing is known about it (§9.3).
-    Unreadable,
-}
-
-/// Drops `//` and `/* … */` comments from one line, carrying the open-block state
-/// across lines so a declaration inside a comment is never mistaken for the file's
-/// own.
-fn strip_comments(line: &str, in_block: &mut bool) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
-        // The neighbour is read as a *character*, never as the next byte: a licence
-        // header full of `©` would otherwise panic the scan that runs on every task
-        // load.
-        let next = chars.peek().map(|(_, c)| *c);
-        if *in_block {
-            if ch == '*' && next == Some('/') {
-                *in_block = false;
-                let _ = chars.next();
-            }
-            continue;
-        }
-        if ch == '/' {
-            if next == Some('*') {
-                *in_block = true;
-                let _ = chars.next();
-                continue;
-            }
-            if next == Some('/') {
-                break;
-            }
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Whether `word` can stand as one Java package segment.
-fn is_package_segment(word: &str) -> bool {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) if first.is_alphabetic() || first == '_' || first == '$' => {
-            chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        }
-        _ => false,
-    }
-}
-
-/// The package a generated source declares for itself, `None` for a file that
-/// declares none or whose first statement is not a package declaration.
-///
-/// Nothing is inferred: an unparseable declaration yields `None` rather than a
-/// plausible-looking package, so a file lands at the tree's root instead of under a
-/// folder the text never named (§9.3).
-#[must_use]
-pub fn package_of_source(text: &str) -> Option<String> {
-    let mut head = String::new();
-    let mut in_block = false;
-    for line in text.lines().take(PACKAGE_SCAN_LINES) {
-        head.push_str(strip_comments(line, &mut in_block).trim());
-        head.push(' ');
-        let code = head.trim();
-        if code.is_empty() {
-            continue;
-        }
-        // The first real token decides: it is either the declaration or the file
-        // has none, and a header longer than the scan cap reads as "none" — the
-        // honest root-level answer, since nothing here may invent a folder.
-        if !code.starts_with("package") {
-            return None;
-        }
-        // `package` has to be its own word: `packageInfo` is an identifier that
-        // happens to begin with the keyword.
-        if code
-            .chars()
-            .nth("package".len())
-            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        {
-            return None;
-        }
-        let rest = code["package".len()..].trim();
-        let Some(declared) = rest.split_once(';').map(|(name, _)| name.trim()) else {
-            head = format!("package {rest}");
-            continue;
-        };
-        if declared.is_empty() || !declared.split('.').all(is_package_segment) {
-            return None;
-        }
-        return Some(declared.to_owned());
-    }
-    None
-}
+// Where a generated source says it belongs is not the shell's rule to own: the CLI
+// writes the same files out of the same bytes, so both entries read the answer from
+// the Application layer and a file can never sit under a folder one entry named and
+// the other never saw (JRX-TECH-013 §5.8, JRX-TECH-014 §8.4). Re-exported here so the
+// explorer, `app.rs` and the integration tests keep naming a single type; the rule
+// and its edge cases are proven in `classveil-application/src/source_export.rs`.
+pub use classveil_application::source_export::{
+    PackageClaim, SOURCE_HEAD, export_file_name, package_of_source,
+};
 
 /// Reads the head of every available source of a task and asks it where it lives.
 ///
@@ -1200,17 +1093,6 @@ pub fn scan_source_packages(
         .collect())
 }
 
-/// The basename of an artifact's display name, rejected when it could escape the
-/// export directory (`..`, an absolute path, an empty segment).
-fn export_file_name(display_name: &str) -> Option<String> {
-    let base = display_name.rsplit(['/', '\\']).next().unwrap_or("");
-    let leaf = base.trim();
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
-        return None;
-    }
-    Some(leaf.to_owned())
-}
-
 /// What exporting a whole task wrote to disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskExport {
@@ -1241,55 +1123,61 @@ pub fn export_task_sources(
             format!("failed to create '{}': {source}", dir.display()),
         )
     })?;
+    // Getting the bytes out of the Artifact Service and phrasing a failure so a
+    // person can read it are the shell's job; deciding where a file belongs and
+    // writing the tree is not, so an export lands exactly where the CLI's `-o`
+    // would have put the same source (§5.8, DT-031).
     let mut summary = TaskExport::default();
-    let mut written = std::collections::HashSet::new();
+    let mut contents: Vec<(String, Vec<u8>)> = Vec::new();
     for artifact in &artifacts {
-        let Some(name) = export_file_name(artifact.display_name.as_str()) else {
-            summary.skipped.push(format!(
-                "{}: 文件名无法落到目录里",
-                artifact.display_name.as_str()
-            ));
-            continue;
-        };
-        let mut path = dir.to_path_buf();
-        let mut reader = match services.artifact_application.open(&artifact.id) {
-            Ok(reader) => reader,
-            Err(_) => {
-                summary.skipped.push(format!("{name}: 产物内容读不出来"));
-                continue;
-            }
-        };
-        let mut bytes = Vec::new();
-        if let Err(source) = reader.read_to_end(&mut bytes) {
-            summary.skipped.push(format!("{name}: 读失败（{source}）"));
-            continue;
-        }
-        let package = package_of_source(&String::from_utf8_lossy(&bytes)).unwrap_or_default();
-        for segment in package.split('.') {
-            if !segment.is_empty() {
-                path.push(segment);
-            }
-        }
-        path.push(&name);
-        if !written.insert(path.clone()) {
+        let display = artifact.display_name.as_str();
+        let Some(name) = export_file_name(display) else {
             summary
                 .skipped
-                .push(format!("{name}: 与已导出的文件同名，未覆盖它"));
+                .push(format!("{display}: 文件名无法落到目录里"));
             continue;
-        }
-        let outcome = std::fs::create_dir_all(path.parent().unwrap_or(dir))
-            .and_then(|()| std::fs::write(&path, &bytes));
-        match outcome {
-            Ok(()) => {
-                summary.files += 1;
-                summary.bytes += bytes.len() as u64;
-            }
-            Err(source) => summary
-                .skipped
-                .push(format!("{}: 写失败（{source}）", path.display())),
+        };
+        match read_artifact_source(services, &artifact.id) {
+            Ok(bytes) => contents.push((name, bytes)),
+            Err(reason) => summary.skipped.push(format!("{name}: {reason}")),
         }
     }
+    let written = write_source_tree(
+        dir,
+        contents
+            .iter()
+            .map(|(name, content)| SourceItem { name, content }),
+    );
+    summary.files = written.files;
+    summary.bytes = written.bytes;
+    for skip in written.skipped {
+        let reason = match skip.reason {
+            ExportSkipReason::BadName => "文件名无法落到目录里".to_owned(),
+            ExportSkipReason::Unreadable => "产物内容读不出来".to_owned(),
+            ExportSkipReason::ReadFailed(source) => format!("读失败（{source}）"),
+            ExportSkipReason::Clash => "与已导出的文件同名，未覆盖它".to_owned(),
+            ExportSkipReason::WriteFailed(source) => format!("写失败（{source}）"),
+        };
+        summary.skipped.push(format!("{}: {reason}", skip.name));
+    }
     Ok(summary)
+}
+
+/// Reads one artifact's whole content through the shared Artifact Service, returning
+/// the shell's own wording for why it could not be read.
+fn read_artifact_source(
+    services: &ApplicationServices,
+    id: &ArtifactId,
+) -> Result<Vec<u8>, String> {
+    let mut reader = services
+        .artifact_application
+        .open(id)
+        .map_err(|_| "产物内容读不出来".to_owned())?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|source| format!("读失败（{source}）"))?;
+    Ok(bytes)
 }
 
 /// The package a fully-qualified binary name carries, `None` for a default-package
@@ -1816,63 +1704,6 @@ mod tests {
         assert!(source_matches_class("Bar.java", "com.example.Foo$Bar"));
         assert!(!source_matches_class("Baz.java", "com.example.Foo"));
         assert!(!source_matches_class(".java", "com.example.Foo"));
-    }
-
-    #[test]
-    fn a_source_states_its_own_package_and_only_that_is_believed() {
-        // The explorer groups on these bytes, so this parser is where a careless read
-        // would file a hundred files under a folder none of them named.
-        assert_eq!(
-            package_of_source("package com.example;\n\npublic class A {}\n").as_deref(),
-            Some("com.example")
-        );
-        // Comments and whitespace are all a compilation unit may put ahead of the
-        // declaration (JVLS 7.3), so a licence header must not hide it.
-        assert_eq!(
-            package_of_source(
-                "/**\n * Copyright © 2026 somebody.\n */\n// noqa\npackage a.b.c;\nimport x.Y;\n"
-            )
-            .as_deref(),
-            Some("a.b.c")
-        );
-        // The default package declares nothing, which is an answer rather than a
-        // failure: the file belongs at the root.
-        assert_eq!(package_of_source("public class A {}\n"), None);
-        assert_eq!(package_of_source(""), None);
-        // A commented-out declaration is not a declaration.
-        assert_eq!(
-            package_of_source("// package com.example;\npublic class A {}"),
-            None
-        );
-        // `packageInfo` is an identifier that happens to begin with the keyword.
-        assert_eq!(package_of_source("String packageInfo = \"x\";"), None);
-        // A declaration that cannot be parsed is refused, not tidied up.
-        assert_eq!(package_of_source("package com..example;"), None);
-        assert_eq!(package_of_source("package 1bad;"), None);
-        assert_eq!(package_of_source("package com.example"), None);
-        // One split across lines still resolves, because the declaration ends at the
-        // semicolon rather than at the newline.
-        assert_eq!(
-            package_of_source("package com.\n    example;\n\npublic class A {}").as_deref(),
-            Some("com.example")
-        );
-    }
-
-    #[test]
-    fn an_export_name_cannot_escape_the_directory_it_was_given() {
-        assert_eq!(export_file_name("Foo.java").as_deref(), Some("Foo.java"));
-        // A display name carrying a path is reduced to its file, so the export writes
-        // where the reader chose and not next to it.
-        assert_eq!(
-            export_file_name("io/github/Foo.java").as_deref(),
-            Some("Foo.java")
-        );
-        assert_eq!(
-            export_file_name("C:\\..\\Foo.java").as_deref(),
-            Some("Foo.java")
-        );
-        assert_eq!(export_file_name(".."), None);
-        assert_eq!(export_file_name(""), None);
     }
 
     #[test]

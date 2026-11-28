@@ -4,29 +4,40 @@ The rules for explaining what Classveil recovered. The overriding principle:
 **an explanation is only as strong as the CLI field it cites.** Never let a
 command's `success` be read as "the source is complete and correct".
 
-## Recovery status → how to explain it (§9.1)
+## The four axes (§9.1)
 
-| Status | Where it appears | How to describe it |
+| Axis | Where | Values |
 |---|---|---|
-| `Complete` | task / result / class | The recovery *scope* finished. It does **not** mean the text matches the original source. |
-| `CompleteWithWarnings` | task | Completed, but non-fatal issues exist — read the diagnostics. |
-| `Partial` | task / result / class | Only part recovered. You **must** name what is missing or uncertain. |
-| `Unsupported` | result / class | A construct/semantic this version cannot handle. Not a success. |
-| `Failed` | task / result | Recovery failed; investigate via diagnostics before saying anything about the code. |
-| `Cancelled` | task | The task was stopped; never present it as a complete result. |
-| `Skipped` | class | Deliberately not processed. |
+| Command | envelope `status` | `success` \| `partial` \| `error` |
+| Run | `data.status` | `Completed` \| `CompletedWithWarnings` \| `Partial` \| `Failed` \| `Cancelled` \| `ResourceLimited` |
+| Class | `data.classes` | `{ total, completed, partial, failed }` |
+| Unit | `data.units[].status` | `Completed` \| `Partial` \| `Failed` \| `Cancelled` |
 
-## Reading counts faithfully (§ DT-010 discipline)
+Each axis answers a different question, and every one of them can disagree with the
+one above:
 
-From `result inspect`, `summary` separates class-level and method-level counts
-(`total_classes`, `completed_classes`, `partial_classes`, `unsupported_classes`,
-`failed_classes`, `skipped_classes`, and the parallel `*_methods`). Report them
-verbatim. Do not:
+- `status: success` + `data.status: Partial` is normal — the command did its job and
+  the recovery fell short. You must still name what is missing.
+- A **unit** `Completed` means its Java text was *generated*, not that the class
+  recovered cleanly. The **class** count is the fidelity signal.
+- `Unsupported` and `Approximate` recovery **collapse into `Partial`** in this
+  envelope: there is no `unsupported` bucket in `data.classes` and a unit never
+  reports `Unsupported`. So never say "nothing was unsupported" because the word is
+  absent — read the diagnostics.
+- `ResourceLimited` and `Cancelled` are not failures of the input; report the ceiling
+  or the stop, and never present either as a complete result.
+
+## Reading counts faithfully
+
+`data.classes` is the only whole-input figure: `total`, `completed`, `partial`
+(including unsupported), `failed`. Quote them verbatim. Do not:
 
 - collapse Partial into Failed (they are different — Partial recovered something),
-- promote Unsupported into a success,
-- infer the whole JAR is fine because one method recovered,
-- infer a whole class is fine because one method is `Complete`.
+- promote Unsupported into a success, or treat its absence as proof none existed,
+- infer the whole JAR is fine because one file recovered,
+- infer a whole class is fine because one method looks right,
+- divide `units.length` by `classes.total` to get a "rate": the two count different
+  populations (`java8` reports 18 classes and 19 units).
 
 ## Fidelity vs Quality — two separate axes (§9.2)
 
@@ -42,8 +53,10 @@ Never present them as one number.
 - readability, structural completeness, naming quality,
 - formatting/layout, compile-verification result, maintainability.
 
-A high Quality score does **not** imply high Fidelity. A generated file that
-compiles is **not** proof of semantic equivalence with the original program.
+A high Quality result does **not** imply high Fidelity. A generated file that
+compiles is **not** proof of semantic equivalence with the original program. The
+one-shot envelope carries no numeric quality score at all — quality claims must cite
+the source text and the diagnostics, not a number that is not there.
 
 ## Variable names & source truthfulness (§9.3)
 
@@ -51,32 +64,32 @@ Distinguish, and say which is which:
 
 - names kept from original Debug Metadata (trustworthy),
 - names inferred from bytecode/context (Classveil's invention),
-- Class/Method recovery naming,
 - synthetic-structure display names.
 
-Never present an inferred name as if it were the original source identifier. If
-the CLI output does not evidence that a name came from debug info, call it
-inferred.
+A `CV-RCV-VAR-006` diagnostic (stage `var`) is the CLI telling you the second
+category is in play: the input carried no `LocalVariableTable`, so those locals are
+**not** the original identifiers. Never present an inferred name as if it were the
+source name; if the output does not evidence debug info, call it inferred.
 
-## Quality conclusion template (§9.4)
+## Conclusion template (§9.4)
 
-Use a structure like this, but every value must come from a real query:
+Use a structure like this, but every value must come from a real run:
 
 ```
-Recovery status: Partial
+Run status:    Partial   (classes: total 18 / completed 8 / partial 10 / failed 0)
 
-Source Fidelity: <result + evidence summary, citing class/method ids>
-Source Quality:  <result + evidence summary>
+Source Fidelity: <result + evidence, citing class_id and diagnostic codes>
+Source Quality:  <result + evidence, from the generated text itself>
 
 Key limitations:
 - <e.g. some control flow could not be reliably structured>
-- <e.g. several local variable names are inferred>
-- <e.g. some methods' exception structures are only partly recovered>
+- <e.g. several local variable names are inferred (CV-RCV-VAR-006)>
+- <e.g. two classes produced no generated file at all>
 
 Suggested next steps:
-- inspect the diagnostics for the affected methods
-- cross-check against the bytecode / IR artifacts
+- re-run the affected classes alone with a larger --timeout
+- read the exported source against the bytecode offsets the diagnostics name
 ```
 
-This is a phrasing template only; it is invalid unless each bullet is backed by
-actual `result` / `diagnostic` / `artifact` output.
+This is a phrasing template only; it is invalid unless each line is backed by actual
+`data.classes` / `data.units` / `data.diagnostics` output from the run cited.

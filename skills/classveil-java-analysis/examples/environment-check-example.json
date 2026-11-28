@@ -1,19 +1,25 @@
 {
-  "schema_version": "1",
   "command": "doctor",
-  "status": "success",
   "data": {
     "healthy": true,
-    "platform": { "os": "macos", "architecture": "aarch64", "target": "aarch64-apple-darwin" },
-    "schema_version": 3,
     "paths": {
-      "data_root": "/Users/dev/Library/Application Support/Classveil",
-      "config_dir": "/Users/dev/Library/Application Support/Classveil/config",
-      "database": "/Users/dev/Library/Application Support/Classveil/classveil.db",
-      "artifacts": "/Users/dev/Library/Application Support/Classveil/artifacts",
-      "logs": "/Users/dev/Library/Application Support/Classveil/logs"
-    }
+      "artifacts": "/home/user/artifacts",
+      "config_dir": "/home/user/config",
+      "data_root": "/home/user",
+      "database": "/home/user/classveil.sqlite",
+      "logs": "/home/user/logs"
+    },
+    "platform": {
+      "architecture": "aarch64",
+      "os": "macos",
+      "target": "aarch64-apple-darwin"
+    },
+    "schema_version": 6
   },
   "error": null,
-  "meta": { "request_id": "req-8a41-1a20c1f0a11" }
+  "meta": {
+    "request_id": "req-7bb8-1a20bbf1683"
+  },
+  "schema_version": "1",
+  "status": "success"
 }

@@ -4,7 +4,11 @@
 //! tree, the §8.2 exit-code table, the §7.3 JSON envelope shape, the §7.4
 //! JSONL event stream and the §7.5 schema versioning. If one of these fails,
 //! the contract shipped to scripts and the Agent Skill changed — treat it as
-//! a breaking change requiring a schema-version bump, not a test to relax.
+//! a breaking change requiring a contract amendment, not a test to relax.
+//!
+//! The tree is the post-simplification set: everything that turns class bytes
+//! into Java runs one-shot, so no command here needs a project and no
+//! decompilation is allowed to leave a database behind (CT-007).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,6 +23,13 @@ fn corpus_class(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/corpus/java8")
         .join(format!("{name}.class"))
+}
+
+/// A class that declares `package com.example`, so its export path proves the
+/// writer builds one folder per package segment instead of flattening.
+fn packaged_class() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/pkg/com/example/Greeter.class")
 }
 
 /// A class compiled without `-g`, whose recovery therefore stays `Partial`.
@@ -63,14 +74,30 @@ fn classveil(home: &Path, args: &[&str]) -> Run {
     }
 }
 
-fn create_project(home: &Path, name: &str) -> String {
-    let r = classveil(
-        home,
-        &["--output", "json", "project", "create", "--name", name],
-    );
-    assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
-    r.data()["id"].as_str().expect("project id").to_string()
-}
+/// The first-level commands the published CLI accepts, and nothing else.
+const COMMANDS: [&str; 6] = [
+    "version",
+    "doctor",
+    "inspect",
+    "decompile",
+    "analyze",
+    "config",
+];
+
+/// Command families that were removed with the store-backed project/input/task
+/// model. They must stay absent: a help tree that quietly grows them back is a
+/// breaking contract change in the other direction.
+const RETIRED: [&str; 9] = [
+    "init",
+    "project",
+    "import",
+    "input",
+    "task",
+    "result",
+    "artifact",
+    "diagnostic",
+    "report",
+];
 
 // --- CT-001: the frozen top-level command tree (§4.2) ---
 
@@ -82,29 +109,51 @@ fn ct001_top_level_command_tree_is_frozen() {
         .expect("help must run");
     assert_eq!(out.status.code(), Some(0));
     let help = String::from_utf8_lossy(&out.stdout);
-    // Every first-level command of JRX-TECH-014 §4.2 must exist verbatim.
-    for required in [
-        "version",
-        "init",
-        "project",
-        "import",
-        "decompile",
-        "analyze",
-        "inspect",
-        "artifact",
-        "task",
-        "report",
-        "config",
-        "doctor",
-        "input",
-        "result",
-        "diagnostic",
-    ] {
-        assert!(
-            help.split_whitespace().any(|word| word == required),
-            "command '{required}' missing from the help tree:\n{help}"
+    let listed = listed_commands(&help);
+    // The published set, exactly: `help` is clap's own built-in.
+    let mut expected = COMMANDS.to_vec();
+    expected.push("help");
+    expected.sort_unstable();
+    assert_eq!(
+        listed, expected,
+        "the first-level command tree changed:\n{help}"
+    );
+
+    // Each retired family is rejected by the parser rather than shadowed by a
+    // `help`-style fallback: 2 ARGUMENT_ERROR is the published parser code.
+    let tmp = tempfile::tempdir().expect("temp");
+    for retired in RETIRED {
+        let r = classveil(tmp.path(), &[retired, "list"]);
+        assert_eq!(
+            r.status, 2,
+            "retired command '{retired}' still resolves:\n{}",
+            r.stdout
         );
     }
+}
+
+/// The names clap lists under `Commands:`, one per indented entry line.
+fn listed_commands(help: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        if line.trim_end() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        // Entry lines are indented; the section ends at the next blank line.
+        if !line.starts_with(' ') {
+            break;
+        }
+        if let Some(name) = line.split_whitespace().next() {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names
 }
 
 // --- CT-002: every command family answers --help with exit 0 ---
@@ -112,31 +161,25 @@ fn ct001_top_level_command_tree_is_frozen() {
 #[test]
 fn ct002_help_works_for_every_command_family() {
     let tmp = tempfile::tempdir().expect("temp");
+    // A home that does not exist yet: answering `--help` must not create it.
+    let home = tmp.path().join("unused-home");
     for family in [
         vec!["version"],
-        vec!["init"],
         vec!["doctor"],
-        vec!["project"],
-        vec!["import"],
-        vec!["import", "jar"],
-        vec!["input"],
         vec!["inspect"],
         vec!["decompile"],
         vec!["decompile", "class"],
+        vec!["decompile", "jar"],
+        vec!["decompile", "directory"],
         vec!["analyze"],
         vec!["analyze", "class"],
-        vec!["task"],
-        vec!["task", "list"],
-        vec!["result"],
-        vec!["artifact"],
-        vec!["artifact", "export"],
-        vec!["report"],
-        vec!["diagnostic"],
+        vec!["analyze", "directory"],
         vec!["config"],
+        vec!["config", "show"],
     ] {
         let mut args = family.clone();
         args.push("--help");
-        let r = classveil(tmp.path(), &args);
+        let r = classveil(&home, &args);
         assert_eq!(
             r.status,
             0,
@@ -150,81 +193,70 @@ fn ct002_help_works_for_every_command_family() {
             family.join(" ")
         );
     }
+    // `--help` never needs the store, so a home that cannot be created is fine.
+    assert!(!home.exists(), "--help created a data root: {home:?}");
 }
 
-// --- CT-003: new first-level commands are real, not stubs ---
+// --- CT-003: one-shot commands answer without a project ---
 
 #[test]
-fn ct003_init_import_inspect_analyze_report_round_trip() {
+fn ct003_inspect_and_decompile_round_trip_with_no_project() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-
-    // init: environment is initialized, schema and paths reported.
-    let init = classveil(home, &["--output", "json", "init"]);
-    assert_eq!(init.status, 0, "{}\n{}", init.stdout, init.stderr);
-    let doc = init.json();
-    assert_eq!(doc["command"], Value::String("init".into()));
-    assert!(doc["data"]["schema_version"].is_number());
-    assert!(doc["data"]["paths"]["data_root"].is_string());
-
-    let project = create_project(home, "contract");
-    let class = corpus_class("Constants");
+    let out_dir = tmp.path().join("src-out");
+    let class = packaged_class();
     let path = class.to_str().expect("utf8");
 
-    // import class: registers + scans, returns input + scan sections.
-    let import = classveil(
-        home,
-        &[
-            "--output",
-            "json",
-            "import",
-            "class",
-            path,
-            "--project",
-            &project,
-        ],
-    );
-    assert_eq!(import.status, 0, "{}\n{}", import.stdout, import.stderr);
-    let data = import.data();
-    assert!(data["input"]["id"].is_string());
-    assert!(data["scan"]["total_entries"].is_number());
-
-    // inspect: structure summary through the same input layer.
-    let inspect = classveil(
-        home,
-        &["--output", "json", "inspect", path, "--project", &project],
-    );
+    // inspect: the structure summary comes from a scan and writes nothing.
+    let inspect = classveil(home, &["--output", "json", "inspect", path]);
     assert_eq!(inspect.status, 0, "{}\n{}", inspect.stdout, inspect.stderr);
-    assert!(inspect.data()["scan"]["class_entries"].is_number());
+    let doc = inspect.json();
+    assert_eq!(doc["command"], Value::String("inspect".into()));
+    let data = inspect.data();
+    assert_eq!(data["input"], Value::String(path.to_string()));
+    assert_eq!(data["class_entries"], Value::from(1));
+    assert_eq!(data["total_entries"], Value::from(1));
 
-    // analyze --profile quick: pipeline task without generated source.
-    let analyze = classveil(
+    // decompile: runs, exports under the package the source declares.
+    let run = classveil(
         home,
         &[
             "--output",
             "json",
-            "analyze",
+            "decompile",
             "class",
             path,
-            "--project",
-            &project,
-            "--profile",
-            "quick",
+            "-o",
+            &out_dir.to_string_lossy(),
         ],
     );
-    assert_eq!(analyze.status, 0, "{}\n{}", analyze.stdout, analyze.stderr);
-    let task_id = analyze.data()["task"]["id"]
-        .as_str()
-        .expect("analyze returns the task")
-        .to_string();
+    assert_eq!(run.status, 0, "{}\n{}", run.stdout, run.stderr);
+    let doc = run.json();
+    assert_eq!(doc["command"], Value::String("decompile.class".into()));
+    let data = doc["data"].clone();
+    assert!(
+        data["run_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("run-"))
+    );
+    assert_eq!(data["kind"], Value::String("class".into()));
+    assert_eq!(data["classes"]["total"], Value::from(1));
+    assert_eq!(data["exported_count"], Value::from(1));
+    let unit = &data["units"][0];
+    assert_eq!(unit["package"], Value::String("com.example".into()));
+    assert!(unit["file"].as_str().is_some_and(|f| f.ends_with(".java")));
 
-    // report --task: composes result + counts + a published report artifact.
-    let report = classveil(home, &["--output", "json", "report", "--task", &task_id]);
-    assert_eq!(report.status, 0, "{}\n{}", report.stdout, report.stderr);
-    let data = report.data();
-    assert!(data["diagnostic_counts"]["total"].is_number());
-    assert!(data["report_artifact"].is_string());
-    assert!(data["artifacts"]["available"].is_number());
+    let exported = out_dir.join("com").join("example").join("Greeter.java");
+    assert!(
+        exported.exists(),
+        "export must build one folder per package segment, not flatten: {}",
+        list_tree(&out_dir)
+    );
+    let text = std::fs::read_to_string(&exported).expect("exported source");
+    assert!(
+        text.contains("package com.example;"),
+        "exported source lost its package declaration:\n{text}"
+    );
 }
 
 // --- CT-004: JSONL contract (§7.4/§7.5) ---
@@ -233,7 +265,6 @@ fn ct003_init_import_inspect_analyze_report_round_trip() {
 fn ct004_jsonl_stream_and_envelope_lines() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let project = create_project(home, "jsonl");
     let path = corpus_class("Constants");
     let path = path.to_str().expect("utf8");
 
@@ -250,19 +281,9 @@ fn ct004_jsonl_stream_and_envelope_lines() {
     assert_eq!(doc["schema_version"], Value::String("1".into()));
     assert_eq!(doc["status"], Value::String("success".into()));
 
-    // A long task in JSONL mode: the §7.4 event stream, terminal event last.
-    let run = classveil(
-        home,
-        &[
-            "--output",
-            "jsonl",
-            "decompile",
-            "class",
-            path,
-            "--project",
-            &project,
-        ],
-    );
+    // A one-shot run in JSONL mode: the §7.4 event stream, terminal event last,
+    // and no trailing envelope because the event lines already carry the outcome.
+    let run = classveil(home, &["--output", "jsonl", "decompile", "class", path]);
     assert!(
         run.status == 0 || run.status == 9,
         "decompile exited {}: {}",
@@ -281,11 +302,12 @@ fn ct004_jsonl_stream_and_envelope_lines() {
     assert!(last["task_id"].is_string());
     assert!(last["status"].is_string());
     assert!(last["success"].is_boolean());
-    // Middle events are only ever progress or diagnostic (§7.4 closed set here).
+    // A one-shot run reports no interim counts: the pipeline answers once, at the
+    // end, so inventing `progress` lines here would be the §7.6 violation.
     for event in &events[1..events.len() - 1] {
-        let kind = event["type"].as_str().unwrap_or_default();
-        assert!(
-            kind == "progress" || kind == "diagnostic",
+        assert_eq!(
+            event["type"],
+            Value::String("diagnostic".into()),
             "unexpected streamed event: {event}"
         );
     }
@@ -297,7 +319,6 @@ fn ct004_jsonl_stream_and_envelope_lines() {
 fn ct005_exit_code_table_matches_spec() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path();
-    let project = create_project(home, "codes");
 
     // 2 ARGUMENT_ERROR: parser rejects an unknown profile value.
     let bad = classveil(
@@ -308,8 +329,6 @@ fn ct005_exit_code_table_matches_spec() {
             "analyze",
             "class",
             corpus_class("Constants").to_str().unwrap(),
-            "--project",
-            &project,
             "--profile",
             "do-anything",
         ],
@@ -319,21 +338,24 @@ fn ct005_exit_code_table_matches_spec() {
     // 3 INPUT_ERROR: path does not exist.
     let missing = classveil(
         home,
-        &[
-            "--output",
-            "json",
-            "import",
-            "class",
-            "/no/such.class",
-            "--project",
-            &project,
-        ],
+        &["--output", "json", "decompile", "class", "/no/such.class"],
     );
     assert_eq!(missing.status, 3, "{}", missing.stdout);
 
-    // 10 NOT_FOUND: unknown object ids.
-    let ghost = classveil(home, &["--output", "json", "artifact", "show", "art-ghost"]);
-    assert_eq!(ghost.status, 10, "{}", ghost.stdout);
+    // 2 ARGUMENT_ERROR: a one-shot command no longer accepts --project at all.
+    let stale = classveil(
+        home,
+        &[
+            "--output",
+            "json",
+            "decompile",
+            "class",
+            corpus_class("Constants").to_str().unwrap(),
+            "--project",
+            "p-1",
+        ],
+    );
+    assert_eq!(stale.status, 2, "--project must be gone: {}", stale.stdout);
 
     // 9 PARTIAL_SUCCESS under --require-complete on partial output.
     let partial = classveil(
@@ -344,8 +366,6 @@ fn ct005_exit_code_table_matches_spec() {
             "decompile",
             "class",
             nodebug_class("Minimal").to_str().unwrap(),
-            "--project",
-            &project,
             "--require-complete",
         ],
     );
@@ -378,4 +398,102 @@ fn ct006_envelope_key_set_is_frozen() {
         "envelope key set changed — bump schema_version"
     );
     assert_eq!(doc["schema_version"], Value::String("1".into()));
+}
+
+// --- CT-007: a one-shot run persists nothing ---
+
+#[test]
+fn ct007_decompile_leaves_no_store_behind() {
+    let tmp = tempfile::tempdir().expect("temp");
+    // A home of its own, so anything the run persists is visible here.
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let out_dir = tmp.path().join("out");
+
+    for (name, args) in [
+        (
+            "inspect",
+            vec![
+                "--output",
+                "json",
+                "inspect",
+                packaged_class().to_str().unwrap(),
+            ],
+        ),
+        (
+            "decompile",
+            vec![
+                "--output",
+                "json",
+                "decompile",
+                "directory",
+                corpus_class("Constants")
+                    .parent()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "-o",
+                &out_dir.to_string_lossy(),
+                "--timeout",
+                "120",
+            ],
+        ),
+        (
+            "analyze",
+            vec![
+                "--output",
+                "json",
+                "analyze",
+                "class",
+                corpus_class("Constants").to_str().unwrap(),
+                "--profile",
+                "quick",
+            ],
+        ),
+    ] {
+        let r = classveil(&home, &args);
+        assert_eq!(r.status, 0, "{name} exited {}: {}", r.status, r.stderr);
+    }
+
+    // Nothing under the data root: no database, no artifact store, no log file.
+    let left = list_tree(&home);
+    assert_eq!(
+        left, "<empty>",
+        "a one-shot run persisted something:\n{left}"
+    );
+    // And the export really did happen, so the run was not a silent no-op.
+    assert!(
+        std::fs::read_dir(&out_dir).is_ok_and(|mut entries| entries.next().is_some()),
+        "the decompile export wrote no files: {}",
+        list_tree(&out_dir)
+    );
+}
+
+/// Renders a directory tree as a sorted, indented listing for assertion text.
+fn list_tree(root: &Path) -> String {
+    if !root.exists() {
+        return "<absent>".to_string();
+    }
+    let mut lines = Vec::new();
+    walk(root, 0, &mut lines);
+    if lines.is_empty() {
+        "<empty>".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn walk(dir: &Path, depth: usize, lines: &mut Vec<String>) {
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        lines.push(format!("{}{name}", "  ".repeat(depth)));
+        if entry.path().is_dir() {
+            walk(&entry.path(), depth + 1, lines);
+        }
+    }
 }

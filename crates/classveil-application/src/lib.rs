@@ -16,12 +16,14 @@ pub mod dto;
 pub mod error;
 pub mod input;
 pub mod memory;
+pub mod oneshot;
 pub mod pipeline;
 pub mod pipeline_engine;
 pub mod ports;
 pub mod repo;
 pub mod result;
 pub mod services;
+pub mod source_export;
 pub mod task;
 
 pub use artifact::{
@@ -58,6 +60,7 @@ pub use diagnostics::{
     sort_diagnostics,
 };
 pub use error::{ApplicationError, ErrorContext, UserFacingError};
+pub use oneshot::{OneshotDecompiler, OneshotReport, RecoveredSource};
 pub use pipeline::{
     ClassPipelineResult, ClassPipelineStatus, ExecutionGroup, ExecutionScope, MethodPipelineResult,
     PipelineDefinition, PipelineExecutionMetrics, PipelineExecutionPlan, PipelineFailurePolicy,
@@ -80,6 +83,10 @@ pub use result::{
 pub use services::{
     ArtifactService, ConfigurationService, DecompileService, DiagnosticsService, InputService,
     ProjectService, ResultService, TaskService,
+};
+pub use source_export::{
+    ExportSkip, ExportSkipReason, PACKAGE_SCAN_LINES, PackageClaim, SOURCE_HEAD, SourceExport,
+    SourceItem, export_file_name, package_of_source, write_source_tree,
 };
 pub use task::{
     InterruptionReason, RecoveryAction, ResourceBudget, RetryPolicy, TaskConfiguration,

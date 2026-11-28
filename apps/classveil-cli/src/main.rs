@@ -1,9 +1,10 @@
 //! Classveil CLI entry point (JRX-M5-WF-109).
 //!
-//! Startup boundary: resolve global options, build the shared
-//! `ApplicationContext` through the single Infrastructure bootstrap (WF-101),
-//! dispatch the command through Application Services, then format the result
-//! and translate it into an exit code. Results and JSON go to stdout; logs,
+//! Startup boundary: resolve global options, build the composition root the
+//! command actually needs — the store-free one-shot pipeline for anything that
+//! turns class bytes into Java, the full `ApplicationContext` for the commands
+//! that report on the persisted environment — then format the result and
+//! translate it into an exit code. Results and JSON go to stdout; logs,
 //! progress and human errors go to stderr (§14.4).
 
 #![forbid(unsafe_code)]
@@ -47,28 +48,28 @@ fn main() -> ExitCode {
         return run_without_context(&cli, &label, &request_id);
     }
 
-    // Composition root: the only Infrastructure entry the CLI uses.
+    // Composition root: which of the two the command runs against.
     let options = bootstrap_options(&cli);
+    if commands::needs_store(&cli.command) {
+        return run_stored(&cli, options, &label, &request_id);
+    }
+    run_oneshot(&cli, options, &label, &request_id)
+}
+
+/// Runs a command that reports on the persisted environment: directories, the
+/// database, the artifact store and the runtimes are all part of its answer.
+fn run_stored(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &str) -> ExitCode {
     let context = match ApplicationBootstrap::build(options) {
         Ok(context) => context,
         Err(startup) => {
             let error = CliError::from(&startup);
-            output::emit_error(cli.output, &label, &request_id, &error);
+            output::emit_error(cli.output, label, request_id, &error);
             return code(error.exit_code);
         }
     };
 
-    let result = commands::dispatch(&context, &cli.command, cli.output);
-    let exit = match result {
-        Ok(out) => {
-            output::emit(cli.output, &label, &request_id, &out);
-            out.exit_code
-        }
-        Err(error) => {
-            output::emit_error(cli.output, &label, &request_id, &error);
-            error.exit_code
-        }
-    };
+    let result = commands::dispatch_stored(&context, &cli.command, cli.output);
+    let exit = emit_result(cli, label, request_id, result);
 
     if let Err(shutdown) = context.shutdown(ShutdownPolicy::Graceful) {
         eprintln!(
@@ -77,6 +78,42 @@ fn main() -> ExitCode {
         );
     }
     code(exit)
+}
+
+/// Runs a command that turns class bytes into Java. The store-free composition
+/// opens no database, creates no directories and starts no runtime, so a
+/// decompilation leaves exactly what the user asked for and nothing else.
+fn run_oneshot(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &str) -> ExitCode {
+    let context = match ApplicationBootstrap::build_oneshot(&options) {
+        Ok(context) => std::sync::Arc::new(context),
+        Err(startup) => {
+            let error = CliError::from(&startup);
+            output::emit_error(cli.output, label, request_id, &error);
+            return code(error.exit_code);
+        }
+    };
+
+    let result =
+        commands::dispatch_oneshot(std::sync::Arc::clone(&context), &cli.command, cli.output);
+    code(emit_result(cli, label, request_id, result))
+}
+
+/// Emits one handler outcome on the right stream and returns its exit code.
+///
+/// An error keeps its own code even when the handler also produced data, because
+/// the exit code answers "did the caller get what it asked for" (§15.1).
+fn emit_result(cli: &Cli, label: &str, request_id: &str, result: commands::HandlerResult) -> i32 {
+    match result {
+        Ok(out) => {
+            let exit = out.exit_code;
+            output::emit(cli.output, label, request_id, &out);
+            exit
+        }
+        Err(error) => {
+            output::emit_error(cli.output, label, request_id, &error);
+            error.exit_code
+        }
+    }
 }
 
 /// Runs the context-free `version` command (§4.3 lightweight mode).

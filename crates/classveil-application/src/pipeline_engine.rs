@@ -296,9 +296,20 @@ impl EnginePipeline {
 
             // Publish each generated compilation unit as a first-class artifact
             // through the Artifact Application Service (§16.1, WF-107): the
-            // lifecycle row carries the task association so `artifact list`,
-            // export and verify all resolve the same id, and a publication
-            // failure surfaces as an error rather than a false success (§3.7).
+            // lifecycle row carries the task association so export and verify
+            // resolve the same id, and a publication failure surfaces as an error
+            // rather than a false success (§3.7). A one-shot run wires an in-memory
+            // artifact service, so this keeps the pipeline honest without keeping
+            // any residue on disk — the report carries the sources themselves.
+            //
+            // `generate_source: false` (the `quick` analysis profile, TECH-014
+            // §4.6) means the caller asked for analysis, not Java: no unit is
+            // published and none is carried out of the report. Source generation
+            // is an internal stage of recovery, so the recovery work still runs
+            // and the class/method roll-up is unaffected.
+            if !job.options.generate_source {
+                continue;
+            }
             for unit in &result.compilation_units {
                 let display_name = DisplayName::new(unit.file_name.clone())?;
                 let artifact_id = self.artifacts.create_publication(CreateArtifactRequest {
@@ -390,7 +401,11 @@ fn recovery_diagnostic(
 }
 
 /// Classifies a filesystem path into an [`InputSource`] (§3.2).
-fn classify_source(path: &Path) -> InputSource {
+///
+/// Public because the one-shot runner reports the detected kind to the caller and
+/// scans a path without building a job, so it needs the same rule the pipeline uses
+/// rather than a second, possibly divergent one.
+pub fn classify_source(path: &Path) -> InputSource {
     if path.is_dir() {
         return InputSource::Directory(path.to_path_buf());
     }

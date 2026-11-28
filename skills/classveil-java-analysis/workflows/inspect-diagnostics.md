@@ -1,51 +1,55 @@
 # Workflow: Inspect Diagnostics
 
-Mode: **Analyze**. Goal: explain *why* a task/class/method is Partial,
-Unsupported or Failed, using diagnostics (§7.6).
+Mode: **Analyze**. Goal: explain *why* a run, class or generated file is Partial,
+Unsupported or Failed, using diagnostics (§7.6). Diagnostics travel **inside the
+run's own envelope** — `data.diagnostics` — because a one-shot run stores nothing
+that could be queried afterwards.
 
 ## Steps
 
-1. Get the shape first — do not pull every diagnostic:
+1. Run the command whose outcome you are explaining and read
+   `data.diagnostics[]`:
 
    ```text
    Executable: classveil
-   Arguments:  diagnostic  count  --task  <TASK_ID>  --output  json
+   Arguments:  decompile  class  <PATH>  --output  json
    ```
-   `data` gives `{ total, fatal, error, warning, info, trace }`. If `total` is 0
-   there is nothing to cite — do not invent an explanation.
 
-2. Filter to the important severities:
+   Each entry is
+   `{ code, severity, message, class_id, method_id, stage, bytecode_offset }`.
 
-   ```text
-   Arguments:  diagnostic  list  --task <TASK_ID>  --severity warning,error  --limit 50  --output json
-   ```
-   Page with `--limit`; stop when `data.has_more` is false.
+   - `severity` — `Fatal` | `Error` | `Warning` | `Info` | `Trace`;
+   - `class_id` / `method_id` — may be `null`, and the same finding can appear once
+     at class level and once at method level: count *findings*, not rows;
+   - `stage` — which recovery stage raised it (`var` = local-variable recovery);
+   - `bytecode_offset` — the instruction it was raised at, when the stage reports one.
 
-3. Open the specific finding:
+2. Filter to what matters yourself: `Warning` and above explain a `Partial`,
+   `Info`/`Trace` usually do not. There is no `--severity`/`--limit` flag any more,
+   so select in the JSON you already have.
 
-   ```text
-   Arguments:  diagnostic  show  <DIAGNOSTIC_ID>  --output  json
-   ```
-   Read `category`, `title`, `message`, `context` (task/class/method ids),
-   `location` (`bytecode_offset`, `source_span`, `line`), and `evidence[]`
-   (with `reference` and `confidence`).
+3. Tie each finding to the source it affects: `class_id` → the matching entry in
+   `data.units[]` (`file`, `package`, `lines`); `method_id` → the method signature
+   inside that file; `bytecode_offset` → the bytecode position.
 
-4. If evidence points at an artifact, open it *through the CLI*:
-   `artifact show <ID>` / `artifact export <ID> --output-file <PATH>` (see
-   [export-artifacts.md](export-artifacts.md)). Never touch `storage_ref`.
+4. Read the findings together with `data.classes`: `partial > 0` alongside a
+   `CV-RCV-VAR-006`-style warning is the honest shape of *"the code is readable,
+   the names are inferred"*.
 
-5. Use `location.source_span` / `line` to tie the finding to the generated
-   source, and `bytecode_offset` to tie it to bytecode.
-
-6. Explain each problem with the exact diagnostic `code`/`message` and its
-   `evidence[].confidence` — see
+5. Explain each problem with the exact diagnostic `code`/`message` and what it does
+   *not* claim — see
    [diagnostic-reference.md](../references/diagnostic-reference.md).
 
 ## Rules
 
-- Never load all diagnostics unfiltered.
+- `data.diagnostics` is complete for the run: no page, no `has_more`. If it is
+  empty while the run is still `Partial`, say the run reported no explanation
+  rather than inventing one.
 - Quote the diagnostic; do not paraphrase a `warning` into "some issues".
-- Low-`confidence` evidence is an inference — say so.
-- Optionally produce a durable record:
-  `diagnostic export --task <TASK_ID> --format json [--output-file <PATH>]`
-  and cite the returned `artifact.artifact_id`.
+- Missing debug information (`LocalVariableTable`) means names are **inferred** —
+  an inference, not a recovered original.
+- With `--output jsonl` each diagnostic is also streamed as its own
+  `{ "type": "diagnostic", … }` line between `task_started` and `task_completed`,
+  so a long run can be explained while it works.
+- A durable record means keeping the run's JSON (`--output json` on stdout) or the
+  exported sources under `--output-dir`; there is no `diagnostic export`.

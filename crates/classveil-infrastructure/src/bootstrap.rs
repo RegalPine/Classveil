@@ -24,6 +24,7 @@ use classveil_application::memory::{
     MemoryArtifactRepository, MemoryConfigurationRepository, MemoryDiagnosticRepository,
     MemoryResultRepository,
 };
+use classveil_application::oneshot::OneshotDecompiler;
 use classveil_application::pipeline_engine::EnginePipeline;
 use classveil_application::ports::{PipelineExecutionPort, SystemClock, TaskQueuePort};
 use classveil_application::repo::ArtifactStorageReader;
@@ -362,5 +363,90 @@ impl ApplicationBootstrap {
             platform: current_platform(),
             _logging: logging,
         })
+    }
+
+    /// Builds the store-free one-shot context (§7.1, JRX-TECH-014 §8).
+    ///
+    /// [`Self::build`] is the full application: configuration, directory layout, a
+    /// SQLite metadata store, a content-addressed artifact store and two background
+    /// runtimes. `classveil decompile foo.jar -o src/` needs none of that machinery,
+    /// only the engine pipeline and the local file scanner — and running the full
+    /// startup for it creates a data root, a database file and worker threads the
+    /// user never asked for and cannot point at afterwards.
+    ///
+    /// What it keeps on purpose: the configuration precedence (§4.3), so
+    /// `--config`/`CLASSVEIL_*` still apply, and console logging, so `--verbose`
+    /// still means something. What it drops: every directory creation, the database
+    /// and its migrations, the artifact store and the runtimes. The pipeline is the
+    /// same [`EnginePipeline`] the persisted path builds, so one jar gets one answer
+    /// whichever entry point ran it.
+    pub fn build_oneshot(options: &BootstrapOptions) -> Result<EphemeralContext, BootstrapError> {
+        // 1. Configuration, with the same precedence and validation as a full boot
+        //    but no path resolution: nothing here is going to write a file it owns.
+        let mut config = match &options.config_path {
+            Some(path) => ApplicationConfig::load_optional(path)?,
+            None => ApplicationConfig::default(),
+        };
+        config.apply_env(&|key| std::env::var(key).ok());
+        config.apply_options(options);
+        config.validate()?;
+
+        // 2. Console logging only, and never a log file: `config.logging.file_enabled`
+        //    is overridden rather than honoured, because honouring it would mean
+        //    creating a logs directory, which is the first thing this entry point
+        //    exists to avoid.
+        let quiet = matches!(options.mode, ApplicationMode::Test);
+        let logging_config = LoggingConfig {
+            level: config.logging.level.clone(),
+            console_enabled: config.logging.console_enabled && !quiet,
+            file_enabled: false,
+            directory: None,
+        };
+        let logging = match init_logging(&logging_config) {
+            Ok(guard) => Some(guard),
+            Err(LoggingInitError::AlreadyInitialized) => None,
+            Err(error) => return Err(BootstrapError::Logging(error)),
+        };
+
+        // 3. The local input adapter is both the scanner and the content provider,
+        //    exactly as in the full composition; the pipeline publishes generated
+        //    source into memory instead of an artifact store.
+        let adapter = Arc::new(LocalInputAdapter::new());
+        let scanner: Arc<dyn InputScannerPort> = adapter.clone();
+        let content: Arc<dyn InputContentProviderPort> = adapter;
+        let decompiler = OneshotDecompiler::new(scanner, content);
+
+        Ok(EphemeralContext {
+            decompiler,
+            _logging: logging,
+        })
+    }
+}
+
+/// The store-free composition result, owned for the process lifetime (§8.2).
+///
+/// It deliberately exposes no `services`, no `database` and no `paths`: a one-shot
+/// run has no persisted state to reach, and offering a handle to none is clearer
+/// than offering one that returns nothing.
+pub struct EphemeralContext {
+    decompiler: OneshotDecompiler,
+    // Held so dropping the context flushes logging, as `ApplicationContext` does.
+    _logging: Option<LoggingGuard>,
+}
+
+impl EphemeralContext {
+    /// The runner to decompile or scan with.
+    pub fn decompiler(&self) -> &OneshotDecompiler {
+        &self.decompiler
+    }
+}
+
+impl std::fmt::Debug for EphemeralContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The adapter holds a logging guard and the pipeline its ports; there is no
+        // persisted state to identify it by, so say exactly that.
+        f.debug_struct("EphemeralContext")
+            .field("store", &"none")
+            .finish_non_exhaustive()
     }
 }

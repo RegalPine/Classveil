@@ -2,13 +2,12 @@
 name: classveil-java-analysis
 description: >
   Analyze Java class files, JAR archives and compiled Java applications using
-  Classveil. Supports static inspection, decompilation, task management, source
-  recovery, diagnostics and artifact inspection. Use when the user wants to
-  inspect compiled Java bytecode, recover Java source from a .class/.jar/
-  directory, track a decompilation task, read recovery results or diagnostics,
-  or export source and reports.
-skill_version: 1.2.0
-workflow_version: 1.2.0
+  Classveil. Supports static inspection, one-shot decompilation to a source tree,
+  profiled analysis and recovery diagnostics. Use when the user wants to inspect
+  compiled Java bytecode, recover Java source from a .class/.jar/directory, read
+  what a decompilation recovered, or export the sources of a run.
+skill_version: 1.3.0
+workflow_version: 1.3.0
 json_schema_version: "1"
 min_cli_version: 1.0.0-rc.1
 recommended_cli_version: ">=1.0.0-rc.1 <2.0.0"
@@ -28,28 +27,23 @@ authoritative contract (§13.1).
 
 ## Purpose
 
-Let an Agent with local command-execution complete Classveil workflows:
-environment checks, input inspection, decompilation, task tracking, result and
-diagnostic reading, and controlled artifact export — and produce evidence-based
-analysis reports without overstating what Classveil recovered.
+Let an Agent with local command-execution complete Classveil workflows: read a
+class, JAR or directory, recover Java source into a package-shaped directory
+tree, and produce an evidence-based analysis report without overstating what
+Classveil recovered. A decompilation is a command, not a project: no input has to
+be registered and nothing has to be persisted first.
 
 ## Capabilities
 
 | Capability | Command |
 |---|---|
 | Check the CLI is usable | `classveil doctor` |
-| Initialize the data environment | `classveil init` |
 | Query version / build info | `classveil version` |
-| Manage projects | `classveil project …` |
-| Import class/JAR/directory inputs | `classveil import …` |
-| Inspect & validate inputs | `classveil input …`, `classveil inspect` |
-| Submit a decompilation | `classveil decompile …` |
-| Run profiled static analysis | `classveil analyze …` |
-| Track / cancel / retry tasks | `classveil task …` |
-| Read results (Task/Class/Method) | `classveil result …` |
-| Generate a combined report | `classveil report` |
-| Browse / verify / export artifacts | `classveil artifact …` |
-| Query / count / export diagnostics | `classveil diagnostic …` |
+| Inspect an input's structure | `classveil inspect <PATH>` |
+| Recover Java source | `classveil decompile class\|jar\|directory <PATH> [-o <DIR>]` |
+| Run profiled static analysis | `classveil analyze class\|jar\|directory <PATH>` |
+| Read diagnostics of a run | the `data.diagnostics` of that run |
+| Export recovered source | `-o <DIR>` on the decompile command |
 | Inspect configuration | `classveil config …` |
 
 The Skill only uses commands that exist in the installed CLI. Never invent a
@@ -58,20 +52,19 @@ business command. Full parameter list: [references/cli-command-reference.md](ref
 ## Prerequisites
 
 Before the first real call, run the [workflows/environment-check.md](workflows/environment-check.md)
-workflow (version → init → doctor → config). In short:
+workflow (version → doctor → config). In short:
 
 1. `classveil` is executable in the environment.
 2. `classveil version --output json` returns a `product_version` that satisfies
    `min_cli_version`. If the version is incompatible, **stop** and tell the user
    why — do not fall back to guessed behaviour.
-3. `classveil init --output json` reports `initialized: true` with resolved paths.
-4. `classveil doctor --output json` reports `healthy: true` (data root, schema
-   version and paths resolve).
-5. The machine-readable JSON output channel works (`--output json`).
+3. `classveil doctor --output json` reports `healthy: true` (data root, schema
+   version and paths resolve). Only this step needs the data environment; a
+   decompilation does not.
+4. The machine-readable JSON output channel works (`--output json`).
 
 ```bash
 classveil version --output json
-classveil init    --output json
 classveil doctor  --output json
 ```
 
@@ -86,11 +79,11 @@ limits and logging configuration the current invocation will honour.
 
 | Mode | When | Does |
 |---|---|---|
-| Inspect | User only wants to see the input's structure | `input inspect`, read the manifest; **no** decompile |
-| Decompile | User wants recovered source | `decompile …` then `result`/`artifact` |
-| Analyze | User wants diagnosis / structure / quality | Decompile then `diagnostic`/`result`/`artifact` |
+| Inspect | User only wants to see the input's structure | `inspect <PATH>`, read the manifest; **no** decompile |
+| Decompile | User wants recovered source | `decompile … -o <DIR>`, read `classes`/`units`/`diagnostics` |
+| Analyze | User wants diagnosis / structure / quality | `analyze … --profile quick`, read `diagnostics` (no source generated) |
 
-Never run a high-cost full analysis just because it "might be useful". Match the
+Never run a full-source decompilation just because it "might be useful". Match the
 mode to the request; see [references/workflow-guide.md](references/workflow-guide.md).
 
 ## Workflow Selection
@@ -103,8 +96,8 @@ mode to the request; see [references/workflow-guide.md](references/workflow-guid
 | Decompile one class | [workflows/decompile-class.md](workflows/decompile-class.md) |
 | Decompile an archive / directory | [workflows/decompile-archive.md](workflows/decompile-archive.md) |
 | Read / explain results | [workflows/analyze-results.md](workflows/analyze-results.md) |
-| Troubleshoot a task | [workflows/inspect-diagnostics.md](workflows/inspect-diagnostics.md) |
-| Export source & reports | [workflows/export-artifacts.md](workflows/export-artifacts.md) |
+| Troubleshoot a failed or partial run | [workflows/inspect-diagnostics.md](workflows/inspect-diagnostics.md) |
+| Export source to a package tree | [workflows/export-artifacts.md](workflows/export-artifacts.md) |
 
 ## CLI Invocation Rules
 
@@ -112,11 +105,10 @@ mode to the request; see [references/workflow-guide.md](references/workflow-guid
   build a shell string from user input. `sh -c "classveil decompile ${USER_INPUT}"`
   is forbidden (§5.1).
 - Pass every path/identifier as its own argument.
-- For machine-readable output add `--output json`. Use `--home <dir>` to select
-  the data root; do not rely on the Agent's current working directory for
-  artifacts.
-- Use the exact flag names in the reference — e.g. export uses `--output-file`,
-  because the global `--output` selects the presentation format.
+- For machine-readable output add `--output json`. Give the export destination
+  with `-o <DIR>`, and never expect `--home` to matter for a decompilation.
+- Use the exact flag names in the reference — the destination flag is
+  `--output-dir`, because the global `--output` selects the presentation format.
 
 ## JSON Output Rules
 
@@ -125,7 +117,7 @@ Every command emits **one** JSON envelope on stdout under `--output json`:
 ```json
 {
   "schema_version": "1",
-  "command": "result.inspect",
+  "command": "decompile.class",
   "status": "success",
   "data": {},
   "error": null,
@@ -136,17 +128,20 @@ Every command emits **one** JSON envelope on stdout under `--output json`:
 `status` is `success`, `partial` or `error`. Progress and logs go to **stderr**,
 never stdout — parse stdout JSON only, then combine it with the process exit
 code. For long tasks `--output jsonl` streams one JSON object per line
-(`task_started` / `progress` / `diagnostic` / `task_completed`); a streamed run
-emits **no** final envelope — the event lines carry the outcome. Full contract:
+(`task_started` / `diagnostic` / `task_completed`); a streamed run emits **no**
+final envelope — the event lines carry the outcome. Full contract:
 [references/json-output-contract.md](references/json-output-contract.md).
 
 ## Result Interpretation
 
-Command status, Task status, Result status and Method recovery status are four
-different things. A command can *succeed* and still return a `Partial` class.
-Never describe incomplete recovery as complete, never treat `Unsupported` as
-success, never equate a quality score with semantic correctness, and never pass
-off inferred variable names as original source names.
+Command status, run status, class status and unit (file) status are four
+different things. A command can *succeed* and still return a `Partial` class, and
+a unit can be reported `Completed` — meaning its Java text was generated — while
+the class it belongs to stayed `Partial`, because unit status describes
+generation and class status describes recovery fidelity. Never describe incomplete
+recovery as complete, never treat `Unsupported` as success, never equate a quality
+score with semantic correctness, and never pass off inferred variable names as
+original source names.
 Rules: [references/result-interpretation.md](references/result-interpretation.md).
 
 ## Safety Constraints
@@ -160,8 +155,8 @@ the authorization checklist: [references/safety-and-limitations.md](references/s
 
 Judge outcomes from **all** of: process exit code, stdout JSON, `status`, the
 `error` object and diagnostics — never by whether stderr is empty. Exit codes
-(0 success, 3 input, 5 storage, 6 analysis, 8 cancelled, 9 partial,
-10 not-found, 11 integrity, 12 internal — frozen in
+(0 success, 3 input, 5 storage, 6 analysis, 7 resource, 8 cancelled, 9 partial,
+11 integrity, 12 internal — frozen in
 `docs/engineering/contracts/cli-contract-v1.md`) and per-category
 Agent responses: [references/cli-command-reference.md](references/cli-command-reference.md#exit-codes).
 

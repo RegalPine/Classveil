@@ -1,49 +1,55 @@
 # Workflow: Inspect Input
 
 Mode: **Inspect**. Goal: describe an input's structure and safety *without*
-decompiling. (§7.2)
+decompiling and *without* writing anything. (§7.2)
 
 ## Preconditions
 
 ```text
 classveil version --output json     # confirm product_version ≥ min_cli_version
-classveil doctor  --output json     # confirm data.healthy == true
 ```
 
-If the version is incompatible, **stop**.
+`doctor` is only needed when the user also asks about the installation itself:
+`inspect` runs one-shot and never opens the data root. If the version is
+incompatible, **stop**.
 
 ## Steps
 
-1. Ensure a Project exists (inspect registers an input under a project):
+1. Inspect the path. It is its own argv element — never shell-interpolated. The
+   shape of the path decides the classification: `.jar`/`.zip` → archive, a
+   directory → directory, anything else → class file.
 
    ```text
    Executable: classveil
-   Arguments:  project  create  --name  <NAME>  --output  json
-   ```
-   Save `data.id` as `<PROJECT_ID>`.
-
-2. Inspect the input (path is its own argv element — never shell-interpolated):
-
-   ```text
-   Executable: classveil
-   Arguments:  input  inspect  --project  <PROJECT_ID>  <PATH>  --output  json
+   Arguments:  inspect  <PATH>  --output  json
    ```
 
-3. Read the result:
+2. Read the envelope `data`:
 
-   - `data.input.source_kind` — `ClassFile` | `JarArchive` | `ZipArchive` | `Directory`.
-   - `data.input.status` — `Ready` means it can be decompiled.
-   - `data.scan.total_entries` / `class_entries` / `rejected_entries`.
-   - `data.scan.status` — e.g. `Complete`; anything else ⇒ read `data.scan.diagnostics`
-     (each `{ code, message, warning }`).
+   - `input` — the path exactly as the user gave it;
+   - `source_hash` `{ algorithm, value }` | `null` — `null` for a directory,
+     which has no single content hash;
+   - `total_entries` / `class_entries` / `rejected_entries` — counts for the
+     **whole** input;
+   - `entries[]` — at most 25 items, each
+     `{ binary_name, size, status, locator }`;
+   - `listed` — how many of the counted entries are shown, so a long manifest is
+     never silently truncated in its totals;
+   - `warnings[]` — `{ code, message }` scan findings.
 
-4. Summarise for the user: type, entry counts, class counts, rejected count and
-   any scan warnings.
+   An entry's `status` is `Accepted` or a rejection reason. `locator` says where
+   the class came from — `StandaloneFile` for a loose file, an archive entry for
+   a JAR/ZIP member.
+
+3. Summarise for the user: input kind, entry counts, class counts, rejected count
+   and any warnings.
 
 ## Decision
 
-- Inspect **never** submits a decompile task.
-- Only proceed to `decompile-class` / `decompile-archive` if the user asked for
-  source and the input reached `Ready`.
-- If `rejected_entries > 0` or scan warnings exist, mention them before
-  recommending a decompile.
+- Inspect **never** decompiles, exports or registers the input anywhere.
+- Only proceed to [decompile-class.md](decompile-class.md) /
+  [decompile-archive.md](decompile-archive.md) if the user asked for source.
+- If `rejected_entries > 0` or `warnings` is non-empty, mention them before
+  recommending a decompile — the counts are honest, so quote them.
+- Re-running `inspect` costs one scan and is the cheap way to re-check an input
+  after the user says they fixed it.

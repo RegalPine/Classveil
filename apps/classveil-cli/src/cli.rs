@@ -1,16 +1,21 @@
-//! Clap command tree and global options (JRX-M5-WF-109 §3, §5).
+//! Clap command tree and global options (JRX-TECH-014 §3, §5).
 //!
-//! The parser models only presentation: every command carries user arguments
-//! and maps onto an Application Service call in `commands`. No business rule
-//! and no engine type live here (§1.1).
+//! The parser models only presentation: every command maps onto an Application
+//! call in `commands`. No business rule and no engine type live here (§1.1).
+//!
+//! The surface is what a decompiler needs and nothing more: point it at a
+//! class/JAR/directory, get Java back. The project/input/task/result/artifact
+//! vocabulary the Application layer also offers is deliberately absent — a
+//! one-shot run has no persisted state for those concepts to name, and asking a
+//! user to create a project before reading one class file puts the machinery
+//! ahead of the result (§4.2 revision).
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Output presentation format. Agent Skill and scripts use `json` (§5.2);
-/// `jsonl` adds the line-oriented event stream of §7.4 for long tasks
-/// (M6-WF-04 contract freeze, JRX-TECH-014).
+/// `jsonl` adds the line-oriented event stream of §7.4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     /// Human-readable text (default).
@@ -25,10 +30,11 @@ pub enum OutputFormat {
 #[derive(Debug, Parser)]
 #[command(
     name = "classveil",
-    about = "Java Reverse Engineering & Decompilation Workbench"
+    about = "Java decompiler — point it at a class, JAR or directory"
 )]
 pub struct Cli {
-    /// Classveil data root directory (§5.1).
+    /// Data root for `config` and `doctor`, which report the persisted
+    /// environment; the decompilation commands never read or write it (§5.1).
     #[arg(long, global = true)]
     pub home: Option<PathBuf>,
     /// Output format; defaults to `human` (§5.2).
@@ -51,37 +57,17 @@ pub struct Cli {
     pub command: Commands,
 }
 
-/// Top-level commands (JRX-TECH-014 §4.2/§4.3, frozen by M6-WF-04).
+/// Top-level commands (§4.2/§4.3).
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Print build version information.
     Version,
-    /// Initialize the local data environment (directories + schema, §4.2).
-    Init,
     /// Report environment and startup health.
     Doctor,
-    /// Manage projects.
-    Project {
-        #[command(subcommand)]
-        command: ProjectCommand,
-    },
-    /// Import Java inputs (register + validate + scan, §4.3).
-    Import {
-        #[command(subcommand)]
-        command: ImportCommand,
-    },
-    /// Inspect and validate inputs.
-    Input {
-        #[command(subcommand)]
-        command: InputCommand,
-    },
     /// Inspect a class file's structure (header, pool, members, §4.2).
     Inspect {
         /// Class/JAR/ZIP/directory path to inspect.
         path: PathBuf,
-        /// Owning project id (inputs are always attributable, §4.2 revision).
-        #[arg(long)]
-        project: String,
     },
     /// Decompile a class, JAR or directory.
     Decompile {
@@ -93,64 +79,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: AnalyzeCommand,
     },
-    /// Query, cancel and retry tasks.
-    Task {
-        #[command(subcommand)]
-        command: TaskCommand,
-    },
-    /// Query decompilation results.
-    Result {
-        #[command(subcommand)]
-        command: ResultCommand,
-    },
-    /// Browse, export and verify artifacts.
-    Artifact {
-        #[command(subcommand)]
-        command: ArtifactCommand,
-    },
-    /// Generate and export a combined quality/diagnostic report (§4.2).
-    Report {
-        /// Report the latest task of this project.
-        #[arg(long)]
-        project: Option<String>,
-        /// Report this specific task (wins over `--project`).
-        #[arg(long)]
-        task: Option<String>,
-        /// Materialize the published report artifact at this path.
-        #[arg(long = "output-file")]
-        output_file: Option<PathBuf>,
-    },
-    /// Query, count and export diagnostics.
-    Diagnostic {
-        #[command(subcommand)]
-        command: DiagnosticCommand,
-    },
     /// Inspect configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-}
-
-/// `classveil import ...` (§4.3): registers and scans without decompiling.
-#[derive(Debug, Subcommand)]
-pub enum ImportCommand {
-    /// Import a single `.class` file.
-    Class(ImportArgs),
-    /// Import a `.jar` / `.zip` archive.
-    Jar(ImportArgs),
-    /// Import a directory of class files.
-    Directory(ImportArgs),
-}
-
-/// Shared import arguments.
-#[derive(Debug, clap::Args)]
-pub struct ImportArgs {
-    /// Input path to register, validate and scan.
-    pub path: PathBuf,
-    /// Owning project id.
-    #[arg(long)]
-    pub project: String,
 }
 
 /// `classveil analyze ...` (§4.6). Profile names are a closed enum; analysis
@@ -170,13 +103,10 @@ pub enum AnalyzeCommand {
 pub struct AnalyzeArgs {
     /// Input path to analyze.
     pub path: PathBuf,
-    /// Owning project id (required so the task is attributable).
-    #[arg(long)]
-    pub project: String,
     /// Analysis profile (closed set, §4.6).
     #[arg(long, value_enum, default_value_t = AnalysisProfile::Standard)]
     pub profile: AnalysisProfile,
-    /// Upper bound, in seconds, to wait for the task before timing out.
+    /// Upper bound, in seconds, to wait for the run before timing out.
     #[arg(long, default_value_t = 300)]
     pub timeout: u64,
 }
@@ -191,52 +121,6 @@ pub enum AnalysisProfile {
     Standard,
     /// Standard plus the bytecode-to-source map.
     Deep,
-}
-
-/// `classveil project ...` (§6).
-#[derive(Debug, Subcommand)]
-pub enum ProjectCommand {
-    /// Create a project.
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        path: Option<PathBuf>,
-    },
-    /// List projects.
-    List {
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-        #[arg(long, default_value_t = 0)]
-        offset: u64,
-    },
-    /// Show one project.
-    Show { id: String },
-    /// Delete a project; refuses without `--force` when non-interactive (§6.4).
-    Delete {
-        id: String,
-        #[arg(long)]
-        force: bool,
-    },
-}
-
-/// `classveil input ...` (§7).
-#[derive(Debug, Subcommand)]
-pub enum InputCommand {
-    /// Register, validate and scan an input, reporting structure and safety.
-    Inspect {
-        #[arg(long)]
-        project: String,
-        path: PathBuf,
-    },
-    /// Run input-layer safety and structure validation only.
-    Validate {
-        #[arg(long)]
-        project: String,
-        path: PathBuf,
-    },
 }
 
 /// `classveil decompile ...` (§8).
@@ -255,116 +139,33 @@ pub enum DecompileCommand {
 pub struct DecompileArgs {
     /// Input path to decompile.
     pub path: PathBuf,
-    /// Owning project id (required so the task is attributable).
-    #[arg(long)]
-    pub project: String,
-    /// Directory to export generated sources into.
-    #[arg(long)]
+    /// Directory to write the generated sources into, one folder per package.
+    /// Without it the run still reports every unit, but writes nothing.
+    #[arg(short = 'o', long)]
     pub output_dir: Option<PathBuf>,
     /// Target Java class-file version override.
     #[arg(long)]
     pub target_version: Option<u16>,
     /// Generate the quality report (default on).
-    #[arg(long, default_value_t = true)]
+    ///
+    /// The published contract (§8.4) types this as `--quality-report BOOL`, so the
+    /// flag takes a value: a presence-only switch pinned to `true` could never
+    /// express the negative case and made the option decorative.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
     pub quality_report: bool,
     /// Fail with a dedicated exit code when any class is only partial (§15.2).
     #[arg(long)]
     pub require_complete: bool,
-    /// Upper bound, in seconds, to wait for the task before timing out.
+    /// Upper bound, in seconds, to wait for the run before timing out.
     #[arg(long, default_value_t = 300)]
     pub timeout: u64,
-}
-
-/// `classveil task ...` (§9).
-#[derive(Debug, Subcommand)]
-pub enum TaskCommand {
-    /// List tasks of a project.
-    List {
-        #[arg(long)]
-        project: String,
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-    },
-    /// Show one task.
-    Show { id: String },
-    /// Request cancellation of a task (§9.3).
-    Cancel { id: String },
-    /// Retry a task by creating a new execution (§9.4).
-    Retry { id: String },
-}
-
-/// `classveil result ...` (§10).
-#[derive(Debug, Subcommand)]
-pub enum ResultCommand {
-    /// List the class summaries of a task result.
-    List {
-        #[arg(long)]
-        task: String,
-    },
-    /// Show one result by id.
-    Show { id: String },
-    /// Inspect a task's structured result (WF-106) (§10.3).
-    Inspect {
-        #[arg(long)]
-        task: String,
-    },
-}
-
-/// `classveil artifact ...` (§11).
-#[derive(Debug, Subcommand)]
-pub enum ArtifactCommand {
-    /// List artifacts of a task.
-    List {
-        #[arg(long)]
-        task: String,
-    },
-    /// Show one artifact.
-    Show { id: String },
-    /// Export one artifact to a file (§11.3).
-    ///
-    /// The path flag is `--output-file`, not `--output`: the global `--output`
-    /// selects the JSON/human presentation format (§5.1), so the export target
-    /// needs a distinct name (§11.3 example uses `--output`, which collides).
-    Export {
-        id: String,
-        #[arg(long = "output-file")]
-        output_file: PathBuf,
-    },
-    /// Verify one artifact's integrity through the Artifact Service (§11.4).
-    Verify { id: String },
-}
-
-/// `classveil diagnostic ...` (§12).
-#[derive(Debug, Subcommand)]
-pub enum DiagnosticCommand {
-    /// List diagnostics for a task.
-    List {
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        severity: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-    },
-    /// Show one diagnostic.
-    Show { id: String },
-    /// Count diagnostics for a task (§12.3).
-    Count {
-        #[arg(long)]
-        task: String,
-    },
-    /// Export a diagnostic report as an artifact (§12.4).
-    ///
-    /// `--output-file` names the destination; the global `--output` selects the
-    /// presentation format (§5.1), so the two must not share a name.
-    Export {
-        #[arg(long)]
-        task: String,
-        #[arg(long, default_value = "json")]
-        format: String,
-        #[arg(long = "output-file")]
-        output_file: Option<PathBuf>,
-    },
 }
 
 /// `classveil config ...` (§13).
@@ -376,4 +177,66 @@ pub enum ConfigCommand {
     Validate,
     /// Show resolved platform paths (§13.3).
     Path,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Commands, DecompileCommand};
+
+    use clap::Parser;
+
+    /// The `quality_report` value of a parsed `decompile class` command.
+    fn parsed_quality_report(argv: &[&str]) -> bool {
+        let cli = Cli::try_parse_from(std::iter::once("classveil").chain(argv.iter().copied()))
+            .unwrap_or_else(|e| panic!("{argv:?} rejected: {e}"));
+        let Commands::Decompile {
+            command: DecompileCommand::Class(args),
+        } = cli.command
+        else {
+            panic!("expected `decompile class`, got {:?}", cli.command);
+        };
+        args.quality_report
+    }
+
+    #[test]
+    fn quality_report_is_a_value_option_not_a_pinned_switch() {
+        // §8.4 types it as `--quality-report BOOL`, so the negative case has to be
+        // reachable; a switch pinned to true made the documented option inert.
+        assert!(parsed_quality_report(&["decompile", "class", "a.class"]));
+        assert!(parsed_quality_report(&[
+            "decompile",
+            "class",
+            "a.class",
+            "--quality-report"
+        ]));
+        assert!(!parsed_quality_report(&[
+            "decompile",
+            "class",
+            "a.class",
+            "--quality-report",
+            "false"
+        ]));
+        assert!(!parsed_quality_report(&[
+            "decompile",
+            "class",
+            "a.class",
+            "--quality-report=false"
+        ]));
+    }
+
+    #[test]
+    fn a_rejected_quality_report_value_is_a_parse_error() {
+        // Never guess a boolean: `maybe` has to fail rather than read as false.
+        assert!(
+            Cli::try_parse_from([
+                "classveil",
+                "decompile",
+                "class",
+                "a.class",
+                "--quality-report",
+                "maybe"
+            ])
+            .is_err()
+        );
+    }
 }

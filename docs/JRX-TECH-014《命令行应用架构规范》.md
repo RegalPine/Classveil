@@ -257,6 +257,13 @@ Command Handler 只能负责编排：
 
 ### 4.2 一级命令
 
+> **已实施命令面以 `docs/engineering/contracts/cli-contract-v1.md` §2 为准**（v1 一次性
+> 命令面修订，2026-11-28）。CLI 实际交付的一级命令为 `decompile`、`analyze`、`inspect`、
+> `version`、`config`、`doctor`：一次调用读入输入、恢复源码、写出结果并退出，不创建
+> project/input/task，因此下表中的 `init`、`project`、`import`、`artifact`、`task`、
+> `report` 以及 `result`、`diagnostic` 均未实现，传入即返回退出码 2。本表保留原设计以便
+> 追溯，不作为实现依据。
+
 V1 建议定义以下一级命令：
 
 | 命令 | 职责 |
@@ -1250,6 +1257,7 @@ CLI 必须遵循统一 Resource Governance：
 | JRX-TECH-014-ADR-012 | Agent 集成 | CLI + Skill |
 | JRX-TECH-014-ADR-013 | 配置格式 | TOML |
 | JRX-TECH-014-ADR-014 | Shell Completion | V1 支持主流 Shell |
+| JRX-TECH-014-ADR-015 | 反编译/分析/查看命令的执行形态 | 一次性执行：不建 project/input/task，不进 Task Runtime，不写 SQLite；Task Runtime 与存储层保留给桌面端与后续批量场景 |
 
 ---
 

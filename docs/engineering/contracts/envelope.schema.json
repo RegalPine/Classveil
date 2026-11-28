@@ -15,12 +15,12 @@
     "command": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)*$",
-      "description": "Dotted command label, e.g. project.create, decompile.class, diagnostic.count, version, doctor."
+      "description": "Dotted command label, e.g. version, doctor, inspect, decompile.class, analyze.directory, config.path."
     },
     "status": {
       "type": "string",
       "enum": ["success", "partial", "error"],
-      "description": "Command outcome category. Describes the command, not the decompilation completeness."
+      "description": "Command outcome category. For the one-shot run commands it tracks recovery completeness: a run whose data.status is Partial always reports partial (cli-contract-v1.md §3, §5)."
     },
     "data": {
       "description": "Command payload; object/array per command, null when status is error.",

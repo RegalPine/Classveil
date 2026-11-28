@@ -55,7 +55,7 @@ impl CommandOutput {
             status: Status::Success,
             data,
             human: human.into(),
-            exit_code: 0,
+            exit_code: crate::error::exit::SUCCESS,
             streamed: false,
         }
     }
@@ -168,27 +168,6 @@ pub fn emit_event(event: Value) {
 #[must_use]
 pub fn ev_task_started(task_id: &str, input: &str) -> Value {
     json!({"type": "task_started", "task_id": task_id, "input": input})
-}
-
-/// `progress` — only real runtime counts; unknowns are omitted, never
-/// estimated (§7.4, §7.6).
-#[must_use]
-pub fn ev_progress(
-    task_id: &str,
-    stage: Option<&str>,
-    completed: Option<u64>,
-    total: Option<u64>,
-) -> Value {
-    let mut event = json!({"type": "progress", "task_id": task_id});
-    let obj = event.as_object_mut().expect("json object");
-    if let Some(stage) = stage {
-        obj.insert("stage".into(), json!(stage));
-    }
-    if let (Some(done), Some(all)) = (completed, total) {
-        obj.insert("completed".into(), json!(done));
-        obj.insert("total".into(), json!(all));
-    }
-    event
 }
 
 /// `diagnostic` — one normalized diagnostic of the finished task (§7.4).

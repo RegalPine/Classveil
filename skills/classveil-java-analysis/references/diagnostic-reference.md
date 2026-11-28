@@ -1,79 +1,92 @@
 # Diagnostic Reference
 
-Diagnostics explain *why* a result is what it is. They are the evidence layer
-for any Partial / Unsupported / Failed claim. Query them before you explain a
-recovery gap.
+Diagnostics explain *why* a run is what it is. They are the evidence layer for any
+Partial / Failed claim. A one-shot run carries its findings **inside its own
+envelope** (`data.diagnostics`) — there is nothing stored to query afterwards, so
+"inspect the diagnostics" always means "read the run you just made" (or make it
+again). (M6-WF-07 revision.)
 
 ## Reading order (§7.6)
 
-1. `diagnostic count --task <ID>` — get the severity distribution first.
-2. `diagnostic list --task <ID> --severity warning,error` — filter; never pull
-   everything unfiltered into context.
-3. `diagnostic show <ID>` — open the specific finding, its `location` and
-   `evidence`.
-4. Follow `evidence[].reference` / `context.artifact_id` to the relevant
-   artifact only when needed.
-5. Use `location.source_span` / `location.line` to tie a finding to generated
-   source; use `location.bytecode_offset` to tie it to bytecode.
+1. Read `data.status` and `data.classes` — the shape of the outcome.
+2. Read `data.diagnostics[]` filtered to `Warning` and `Error` — those are what
+   explain a shortfall.
+3. Tie each one to its `class_id` and to the generated file in `data.units[]`.
+4. Use `bytecode_offset` to point at the instruction when the stage reports one, and
+   the exported `.java` text to point at the code the user will read.
+5. Quote the `code` and the `message`; add your own reading only as a labelled
+   inference (§12.3).
 
-`--severity` accepts comma-separated values: `trace,info,warning,error,fatal`.
-
-## Severity (§9.1 mapping)
-
-| Severity | Meaning | Agent handling |
-|---|---|---|
-| `trace` | auxiliary analysis detail | usually ignore in the summary |
-| `info` | normal but noteworthy | mention only if relevant |
-| `warning` | a risk or an incomplete result | surface it; likely explains Partial |
-| `error` | the unit could not complete normally | surface it; blocks a "complete" claim |
-| `fatal` | the task / critical path cannot continue | escalate; task likely Failed |
-
-## Diagnostic fields (real, from `diagnostic show` / `list`)
+## The record (real, from `data.diagnostics[]`)
 
 ```jsonc
 {
-  "id": "…",
-  "code": { "…": "…" },        // the rule that fired (has a stable Display form)
-  "severity": "warning",
-  "category": "SourceRecovery", // Input | ClassParsing | JvmSemantic | ControlFlow |
-                                // DataFlow | TypeAnalysis | SourceRecovery |
-                                // SourceGeneration | QualityAssessment | Artifact |
-                                // Task | Configuration
-  "title": "…",
-  "message": "…",
-  "origin": { "component": "…", "component_version": "…", "rule_version": "…" },
-  "context": {
-    "task_id": "…", "result_id": "…", "class_id": "…",
-    "method_id": "…", "stage_id": "…", "artifact_id": "…"
-  },
-  "location": {
-    "class_name": "…", "method_name": "…", "method_descriptor": "…",
-    "bytecode_offset": 42, "source_span": { "…": "…" }, "line": 17
-  },
-  "evidence": [
-    { "evidence_type": "…", "description": "…", "reference": "…", "confidence": "…" }
-  ],
-  "status": "active",           // active | resolved | suppressed
-  "fingerprint": "…",           // dedup key
-  "created_at": 1795493402123,
-  "version": 0
+  "code": "CV-RCV-VAR-006",     // stable CV-RCV-* rule id (never invented here)
+  "severity": "Warning",        // Trace | Info | Warning | Error | Fatal
+  "message": "Color.values:()[LColor; has no LocalVariableTable; local variables are left unrecovered (§11.1, AC-021)",
+  "class_id": "Color",          // always present
+  "method_id": null,            // set only when the finding is method-scoped
+  "stage": "var",               // the recovery stage that raised it
+  "bytecode_offset": null       // set only when the stage recorded one
 }
 ```
 
+These seven keys are the whole record. There is no `id`, no `category`, no
+`evidence[]` with a confidence field and no `status: active|resolved|suppressed` —
+an earlier version of this document described stored diagnostic rows, and the
+one-shot surface does not emit them. Do not cite fields that are not there.
+
+## Severity
+
+| Severity | Meaning | Handling |
+|---|---|---|
+| `Trace` | auxiliary analysis detail | ignore in the summary |
+| `Info` | normal but noteworthy | mention when it explains a gap |
+| `Warning` | a risk or an incomplete result | surface it; usually the reason for `Partial` |
+| `Error` | this unit could not complete normally | surface it; blocks any "complete" claim |
+| `Fatal` | the run cannot continue | escalate; the run is usually `Failed` |
+
+Severity is **per finding, not per code**: `CV-RCV-VAR-006` appears as `Warning`
+when a whole method has no `LocalVariableTable` and as `Info` when one slot lacks an
+entry. Never hard-code "code X is a warning".
+
+## Codes seen in this project's corpus
+
+| Code | Stage | What it says |
+|---|---|---|
+| `CV-RCV-VAR-006` | `var` | locals are unrecovered / a slot has no name, so names are **inferred** |
+| `CV-RCV-VAR-002` | `var` | a slot's lifetime overlaps two variables — binding is ambiguous |
+| `CV-RCV-EXC-003` | `exc` | a catch-all handler was preserved, not inferred as `finally` |
+| `CV-RCV-EXC-010` | `exc` | re-throw and wrapped throw cannot be distinguished |
+| `CV-RCV-CTRL-001` | `ctrl` | control flow of a region is inconsistent/incomplete, so it could not be structured |
+| `CV-RCV-GEN-001` | `gen` | source was generated with unknown nodes preserved as comments |
+| `CV-RCV-ORCH-002` | `orch` | class parsing failed (carries the upstream reason verbatim) |
+| `CV-RCV-ORCH-003` | `orch` | one method has no recoverable body (abstract/native); declaration preserved |
+| `CV-RCV-ORCH-006` | `orch` | the class recovered with approximate content and no stage finding was recorded — the aggregation says so instead |
+
+`CV-RCV-ORCH-006` is the clearest case of the status trap: its message literally
+reads *"AST Partial, generation Complete"*, which is why a unit can be `Completed`
+while the class is `Partial`. The authoritative code list lives in
+`docs/engineering/error-codes.md`; new codes are additive.
+
 ## Interpretation rules
 
-- A `warning` on a class/method is usually the concrete reason the status is
-  `Partial`. Quote it — do not paraphrase it into "some issues".
-- An `error`/`fatal` means you cannot claim success for that unit; say so.
-- `status: resolved/suppressed` diagnostics are historical context, not current
-  blockers — reflect that.
-- `evidence[].confidence` qualifies how sure Classveil is; a low-confidence
-  piece of evidence is an *inference*, label it as such (§12.3).
-- Never invent a diagnostic code, message or count. If `count.total` is 0,
-  there is nothing to cite — do not fabricate an explanation.
+- A `Warning` on a class is usually the concrete reason its status is `Partial`.
+  Quote it — do not paraphrase it into "some issues".
+- An `Error`/`Fatal` means you cannot claim success for that unit; say so.
+- `data.diagnostics` is complete for the run; no page, no `has_more`, no `--limit`.
+- Never invent a diagnostic code, message or count. If `data.diagnostics` is empty
+  and the run is still `Partial`, the run reported **no** explanation — say that
+  rather than fabricating one.
+- Findings repeat: the same rule can fire once per method and once for the class.
+  Report distinct causes, not row counts.
 
-## Exporting
+## Streaming and keeping a record
 
-`diagnostic export --task <ID> --format json|jsonl|text [--output-file <PATH>]`
-publishes a report artifact (cite its `artifact_id`) and optionally writes it to
-a file. Use this for a full record; use `list`/`show` for interactive reading.
+Under `--output jsonl`, each finding is also one stdout line as
+`{"type":"diagnostic","code":…,"severity":…,"message":…}` while the run works, so a
+long job can be explained before it finishes; the full record is still the final
+envelope's `data.diagnostics`.
+
+There is no `diagnostic export`. To keep a durable record, save the run's JSON, or
+export the sources with `-o` and cite `run_id` plus the codes in the report.

@@ -1,56 +1,52 @@
 {
-  "schema_version": "1",
-  "command": "diagnostic.list",
-  "status": "success",
+  "command": "decompile.class",
   "data": {
-    "items": [
+    "classes": {
+      "completed": 0,
+      "failed": 0,
+      "partial": 1,
+      "total": 1
+    },
+    "diagnostics": [
       {
-        "id": "dia-18eadfbc7ddd3250-7",
-        "code": "CV-DIA-SRC-0007",
+        "bytecode_offset": null,
+        "class_id": "Minimal",
+        "code": "CV-RCV-VAR-006",
+        "message": "Minimal.<init>:()V has no LocalVariableTable; local variables are left unrecovered (§11.1, AC-021)",
+        "method_id": null,
         "severity": "Warning",
-        "category": "SourceRecovery",
-        "title": "Exception structure only partially recovered",
-        "message": "The try/catch region could not be fully restructured; the recovered source preserves the reachable semantics only.",
-        "origin": {
-          "component": "SourceRecovery",
-          "component_version": "1.0.0",
-          "rule_version": "1.0.0"
-        },
-        "context": {
-          "task_id": "task-18eadfbc7ddd3250-1",
-          "result_id": "res-18eadfbc7ddd3250-4",
-          "class_id": "Constants",
-          "method_id": "Constants.compute(I)I",
-          "stage_id": "java_source_recovery",
-          "artifact_id": null
-        },
-        "location": {
-          "class_name": "Constants",
-          "method_name": "compute",
-          "method_descriptor": "(I)I",
-          "bytecode_offset": 42,
-          "source_span": null,
-          "line": 17
-        },
-        "evidence": [
-          {
-            "evidence_type": "CfgShape",
-            "description": "Two merge points could not be expressed as structured control flow.",
-            "reference": null,
-            "confidence": "Medium"
-          }
-        ],
-        "status": "Active",
-        "fingerprint": "0f3a9c…",
-        "created_at": 1795493402123,
-        "version": 0
+        "stage": "var"
+      },
+      {
+        "bytecode_offset": null,
+        "class_id": "Minimal",
+        "code": "CV-RCV-VAR-006",
+        "message": "Minimal.<init>:()V has no LocalVariableTable; local variables are left unrecovered (§11.1, AC-021)",
+        "method_id": "method:Minimal:<init>:()V",
+        "severity": "Warning",
+        "stage": "var"
       }
     ],
-    "limit": 50,
-    "offset": 0,
-    "total": 1,
-    "has_more": false
+    "export_skipped": null,
+    "exported_count": null,
+    "exported_dir": null,
+    "input": "tests/corpus/java8-nodebug/Minimal.class",
+    "kind": "class",
+    "run_id": "run-1a2218b4285",
+    "status": "Partial",
+    "units": [
+      {
+        "file": "Minimal.java",
+        "lines": 4,
+        "package": "",
+        "status": "Completed"
+      }
+    ]
   },
   "error": null,
-  "meta": { "request_id": "req-7bbc-1a20bbf1690" }
+  "meta": {
+    "request_id": "req-7bb8-1a20bbf1683"
+  },
+  "schema_version": "1",
+  "status": "partial"
 }

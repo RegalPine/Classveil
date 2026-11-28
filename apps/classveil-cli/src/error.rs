@@ -34,10 +34,6 @@ pub mod exit {
     pub const DATA_INTEGRITY: i32 = 11;
     /// Internal error (12 INTERNAL_ERROR).
     pub const INTERNAL: i32 = 12;
-
-    /// Deprecated alias kept so export sites read by their domain word;
-    /// resolves to the §8.2 STORAGE number above.
-    pub const ARTIFACT: i32 = STORAGE;
 }
 
 /// The stable CLI error surfaced to users and scripts (§19.1).
@@ -257,8 +253,9 @@ mod tests {
         ];
         codes.sort_unstable();
         assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-        // ARTIFACT 是存储的领域别名，不是第十四个码。
-        assert_eq!(exit::ARTIFACT, exit::STORAGE);
+        // 5 曾以 `ARTIFACT` 别名导出，因为 artifact 读写会走它。反编译不再
+        // 经过 artifact 存储，别名就失去了所指，故连同契约文档一并移除；
+        // 十三码集合本身保持不变。
     }
 
     #[test]

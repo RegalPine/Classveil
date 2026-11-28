@@ -1,25 +1,33 @@
 {
-  "schema_version": "1",
-  "command": "input.inspect",
-  "status": "success",
+  "command": "inspect",
   "data": {
-    "input": {
-      "id": "in-18eadfb9219d0f68-0",
-      "project_id": "prj-18eadfb92048e948-0",
-      "source_kind": "ClassFile",
-      "source_name": "Constants.class",
-      "status": "Ready",
-      "class_count": null
+    "class_entries": 1,
+    "entries": [
+      {
+        "binary_name": "Greeter",
+        "locator": {
+          "StandaloneFile": {
+            "path": "tests/corpus/pkg/com/example/Greeter.class"
+          }
+        },
+        "size": 812,
+        "status": "Accepted"
+      }
+    ],
+    "input": "tests/corpus/pkg/com/example/Greeter.class",
+    "listed": 1,
+    "rejected_entries": 0,
+    "source_hash": {
+      "algorithm": "Sha256",
+      "value": "1c6c71837e3dafb1beacdb843f9ce8858445ab9979ecf6c7941925ef2d3d9b92"
     },
-    "scan": {
-      "input_id": "in-18eadfb9219d0f68-0",
-      "status": "Complete",
-      "total_entries": 1,
-      "class_entries": 1,
-      "rejected_entries": 0,
-      "diagnostics": []
-    }
+    "total_entries": 1,
+    "warnings": []
   },
   "error": null,
-  "meta": { "request_id": "req-7593-1a20bbedda5" }
+  "meta": {
+    "request_id": "req-7bb8-1a20bbf1683"
+  },
+  "schema_version": "1",
+  "status": "success"
 }
