@@ -296,6 +296,15 @@ pub struct MethodPipelineResult {
 pub struct ClassPipelineResult {
     /// Class binary name.
     pub class_id: String,
+    /// Package the class sits in, `None` for a default-package class (§5.6).
+    ///
+    /// Reported by the pipeline because the class's own binary name states it; the
+    /// result store persists it so every consumer — CLI `result show`, the desktop
+    /// package tree, an Agent reading a result back — groups classes without having
+    /// to re-derive the answer. `#[serde(default)]` keeps results stored before the
+    /// field existed readable.
+    #[serde(default)]
+    pub package_name: Option<String>,
     /// Rolled-up class status.
     pub status: ClassPipelineStatus,
     /// Method results.
@@ -973,6 +982,7 @@ mod tests {
         );
         let classes = vec![ClassPipelineResult {
             class_id: "C".into(),
+            package_name: None,
             status: ClassPipelineStatus::Cancelled,
             method_results: methods,
             artifacts: Vec::new(),
@@ -1007,6 +1017,7 @@ mod tests {
         );
         let classes = vec![ClassPipelineResult {
             class_id: "C".into(),
+            package_name: None,
             status: ClassPipelineStatus::CompletedWithWarnings,
             method_results: methods,
             artifacts: Vec::new(),

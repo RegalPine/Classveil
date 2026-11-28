@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use classveil_engine::recovery::model::declarations::split_binary_name;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
@@ -542,7 +543,13 @@ impl DefaultResultMapper {
         method: &MethodPipelineResult,
     ) -> MethodResult {
         MethodResult {
-            id: crate::common::MethodResultId::from(method.method_id.as_str()),
+            // Scoped by the class result, because a method id is content-derived:
+            // two tasks that decompile the same jar declare the same method, and
+            // one primary key between them makes the second publication abort its
+            // whole transaction and lose every row of its result (§16.2).
+            id: crate::common::MethodResultId::from(
+                format!("{class_result_id}#{}", method.method_id).as_str(),
+            ),
             class_result_id: class_result_id.clone(),
             method_id: method.method_id.clone(),
             identity: split_method_id(&method.method_id),
@@ -555,7 +562,11 @@ impl DefaultResultMapper {
     }
 
     fn class_of(&self, task_result_id: &ResultId, class: &ClassPipelineResult) -> ClassResult {
-        let id = crate::common::ClassResultId::from(class.class_id.as_str());
+        // Same rule one level up: the class id states *which class*, not *which
+        // run reported it*, so the task result has to carry the difference.
+        let id = crate::common::ClassResultId::from(
+            format!("{task_result_id}#{}", class.class_id).as_str(),
+        );
         let method_results: Vec<MethodResult> = class
             .method_results
             .iter()
@@ -575,7 +586,13 @@ impl DefaultResultMapper {
             task_result_id: task_result_id.clone(),
             class_id: class.class_id.clone(),
             class_name: Some(class.class_id.clone()),
-            package_name: None,
+            // The pipeline reports the package, and a class's binary name states it
+            // either way — the fallback keeps a caller that left the field unset from
+            // persisting a class result no consumer can group (§5.6).
+            package_name: class
+                .package_name
+                .clone()
+                .or_else(|| split_binary_name(&class.class_id).0),
             status: class_status_from_pipeline(class.status),
             method_summary: method_summary_of(&method_results),
             method_results,
@@ -1110,6 +1127,9 @@ mod tests {
     ) -> ClassPipelineResult {
         ClassPipelineResult {
             class_id: id.into(),
+            // Left unset on purpose: `class_of` still has to report a package for the
+            // id it is given, which is the half of the chain a fixture like this tests.
+            package_name: None,
             status,
             method_results: methods,
             artifacts: vec![format!("tasks/t/{id}.java")],
@@ -1153,6 +1173,101 @@ mod tests {
             MethodResultStatus::Unsupported
         );
         assert_ne!(snapshot.result.status, ResultStatus::Complete);
+    }
+
+    #[test]
+    fn the_package_a_class_carries_is_persisted_with_the_class() {
+        // The desktop's package tree groups on this column. Until the pipeline carried
+        // the field the mapper wrote `None` for every class — 176 of 176 rows in a real
+        // database — so nothing downstream could group a class by package at all.
+        let mapper = DefaultResultMapper::new();
+        let mut reported = class(
+            "com.demo.Alpha",
+            ClassPipelineStatus::Completed,
+            vec![method("com.demo.Alpha.run:()V", StageStatus::Completed)],
+        );
+        reported.package_name = Some("com.demo".into());
+        let snapshot = mapper
+            .map(&pipeline_result(PipelineStatus::Completed, vec![reported]))
+            .expect("map");
+        assert_eq!(
+            snapshot.class_results[0].package_name.as_deref(),
+            Some("com.demo"),
+            "the value the pipeline reported has to survive the mapping"
+        );
+
+        // A caller that leaves it unset still gets the package its own binary name
+        // states, rather than a row no tree can place.
+        let unset = class(
+            "io.x.Y",
+            ClassPipelineStatus::Completed,
+            vec![method("io.x.Y.run:()V", StageStatus::Completed)],
+        );
+        let snapshot = mapper
+            .map(&pipeline_result(PipelineStatus::Completed, vec![unset]))
+            .expect("map");
+        assert_eq!(
+            snapshot.class_results[0].package_name.as_deref(),
+            Some("io.x")
+        );
+
+        // A default-package class reports no package rather than an empty label.
+        let root = class(
+            "Foo",
+            ClassPipelineStatus::Completed,
+            vec![method("Foo.run:()V", StageStatus::Completed)],
+        );
+        let snapshot = mapper
+            .map(&pipeline_result(PipelineStatus::Completed, vec![root]))
+            .expect("map");
+        assert_eq!(snapshot.class_results[0].package_name, None);
+    }
+
+    #[test]
+    fn two_tasks_naming_the_same_class_do_not_claim_one_class_result_id() {
+        // Both ids used to be content-derived, so a second run over the same jar
+        // inserted a primary key a first run already owned and SQLite aborted the
+        // whole publication transaction. In a real database that is how 56 of 61
+        // tasks ended up with artifacts and no result rows: only the first run of
+        // any input could keep a result at all.
+        let mapper = DefaultResultMapper::new();
+        let classes = || {
+            vec![class(
+                "com.demo.Alpha",
+                ClassPipelineStatus::Completed,
+                vec![method("com.demo.Alpha.run:()V", StageStatus::Completed)],
+            )]
+        };
+        let first = mapper
+            .map(&pipeline_result(PipelineStatus::Completed, classes()))
+            .expect("first run maps");
+        let mut rerun = pipeline_result(PipelineStatus::Completed, classes());
+        rerun.task_id = TaskId::from("task-2");
+        let second = mapper
+            .map(&rerun)
+            .expect("a re-run of the same input maps too");
+        assert_ne!(first.result.id, second.result.id, "a result is per task");
+        assert_ne!(
+            first.class_results[0].id, second.class_results[0].id,
+            "the same class reported by two tasks is two rows, not one key fought over"
+        );
+        assert_ne!(
+            first.class_results[0].method_results[0].id,
+            second.class_results[0].method_results[0].id,
+            "and the same method one level down"
+        );
+
+        // The other half: the same task mapped twice must keep the same ids, which
+        // is what lets a re-publish replace its own rows instead of duplicating
+        // them (§15.3).
+        let again = mapper
+            .map(&pipeline_result(PipelineStatus::Completed, classes()))
+            .expect("republish maps");
+        assert_eq!(first.class_results[0].id, again.class_results[0].id);
+        assert_eq!(
+            first.class_results[0].method_results[0].id,
+            again.class_results[0].method_results[0].id
+        );
     }
 
     fn method_result(id: &str, status: MethodResultStatus) -> MethodResult {

@@ -398,6 +398,15 @@ impl Workbench {
                 .flex_col()
                 .overflow_y_scroll()
                 .track_scroll(&self.class_scroll)
+                // The grouping is missing because the files' own headers have not
+                // been read, not because the jar has no packages — said rather than
+                // left to be inferred. It goes *above* the rows on purpose: a flat
+                // list of a hundred files would otherwise push the sentence below the
+                // fold, where it explains nothing to the reader who needs it (§9.3).
+                .children(
+                    self.explorer_note()
+                        .map(|note| widgets::caption(p, note).px(pt(space::SM))),
+                )
                 .children(rows.into_iter().map(|row| {
                     match row {
                         // A package folds on its arrow, and pressing anywhere else on the
@@ -590,15 +599,12 @@ impl Workbench {
                             .into_any_element(),
                     }
                 }))
-                // The grouping is missing because the class rows are, not because
-                // the jar has no packages — said rather than left to be inferred.
                 .children(
-                    self.explorer_note()
-                        .map(|note| widgets::caption(p, note).px(pt(space::SM))),
-                )
-                .children(
-                    (files.is_empty())
-                        .then(|| widgets::caption(p, "没有已生成的源文件").px(pt(space::SM))),
+                    files
+                        .is_empty()
+                        .then(|| self.explorer_empty_line())
+                        .flatten()
+                        .map(|line| widgets::caption(p, &line).px(pt(space::SM))),
                 ),
         );
 
@@ -713,8 +719,24 @@ impl Workbench {
                 ButtonKind::Primary,
                 Mark::Clipboard,
                 "导出当前 .java",
+                Some(widgets::press(
+                    export_entity.clone(),
+                    move |this, _window, _app| {
+                        this.export_active_source(&export_dir);
+                    },
+                )),
+            ))
+            // The task-level export writes `io/github/…/Foo.java` where the file
+            // above writes one flat name: a decompiler's output is only useful if it
+            // can be compiled again, and the folder layout is part of that (§5.8).
+            .child(widgets::button_mark(
+                "browser-export-task",
+                p,
+                ButtonKind::Text(Tone::Primary),
+                Mark::Folder,
+                "按包导出整任务",
                 Some(widgets::press(export_entity, move |this, _window, _app| {
-                    this.export_active_source(&export_dir);
+                    this.export_task();
                 })),
             ))
             .into_any_element()

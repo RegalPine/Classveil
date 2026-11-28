@@ -79,6 +79,9 @@ impl TaskQueuePort for FakeQueue {
 
 struct FakePipeline {
     fail: bool,
+    /// Reports classes nowhere: the mapper refuses to fabricate a result from an
+    /// empty class set, which is how a run reaches the publication-failure path.
+    no_class_detail: bool,
 }
 
 impl PipelineExecutionPort for FakePipeline {
@@ -120,19 +123,24 @@ impl PipelineExecutionPort for FakePipeline {
                     task_id: job.task_id.clone(),
                     input_id: classveil_application::common::InputId::from(job.task_id.as_str()),
                     status: classveil_application::pipeline::PipelineStatus::Completed,
-                    class_results: vec![classveil_application::pipeline::ClassPipelineResult {
-                        class_id: "Foo".into(),
-                        status: classveil_application::pipeline::ClassPipelineStatus::Completed,
-                        method_results: vec![
-                            classveil_application::pipeline::MethodPipelineResult {
-                                method_id: "Foo.run:()V".into(),
-                                status: classveil_application::pipeline::StageStatus::Completed,
-                                has_body: true,
-                            },
-                        ],
-                        artifacts: vec!["tasks/t/Foo.java".into()],
-                        diagnostic_count: 0,
-                    }],
+                    class_results: if self.no_class_detail {
+                        Vec::new()
+                    } else {
+                        vec![classveil_application::pipeline::ClassPipelineResult {
+                            class_id: "Foo".into(),
+                            package_name: None,
+                            status: classveil_application::pipeline::ClassPipelineStatus::Completed,
+                            method_results: vec![
+                                classveil_application::pipeline::MethodPipelineResult {
+                                    method_id: "Foo.run:()V".into(),
+                                    status: classveil_application::pipeline::StageStatus::Completed,
+                                    has_body: true,
+                                },
+                            ],
+                            artifacts: vec!["tasks/t/Foo.java".into()],
+                            diagnostic_count: 0,
+                        }]
+                    },
                     metrics: classveil_application::pipeline::PipelineExecutionMetrics::default(),
                 },
             })
@@ -204,6 +212,12 @@ struct Harness {
 }
 
 fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
+    harness_with(queue_mode, pipeline_fail, false)
+}
+
+/// The same wiring with the pipeline's class detail switched off, so a test can
+/// drive the publication path that fails rather than the one that succeeds.
+fn harness_with(queue_mode: QueueMode, pipeline_fail: bool, no_class_detail: bool) -> Harness {
     let artifacts = Arc::new(MemoryArtifactRepository::default());
     let diagnostics = Arc::new(MemoryDiagnosticRepository::default());
     let cancelled = Arc::new(Mutex::new(Vec::new()));
@@ -233,6 +247,7 @@ fn harness(queue_mode: QueueMode, pipeline_fail: bool) -> Harness {
         }),
         pipeline: Arc::new(FakePipeline {
             fail: pipeline_fail,
+            no_class_detail,
         }),
         scanner: Arc::new(FakeScanner),
         rich_results: Arc::clone(&rich) as Arc<dyn classveil_application::ResultRepository>,
@@ -783,4 +798,75 @@ fn app_svc_016_run_findings_are_ingested_with_context() {
         .expect("count");
     assert_eq!(counts.warning, 1);
     assert_eq!(counts.total, 1);
+}
+
+// --- APP-SVC-017: a publication that fails is recorded, not swallowed -------
+
+/// JRX-M5-WF-106 §16.3: when the artifacts are published but the result save
+/// fails, the run keeps its status *and* the missing publication is recorded.
+/// A dropped `Err` here is what made 56 real tasks list their files flat with
+/// nothing saying the class index was gone.
+#[test]
+fn app_svc_017_a_failed_publication_leaves_a_finding() {
+    let harness = harness_with(QueueMode::RunNow, false, true);
+    let temp = tempfile::tempdir().expect("temp");
+    let (project_id, input_id, _guard) = ready_input(&harness.services, temp.path());
+
+    let submission = harness
+        .services
+        .decompile
+        .submit_decompile(decompile_request(&project_id, &input_id))
+        .expect("submit");
+    let task_id = submission.task_id;
+
+    // The run itself is untouched by the publication failure (§16.3).
+    let task = harness.services.task.get_task(&task_id).expect("get task");
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert!(
+        harness
+            .services
+            .result_rich
+            .get_task_result(&task_id)
+            .expect("read")
+            .is_none(),
+        "no result is fabricated out of a run that reported no class detail"
+    );
+
+    let page = harness
+        .services
+        .diagnostics_application
+        .query(classveil_application::diagnostics::DiagnosticQuery {
+            filter: classveil_application::diagnostics::DiagnosticFilter {
+                task_id: Some(task_id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("query diagnostics");
+    let publication = page
+        .items
+        .iter()
+        .find(|item| {
+            item.origin.component
+                == classveil_application::diagnostics::DiagnosticSource::Application
+        })
+        .expect("the failed publication is queryable, not dropped");
+    assert_eq!(
+        publication.category,
+        classveil_application::diagnostics::DiagnosticCategory::Internal
+    );
+    assert_eq!(
+        publication.severity,
+        classveil_application::diagnostics::DiagnosticSeverity::Warning,
+        "the run produced its sources, so this is an incomplete result rather than a failed one"
+    );
+    assert!(
+        publication.message.contains("not published"),
+        "the finding says what is missing: {}",
+        publication.message
+    );
+    assert!(
+        !publication.code.as_str().is_empty() && !publication.fingerprint.is_empty(),
+        "identity and dedup are assigned by ingest like any other finding (§15.2)"
+    );
 }

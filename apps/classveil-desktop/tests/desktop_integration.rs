@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use classveil_application::artifact::{
+    ArtifactFormat, ArtifactRole, ArtifactType, CreateArtifactRequest, DisplayName,
+};
 use classveil_application::assembly::ApplicationServices;
-use classveil_application::common::{ArtifactId, ProjectId, TaskId, TaskStatus};
+use classveil_application::common::{ArtifactId, MAX_PAGE_SIZE, ProjectId, TaskId, TaskStatus};
 use classveil_application::dto::{CreateProjectRequest, DecompileOptions, InputSource};
 use classveil_desktop::bootstrap::DesktopBootstrap;
 use classveil_desktop::message::{CompletedSummary, DesktopMessage};
@@ -89,11 +92,25 @@ fn run_decompile(
     project: &str,
     class: &Path,
 ) -> (String, Vec<DesktopMessage>) {
+    run_decompile_input(
+        services,
+        project,
+        InputSource::ClassFile(class.to_path_buf()),
+    )
+}
+
+/// Same as [`run_decompile`] for any input kind, so a directory or an archive can
+/// be submitted through the identical path the shell uses.
+fn run_decompile_input(
+    services: &Arc<ApplicationServices>,
+    project: &str,
+    source: InputSource,
+) -> (String, Vec<DesktopMessage>) {
     let (tx, mut rx) = unbounded::<DesktopMessage>();
     let runner = TaskRunner::new(Arc::clone(services), tx);
     let spec = DecompileSpec {
         project_id: project.to_string(),
-        source: InputSource::ClassFile(class.to_path_buf()),
+        source,
         options: DecompileOptions::default(),
     };
     let handle = runner.submit_decompile(spec);
@@ -1016,4 +1033,273 @@ fn dt028_tab_cycling_and_pasted_paths_drive_real_artifacts() {
         // The dialog for that target names the very field it would fill.
         assert!(classveil_desktop::filedialog::title(target).contains(target.label()));
     }
+}
+
+// --- DT-029: a packaged input keeps its package all the way to the tree ---
+
+/// Absolute path to the packaged fixture at the repository root, compiled by
+/// `scripts/test/build-corpus.sh` from `tests/fixtures/java-src/pkg`.
+fn packaged_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/pkg")
+}
+
+#[test]
+fn dt029_a_packaged_input_keeps_its_package_to_the_tree() {
+    // Every other sample this suite decompiles is a default-package class, so none of
+    // them could say whether a package survives class file → pipeline → result store →
+    // view. The explorer's folders are asserted here rather than assumed from that.
+    let session = session();
+    let (task_id, _messages) = run_decompile_input(
+        &session.services,
+        &session.project,
+        InputSource::Directory(packaged_fixture()),
+    );
+    let id = TaskId::from(task_id.as_str());
+    // What the store holds, before any view-side derivation gets a chance to help.
+    let stored = session
+        .services
+        .result_rich
+        .get_task_result(&id)
+        .expect("read result")
+        .expect("a finished task has a result");
+    let mut packages: Vec<(String, Option<String>)> = stored
+        .class_results
+        .iter()
+        .map(|class| (class.class_id.clone(), class.package_name.clone()))
+        .collect();
+    packages.sort();
+    let named: Vec<&str> = packages
+        .iter()
+        .filter_map(|(_, package)| package.as_deref())
+        .collect();
+    assert_eq!(
+        named,
+        vec!["com.example", "com.example.util"],
+        "the package the class file states is what the class row reports, over a \
+         real decompile of a real directory (class ids: {packages:?})"
+    );
+    // And the tree's own input carries it, so a package folder has something to be
+    // built from before the desktop derives one as a fallback.
+    let shown = view::present_result(&session.services, &id)
+        .expect("present result")
+        .expect("result present");
+    let mut view_packages: Vec<&str> = shown
+        .classes
+        .iter()
+        .filter_map(|class| class.package.as_deref())
+        .collect();
+    view_packages.sort_unstable();
+    assert_eq!(
+        view_packages,
+        vec!["com.example", "com.example.util"],
+        "two packages reach the explorer, which is what splits it into two folders"
+    );
+}
+
+// --- DT-030: re-running one input does not cost the first run its result ---
+
+/// The stored class rows of a finished task, or a panic naming the task.
+fn stored_classes(session: &Session, task_id: &str) -> Vec<String> {
+    let stored = session
+        .services
+        .result_rich
+        .get_task_result(&TaskId::from(task_id))
+        .expect("read result")
+        .unwrap_or_else(|| panic!("{task_id} finished but published no structured result"));
+    stored
+        .class_results
+        .iter()
+        .map(|class| class.id.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn dt030_a_second_run_of_the_same_input_keeps_its_own_result() {
+    // The child ids were content-derived once, so the second run of one input
+    // inserted a `class_results.id` the first run already owned. SQLite aborted the
+    // whole publication transaction, which left a finished task with artifacts and
+    // zero result rows — the flat file list a real database showed for 56 of 61
+    // tasks. Grouping needs the store to keep a result per run, so that is asserted
+    // over a real decompile rather than over a hand-written snapshot.
+    let session = session();
+    let (first, _) = run_decompile_input(
+        &session.services,
+        &session.project,
+        InputSource::Directory(packaged_fixture()),
+    );
+    let (second, _) = run_decompile_input(
+        &session.services,
+        &session.project,
+        InputSource::Directory(packaged_fixture()),
+    );
+    let first_classes = stored_classes(&session, &first);
+    let second_classes = stored_classes(&session, &second);
+    assert_eq!(first_classes.len(), 2, "both fixture classes are stored");
+    assert_eq!(
+        second_classes.len(),
+        2,
+        "the re-run reports the same two classes and keeps its own rows"
+    );
+    assert!(
+        first_classes.iter().all(|id| !second_classes.contains(id)),
+        "two runs own two disjoint row sets instead of fighting over one key: \
+         {first_classes:?} / {second_classes:?}"
+    );
+}
+
+// --- DT-031: a whole task exports as a package tree, not a pile of names ---
+
+#[test]
+fn dt031_a_task_exports_under_the_packages_its_sources_declare() {
+    // The export is what a decompiler is *for*, and the bytes are only usable if
+    // `javac` can find `com/example/Greeter.java`. The layout comes from each file's
+    // own header, so it does not depend on a result store that once lost 56 of 61
+    // tasks' rows.
+    let session = session();
+    let (task_id, _messages) = run_decompile_input(
+        &session.services,
+        &session.project,
+        InputSource::Directory(packaged_fixture()),
+    );
+    let out = tempfile::tempdir().expect("out dir");
+    let summary = view::export_task_sources(
+        &session.services,
+        &TaskId::from(task_id.as_str()),
+        out.path(),
+    )
+    .expect("export task");
+    assert!(
+        summary.skipped.is_empty(),
+        "nothing was refused: {:?}",
+        summary.skipped
+    );
+    assert_eq!(summary.files, 2, "both generated sources are written");
+    assert!(summary.bytes > 0, "and they carry bytes, not placeholders");
+    assert!(
+        out.path().join("com/example/Greeter.java").is_file(),
+        "the declared package becomes the folder"
+    );
+    assert!(
+        out.path().join("com/example/util/Counter.java").is_file(),
+        "a nested package nests as deep as it reads"
+    );
+    assert!(
+        !out.path().join("Greeter.java").exists(),
+        "no flat copy is left at the root to be mistaken for the real one"
+    );
+    let greeter =
+        std::fs::read_to_string(out.path().join("com/example/Greeter.java")).expect("read export");
+    assert!(
+        greeter.starts_with("package com.example;"),
+        "the exported text is the published text, header included: {greeter}"
+    );
+}
+
+// --- DT-032: the files themselves answer where the tree groups ---
+
+#[test]
+fn dt032_the_source_files_answer_where_the_tree_groups_them() {
+    // Grouping used to be a projection of `class_results`. This is the same question
+    // asked of the artifact bytes alone, over a real decompile: whatever the store
+    // kept, the jar's own generated sources still say where they belong.
+    let session = session();
+    let (task_id, _messages) = run_decompile_input(
+        &session.services,
+        &session.project,
+        InputSource::Directory(packaged_fixture()),
+    );
+    let id = TaskId::from(task_id.as_str());
+    let names: std::collections::HashMap<String, String> =
+        view::source_artifacts(&session.services, &id)
+            .expect("index")
+            .into_iter()
+            .map(|(artifact, name)| (artifact.to_string(), name))
+            .collect();
+    let claims = view::scan_source_packages(&session.services, &id).expect("scan");
+    let mut grouped: Vec<(String, String)> = claims
+        .iter()
+        .map(|(artifact, claim)| {
+            let package = match claim {
+                view::PackageClaim::Declared(package) => package.clone(),
+                view::PackageClaim::Default => "(默认包)".to_owned(),
+                view::PackageClaim::Unreadable => "(读不出)".to_owned(),
+            };
+            let name = names
+                .get(&artifact.to_string())
+                .cloned()
+                .unwrap_or_default();
+            (package, name)
+        })
+        .collect();
+    grouped.sort();
+    assert_eq!(
+        grouped,
+        vec![
+            ("com.example".to_owned(), "Greeter.java".to_owned()),
+            ("com.example.util".to_owned(), "Counter.java".to_owned()),
+        ],
+        "every file reaches the tree with the package its own bytes state"
+    );
+}
+
+// --- DT-033: a task larger than one page is not silently cut off ---
+
+#[test]
+fn dt033_a_task_bigger_than_one_page_lists_every_file() {
+    // The explorer rows, the source tabs, the package scan and the export all read the
+    // same artifact listing, and that listing is bounded by the service's page size.
+    // A real jar publishes well past one page — a 233-file task opened as 50 files,
+    // with the rest missing from the tree and from the export and nothing saying so.
+    let session = session();
+    let task_id = TaskId::from("task-past-the-page");
+    for index in 0..MAX_PAGE_SIZE + 1 {
+        let artifact = session
+            .services
+            .artifact_application
+            .create_publication(CreateArtifactRequest {
+                task_id: task_id.clone(),
+                artifact_type: ArtifactType::SourceCode,
+                role: ArtifactRole::PrimaryOutput,
+                format: ArtifactFormat::Java,
+                display_name: DisplayName(format!("File{index}.java")),
+                expected_size: None,
+                expected_hash: None,
+            })
+            .expect("create publication");
+        session
+            .services
+            .artifact_application
+            .publish_all(
+                &artifact,
+                format!("package com.demo;\npublic class File{index} {{}}\n").as_bytes(),
+            )
+            .expect("publish");
+    }
+    let expected = MAX_PAGE_SIZE as usize + 1;
+    assert_eq!(
+        view::present_artifacts(&session.services, &task_id)
+            .expect("index")
+            .len(),
+        expected,
+        "the explorer lists every file, not one page of them"
+    );
+    assert_eq!(
+        view::source_artifacts(&session.services, &task_id)
+            .expect("sources")
+            .len(),
+        expected,
+        "the tab strip sees the same count"
+    );
+    let claims = view::scan_source_packages(&session.services, &task_id).expect("scan");
+    assert_eq!(
+        claims.len(),
+        expected,
+        "and the package scan is asked about all of them"
+    );
+    assert!(
+        claims.iter().all(|(_, claim)| {
+            matches!(claim, view::PackageClaim::Declared(package) if package == "com.demo")
+        }),
+        "every past-the-page file still brings its own declaration"
+    );
 }

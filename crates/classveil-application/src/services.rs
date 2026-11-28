@@ -599,7 +599,57 @@ fn run_pipeline_job(
             // rather than duplicating history (§15.3).
             publication_id: crate::common::PublicationId::from(format!("pub-{task_id}").as_str()),
         };
-        let _ = result_rich.persist_pipeline_result(request);
+        if let Err(error) = result_rich.persist_pipeline_result(request) {
+            // §16.3: a publication that never reached storage is *recorded*. The
+            // run keeps the status it finished with — a persistence failure must
+            // not rewrite it — but the structured result is what the class list,
+            // the package grouping and an export all read, so its absence has to
+            // be queryable instead of showing up as a file list nobody can explain.
+            let finding = publication_failure_diagnostic(task_id, &error);
+            let _ = diagnostics.ingest(crate::diagnostics::DiagnosticIngestRequest::new(vec![
+                finding,
+            ]));
+        }
+    }
+}
+
+/// One task-scoped finding for a structured result that failed to publish (§16.3).
+///
+/// Code, title and message come through `to_user_facing`, the crate's sanitizing
+/// boundary: a finding stored next to engine findings must not carry a raw
+/// database error string into a diagnostics panel.
+fn publication_failure_diagnostic(
+    task_id: &TaskId,
+    error: &ApplicationError,
+) -> crate::diagnostics::Diagnostic {
+    let user = error.to_user_facing();
+    let component = crate::diagnostics::DiagnosticSource::Application;
+    crate::diagnostics::Diagnostic {
+        id: crate::common::DiagnosticId::from(String::new()),
+        code: crate::diagnostics::DiagnosticCode(user.code),
+        // The run itself produced its artifacts, so this is an incomplete result
+        // rather than a failed one.
+        severity: crate::diagnostics::DiagnosticSeverity::Warning,
+        category: crate::diagnostics::category_for_source(component),
+        title: user.title,
+        message: format!(
+            "{} The structured result was not published, so class queries and the \
+             package grouping have no rows for this task.",
+            user.message
+        ),
+        origin: crate::diagnostics::DiagnosticOrigin::of(component),
+        context: crate::diagnostics::DiagnosticContext {
+            task_id: Some(task_id.clone()),
+            ..crate::diagnostics::DiagnosticContext::default()
+        },
+        location: None,
+        evidence: Vec::new(),
+        status: crate::diagnostics::DiagnosticStatus::Active,
+        // `ingest` assigns the fingerprint, which is what makes a retried run
+        // record one finding instead of one per attempt (§10.2).
+        fingerprint: String::new(),
+        created_at: crate::common::Timestamp::from_unix_millis(0),
+        version: 0,
     }
 }
 

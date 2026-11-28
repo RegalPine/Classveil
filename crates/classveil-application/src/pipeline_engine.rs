@@ -26,6 +26,10 @@ use std::sync::Arc;
 
 use classveil_engine::recovery::RecoveryStatus;
 use classveil_engine::recovery::exception::JavaLanguageVersion;
+// The engine owns the binary-name grammar; the pipeline reports a class's package
+// through that same rule rather than re-deriving it and risking a second, divergent
+// answer for the same name (§15.3).
+use classveil_engine::recovery::model::declarations::split_binary_name;
 // Re-exported so callers that may not depend on the engine directly
 // (Infrastructure, CLI, Desktop — see scripts/architecture-check.py) can still
 // name the token type required by `execute_with_token`.
@@ -170,11 +174,14 @@ impl EnginePipeline {
                 Err(_) => {
                     metrics.stage_failure_count += 1;
                     totals.3 += 1;
+                    let class_id = entry
+                        .binary_name
+                        .clone()
+                        .unwrap_or_else(|| format!("entry-{index}"));
+                    let package_name = split_binary_name(&class_id).0;
                     class_results.push(ClassPipelineResult {
-                        class_id: entry
-                            .binary_name
-                            .clone()
-                            .unwrap_or_else(|| format!("entry-{index}")),
+                        class_id,
+                        package_name,
                         status: ClassPipelineStatus::Failed,
                         method_results: Vec::new(),
                         artifacts: Vec::new(),
@@ -230,6 +237,7 @@ impl EnginePipeline {
                     diagnostics.push(recovery_diagnostic(finding, &class_id, None));
                 }
                 class_results.push(ClassPipelineResult {
+                    package_name: split_binary_name(&class_id).0,
                     class_id,
                     status: class_status_from_recovery(outcome.status),
                     method_results: Vec::new(),
@@ -274,6 +282,10 @@ impl EnginePipeline {
                     });
                 }
                 class_results.push(ClassPipelineResult {
+                    // `ClassRecoveryResult` carries no package of its own, so the
+                    // engine's split of the binary name it reported is the source
+                    // here — a name like `io.github.x.Foo` states its own package.
+                    package_name: split_binary_name(&class.class_id).0,
                     class_id: class.class_id.clone(),
                     status: class_status_from_recovery(class.status),
                     method_results,

@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -75,8 +75,21 @@ fn main() -> ExitCode {
         _ => {}
     }
 
+    // The data root is read before anything is opened: `--home <dir>` and
+    // `--home=<dir>` select a disposable root the way the CLI does, which is how
+    // a packaged build or a demo gets inspected without touching the user's own
+    // application-support directory. [`DesktopBootstrap::start_at`] has documented
+    // this entry since WF-110; wiring it here is what makes the sentence true.
+    let home = match startup_home(&args) {
+        Ok(home) => home,
+        Err(message) => {
+            eprintln!("classveil: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Composition root: the same bootstrap entry the CLI uses (§3.1).
-    let startup = match DesktopBootstrap::start() {
+    let startup = match DesktopBootstrap::start_at(home) {
         Ok(startup) => startup,
         Err(error) => {
             eprintln!("classveil: startup failed ({}): {error}", error.code());
@@ -143,4 +156,85 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// The data root requested on the command line, if any.
+///
+/// Split out of `main` so both spellings and both failure modes are testable
+/// without starting an event loop. Anything that is not a `--home` form is left
+/// alone: macOS may hand the process an argument, and refusing it would be a
+/// startup failure the user cannot fix from the dialog.
+fn startup_home(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut home: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let requested = if let Some(value) = arg.strip_prefix("--home=") {
+            Some(PathBuf::from(value))
+        } else if arg == "--home" {
+            index += 1;
+            match args.get(index) {
+                Some(value) => Some(PathBuf::from(value)),
+                None => return Err("--home needs a directory".to_string()),
+            }
+        } else {
+            None
+        };
+        if let Some(requested) = requested {
+            if home.is_some() {
+                return Err("--home was given more than once".to_string());
+            }
+            home = Some(requested);
+        }
+        index += 1;
+    }
+    Ok(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_home;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn both_spellings_of_home_select_the_data_root() {
+        assert_eq!(
+            startup_home(&args(&["--home", "/tmp/cvdemo"])).expect("spaced"),
+            Some(std::path::PathBuf::from("/tmp/cvdemo"))
+        );
+        assert_eq!(
+            startup_home(&args(&["--home=/tmp/cvdemo"])).expect("equals"),
+            Some(std::path::PathBuf::from("/tmp/cvdemo"))
+        );
+    }
+
+    #[test]
+    fn no_home_falls_back_to_the_platform_default() {
+        assert_eq!(startup_home(&args(&[])).expect("empty"), None);
+        // An unrelated argument is ignored rather than fatal — the platform
+        // default root still opens.
+        assert_eq!(
+            startup_home(&args(&["-NSDocumentRevisionsDebugMode"])).expect("other"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_home_without_a_directory_or_twice_is_refused() {
+        assert_eq!(
+            startup_home(&args(&["--home"]))
+                .expect_err("missing value")
+                .as_str(),
+            "--home needs a directory"
+        );
+        assert_eq!(
+            startup_home(&args(&["--home", "/a", "--home", "/b"]))
+                .expect_err("twice")
+                .as_str(),
+            "--home was given more than once"
+        );
+    }
 }

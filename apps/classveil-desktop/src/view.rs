@@ -13,10 +13,10 @@
 use std::io::Read;
 use std::path::Path;
 
-use classveil_application::artifact::{ArtifactQuery, ArtifactStatus, ArtifactType};
+use classveil_application::artifact::{Artifact, ArtifactQuery, ArtifactStatus, ArtifactType};
 use classveil_application::assembly::ApplicationServices;
 use classveil_application::common::{
-    ArtifactId, InputId, PageRequest, ProjectId, TaskId, TaskStatus,
+    ArtifactId, InputId, MAX_PAGE_SIZE, PageRequest, ProjectId, TaskId, TaskStatus,
 };
 use classveil_application::diagnostics::{DiagnosticFilter, DiagnosticQuery, DiagnosticSeverity};
 use classveil_application::dto::{
@@ -893,7 +893,15 @@ pub fn summarize_result(dto: &TaskResultDto) -> ResultView {
                 method_failed: class.method_summary.failed,
                 method_completed: class.method_summary.completed,
                 method_unsupported: class.method_summary.unsupported,
-                package: class.package_name.clone(),
+                // Stored first, derived second: a result written after the pipeline
+                // began carrying its package keeps that value, and an older database
+                // (where the column is NULL for every row) still groups by the package
+                // its own binary names state.
+                package: class
+                    .package_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| package_of_binary_name(&class.class_id)),
                 diagnostics: to_diag_summary(&class.diagnostics),
                 fidelity: fidelity_percent(class.quality.as_ref().and_then(|q| q.score)),
                 quality: class
@@ -918,16 +926,58 @@ fn to_diag_summary(dto: &classveil_application::result::DiagnosticsSummaryDto) -
     }
 }
 
+// --- Artifact listing ------------------------------------------------------
+
+/// Every artifact row a task owns, walking the service's bounded pages.
+///
+/// The Artifact Service answers with at most [`MAX_PAGE_SIZE`] rows and a real jar
+/// publishes far more than one page: reading a single page made a 233-file task open
+/// as 50 files, silently dropping the explorer rows, the source tabs, the package
+/// folders and the exported sources that came after the page boundary. The listing is
+/// ordered `created_at, id`, so following `has_more` reaches every row exactly once.
+fn list_all_artifacts(
+    services: &ApplicationServices,
+    task_id: &TaskId,
+    mut query: ArtifactQuery,
+) -> ViewResult<Vec<Artifact>> {
+    let mut all = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        query.page = PageRequest {
+            offset,
+            limit: MAX_PAGE_SIZE,
+        };
+        let page = services.artifact_application.list(task_id, query.clone())?;
+        let has_more = page.has_more;
+        let fetched = page.items.len();
+        all.extend(page.items);
+        offset += fetched as u64;
+        // Either stop condition is enough on its own: an empty page can never be
+        // followed by more rows, and a full page only continues when the service
+        // says rows remain.
+        if fetched == 0 || !has_more {
+            return Ok(all);
+        }
+    }
+}
+
+/// The listing every source-facing feature reads: generated sources that still have
+/// readable bytes.
+fn source_query() -> ArtifactQuery {
+    ArtifactQuery {
+        artifact_type: Some(ArtifactType::SourceCode),
+        status: Some(ArtifactStatus::Available),
+        ..ArtifactQuery::default()
+    }
+}
+
 /// Lists a task's artifacts, exposing no internal storage path (§5.8).
 pub fn present_artifacts(
     services: &ApplicationServices,
     task_id: &TaskId,
 ) -> ViewResult<Vec<ArtifactItem>> {
-    let page = services
-        .artifact_application
-        .list(task_id, ArtifactQuery::default())?;
-    Ok(page
-        .items
+    let artifacts = list_all_artifacts(services, task_id, ArtifactQuery::default())?;
+    Ok(artifacts
         .iter()
         .map(|a| ArtifactItem {
             id: a.id.to_string(),
@@ -985,17 +1035,287 @@ pub fn source_artifacts(
     services: &ApplicationServices,
     task_id: &TaskId,
 ) -> ViewResult<Vec<(ArtifactId, String)>> {
-    let page = services
-        .artifact_application
-        .list(task_id, ArtifactQuery::default())?;
-    Ok(page
-        .items
+    let artifacts = list_all_artifacts(services, task_id, source_query())?;
+    Ok(artifacts
         .iter()
-        .filter(|a| {
-            a.artifact_type == ArtifactType::SourceCode && a.status == ArtifactStatus::Available
-        })
         .map(|a| (a.id.clone(), a.display_name.as_str().to_string()))
         .collect())
+}
+
+// --- Source-declared packages ---------------------------------------------
+
+/// How much of a generated source the package scan reads.
+///
+/// A compilation unit may put only whitespace and comments ahead of its `package`
+/// declaration (JVLS 7.3), and the longest header this project's corpus carries is a
+/// short licence block, so 16 KiB is headroom rather than a guess — while reading
+/// every file whole would cost the shell the bytes it re-reads the moment a tab
+/// opens (§7.1).
+const SOURCE_HEAD: u64 = 16 * 1024;
+
+/// How many leading lines the scan is willing to look at before concluding that a
+/// file states no package.
+const PACKAGE_SCAN_LINES: usize = 256;
+
+/// What a source file's own bytes say about where it belongs.
+///
+/// This, and not a stored class row, is the explorer's authority for grouping: the
+/// generated `.java` states its package whether or not a structured result was ever
+/// published for it, which is what lets a task whose result rows were lost still
+/// open as a package tree instead of a flat list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageClaim {
+    /// The file opens with `package a.b.c;`.
+    Declared(String),
+    /// The file was read and states no package, so it *is* default-package.
+    Default,
+    /// Its bytes could not be read, so nothing is known about it (§9.3).
+    Unreadable,
+}
+
+/// Drops `//` and `/* … */` comments from one line, carrying the open-block state
+/// across lines so a declaration inside a comment is never mistaken for the file's
+/// own.
+fn strip_comments(line: &str, in_block: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        // The neighbour is read as a *character*, never as the next byte: a licence
+        // header full of `©` would otherwise panic the scan that runs on every task
+        // load.
+        let next = chars.peek().map(|(_, c)| *c);
+        if *in_block {
+            if ch == '*' && next == Some('/') {
+                *in_block = false;
+                let _ = chars.next();
+            }
+            continue;
+        }
+        if ch == '/' {
+            if next == Some('*') {
+                *in_block = true;
+                let _ = chars.next();
+                continue;
+            }
+            if next == Some('/') {
+                break;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Whether `word` can stand as one Java package segment.
+fn is_package_segment(word: &str) -> bool {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) if first.is_alphabetic() || first == '_' || first == '$' => {
+            chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        }
+        _ => false,
+    }
+}
+
+/// The package a generated source declares for itself, `None` for a file that
+/// declares none or whose first statement is not a package declaration.
+///
+/// Nothing is inferred: an unparseable declaration yields `None` rather than a
+/// plausible-looking package, so a file lands at the tree's root instead of under a
+/// folder the text never named (§9.3).
+#[must_use]
+pub fn package_of_source(text: &str) -> Option<String> {
+    let mut head = String::new();
+    let mut in_block = false;
+    for line in text.lines().take(PACKAGE_SCAN_LINES) {
+        head.push_str(strip_comments(line, &mut in_block).trim());
+        head.push(' ');
+        let code = head.trim();
+        if code.is_empty() {
+            continue;
+        }
+        // The first real token decides: it is either the declaration or the file
+        // has none, and a header longer than the scan cap reads as "none" — the
+        // honest root-level answer, since nothing here may invent a folder.
+        if !code.starts_with("package") {
+            return None;
+        }
+        // `package` has to be its own word: `packageInfo` is an identifier that
+        // happens to begin with the keyword.
+        if code
+            .chars()
+            .nth("package".len())
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return None;
+        }
+        let rest = code["package".len()..].trim();
+        let Some(declared) = rest.split_once(';').map(|(name, _)| name.trim()) else {
+            head = format!("package {rest}");
+            continue;
+        };
+        if declared.is_empty() || !declared.split('.').all(is_package_segment) {
+            return None;
+        }
+        return Some(declared.to_owned());
+    }
+    None
+}
+
+/// Reads the head of every available source of a task and asks it where it lives.
+///
+/// One call per task load, run off the UI thread by the shell: the artifact index
+/// reports no path by design (§5.8), so the file's own bytes are the only thing left
+/// that knows its package.
+pub fn scan_source_packages(
+    services: &ApplicationServices,
+    task_id: &TaskId,
+) -> ViewResult<Vec<(ArtifactId, PackageClaim)>> {
+    let artifacts = list_all_artifacts(services, task_id, source_query())?;
+    Ok(artifacts
+        .iter()
+        .map(|a| {
+            let claim = match services.artifact_application.open(&a.id) {
+                Err(_) => PackageClaim::Unreadable,
+                Ok(mut reader) => {
+                    let mut bytes = Vec::new();
+                    if reader
+                        .by_ref()
+                        .take(SOURCE_HEAD)
+                        .read_to_end(&mut bytes)
+                        .is_err()
+                    {
+                        PackageClaim::Unreadable
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        match package_of_source(&text) {
+                            Some(package) => PackageClaim::Declared(package),
+                            None => PackageClaim::Default,
+                        }
+                    }
+                }
+            };
+            (a.id.clone(), claim)
+        })
+        .collect())
+}
+
+/// The basename of an artifact's display name, rejected when it could escape the
+/// export directory (`..`, an absolute path, an empty segment).
+fn export_file_name(display_name: &str) -> Option<String> {
+    let base = display_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let leaf = base.trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return None;
+    }
+    Some(leaf.to_owned())
+}
+
+/// What exporting a whole task wrote to disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskExport {
+    /// Files written.
+    pub files: usize,
+    /// Bytes those files hold.
+    pub bytes: u64,
+    /// One entry per source that was *not* written, naming it and saying why.
+    pub skipped: Vec<String>,
+}
+
+/// Writes every available source of a task under `dir`, one folder per package
+/// segment (§5.8, DT-031).
+///
+/// The layout comes from each file's own declaration, which is what makes an export
+/// compile: `javac` and every IDE expect `io/github/x/Foo.java`, not a flat pile of
+/// names. Two artifacts resolving to the same path is a real clash rather than a
+/// re-export, so the second one is reported instead of silently clobbering the first.
+pub fn export_task_sources(
+    services: &ApplicationServices,
+    task_id: &TaskId,
+    dir: &Path,
+) -> ViewResult<TaskExport> {
+    let artifacts = list_all_artifacts(services, task_id, source_query())?;
+    std::fs::create_dir_all(dir).map_err(|source| {
+        ViewError::new(
+            "CV-APP-STO-001",
+            format!("failed to create '{}': {source}", dir.display()),
+        )
+    })?;
+    let mut summary = TaskExport::default();
+    let mut written = std::collections::HashSet::new();
+    for artifact in &artifacts {
+        let Some(name) = export_file_name(artifact.display_name.as_str()) else {
+            summary.skipped.push(format!(
+                "{}: 文件名无法落到目录里",
+                artifact.display_name.as_str()
+            ));
+            continue;
+        };
+        let mut path = dir.to_path_buf();
+        let mut reader = match services.artifact_application.open(&artifact.id) {
+            Ok(reader) => reader,
+            Err(_) => {
+                summary.skipped.push(format!("{name}: 产物内容读不出来"));
+                continue;
+            }
+        };
+        let mut bytes = Vec::new();
+        if let Err(source) = reader.read_to_end(&mut bytes) {
+            summary.skipped.push(format!("{name}: 读失败（{source}）"));
+            continue;
+        }
+        let package = package_of_source(&String::from_utf8_lossy(&bytes)).unwrap_or_default();
+        for segment in package.split('.') {
+            if !segment.is_empty() {
+                path.push(segment);
+            }
+        }
+        path.push(&name);
+        if !written.insert(path.clone()) {
+            summary
+                .skipped
+                .push(format!("{name}: 与已导出的文件同名，未覆盖它"));
+            continue;
+        }
+        let outcome = std::fs::create_dir_all(path.parent().unwrap_or(dir))
+            .and_then(|()| std::fs::write(&path, &bytes));
+        match outcome {
+            Ok(()) => {
+                summary.files += 1;
+                summary.bytes += bytes.len() as u64;
+            }
+            Err(source) => summary
+                .skipped
+                .push(format!("{}: 写失败（{source}）", path.display())),
+        }
+    }
+    Ok(summary)
+}
+
+/// The package a fully-qualified binary name carries, `None` for a default-package
+/// class.
+///
+/// This is the JVM's own binary-name grammar — the same split the engine applies in
+/// `recovery::declarations::split_binary_name` when it derives a class's package from
+/// its internal name — re-expressed here because the desktop may not depend on the
+/// engine crate (TECH-003). Nothing is invented: `io.github.x.Foo` states its own
+/// package, and a name with no dot (`Foo`, or the pipeline's synthetic
+/// `entry-7` fallback for an unreadable class) states that it has none, so it
+/// belongs at the tree's root rather than under a folder no one reported (§9.3).
+///
+/// It exists because the persisted `package_name` column was written as `NULL` for
+/// every class result until the pipeline carried the field, so a view built from an
+/// older database would otherwise list every file flat.
+#[must_use]
+pub fn package_of_binary_name(binary: &str) -> Option<String> {
+    // The last separator is what delimits the type's own name, and a `$` introduces
+    // a member, local or anonymous type rather than a package (JVMS 4.2.1, 4.7) —
+    // which is why `com.demo.Alpha$Nested` still reports `com.demo`. Both separator
+    // spellings are accepted because a binary name reaches this crate either dotted
+    // (`io.github.x.Foo`) or, for an entry read straight out of a jar, slashed.
+    let index = binary.rfind(['.', '/'])?;
+    let package = &binary[..index];
+    (!package.is_empty()).then(|| package.to_owned())
 }
 
 /// Whether a source artifact's display name belongs to a binary class name
@@ -1060,16 +1380,14 @@ pub fn find_source_artifact(
     services: &ApplicationServices,
     task_id: &TaskId,
 ) -> ViewResult<Option<ArtifactId>> {
-    let page = services
-        .artifact_application
-        .list(task_id, ArtifactQuery::default())?;
-    Ok(page
-        .items
-        .iter()
-        .find(|a| {
-            a.artifact_type == ArtifactType::SourceCode && a.status == ArtifactStatus::Available
-        })
-        .map(|a| a.id.clone()))
+    let page = services.artifact_application.list(
+        task_id,
+        ArtifactQuery {
+            page: PageRequest::first(1),
+            ..source_query()
+        },
+    )?;
+    Ok(page.items.first().map(|a| a.id.clone()))
 }
 
 /// Verifies artifact integrity through the Artifact Service (§5.8, DT-015).
@@ -1385,6 +1703,54 @@ mod tests {
     }
 
     #[test]
+    fn a_class_result_without_a_package_still_reports_one() {
+        // The database this workbench reads was persisted while the pipeline wrote
+        // `package_name: NULL` for every class, so the projection is the only thing
+        // standing between the explorer and 233 files listed flat. The fixture above
+        // carries `class_id: "com.example.Foo"` with no package — exactly that shape.
+        let dto = class(classveil_application::result::ClassResultStatus::Partial, 1);
+        let view = summarize_result(&dto);
+        assert_eq!(view.classes[0].package.as_deref(), Some("com.example"));
+    }
+
+    #[test]
+    fn a_reported_package_is_not_overwritten_by_the_derived_one() {
+        let mut dto = class(classveil_application::result::ClassResultStatus::Partial, 1);
+        dto.class_results[0].package_name = Some("p".into());
+        let view = summarize_result(&dto);
+        assert_eq!(view.classes[0].package.as_deref(), Some("p"));
+        // An empty stored value claims nothing, so the name is read again rather than
+        // the file being filed under a package whose label is blank (§9.3).
+        dto.class_results[0].package_name = Some(String::new());
+        let view = summarize_result(&dto);
+        assert_eq!(view.classes[0].package.as_deref(), Some("com.example"));
+    }
+
+    #[test]
+    fn a_binary_name_states_its_own_package() {
+        // The JVM's rule: the last separator delimits the type, and `$` introduces a
+        // member type rather than a package hop.
+        assert_eq!(
+            package_of_binary_name("com.demo.Alpha").as_deref(),
+            Some("com.demo")
+        );
+        assert_eq!(
+            package_of_binary_name("com.demo.Alpha$Nested").as_deref(),
+            Some("com.demo")
+        );
+        assert_eq!(
+            package_of_binary_name("io/github/x/Foo").as_deref(),
+            Some("io/github/x")
+        );
+        // A default-package class, and the pipeline's synthetic id for an entry whose
+        // bytes could not be read, report no package rather than inventing one.
+        assert_eq!(package_of_binary_name("Foo"), None);
+        assert_eq!(package_of_binary_name("entry-7"), None);
+        assert_eq!(package_of_binary_name(""), None);
+        assert_eq!(package_of_binary_name(".Foo"), None);
+    }
+
+    #[test]
     fn uncertainty_and_diagnostic_markers_anchor_only_real_lines() {
         let text = "class Foo {\n    int x; /* classveil: unresolved constant */\n}\n";
         let um = uncertainty_markers(text);
@@ -1450,6 +1816,63 @@ mod tests {
         assert!(source_matches_class("Bar.java", "com.example.Foo$Bar"));
         assert!(!source_matches_class("Baz.java", "com.example.Foo"));
         assert!(!source_matches_class(".java", "com.example.Foo"));
+    }
+
+    #[test]
+    fn a_source_states_its_own_package_and_only_that_is_believed() {
+        // The explorer groups on these bytes, so this parser is where a careless read
+        // would file a hundred files under a folder none of them named.
+        assert_eq!(
+            package_of_source("package com.example;\n\npublic class A {}\n").as_deref(),
+            Some("com.example")
+        );
+        // Comments and whitespace are all a compilation unit may put ahead of the
+        // declaration (JVLS 7.3), so a licence header must not hide it.
+        assert_eq!(
+            package_of_source(
+                "/**\n * Copyright © 2026 somebody.\n */\n// noqa\npackage a.b.c;\nimport x.Y;\n"
+            )
+            .as_deref(),
+            Some("a.b.c")
+        );
+        // The default package declares nothing, which is an answer rather than a
+        // failure: the file belongs at the root.
+        assert_eq!(package_of_source("public class A {}\n"), None);
+        assert_eq!(package_of_source(""), None);
+        // A commented-out declaration is not a declaration.
+        assert_eq!(
+            package_of_source("// package com.example;\npublic class A {}"),
+            None
+        );
+        // `packageInfo` is an identifier that happens to begin with the keyword.
+        assert_eq!(package_of_source("String packageInfo = \"x\";"), None);
+        // A declaration that cannot be parsed is refused, not tidied up.
+        assert_eq!(package_of_source("package com..example;"), None);
+        assert_eq!(package_of_source("package 1bad;"), None);
+        assert_eq!(package_of_source("package com.example"), None);
+        // One split across lines still resolves, because the declaration ends at the
+        // semicolon rather than at the newline.
+        assert_eq!(
+            package_of_source("package com.\n    example;\n\npublic class A {}").as_deref(),
+            Some("com.example")
+        );
+    }
+
+    #[test]
+    fn an_export_name_cannot_escape_the_directory_it_was_given() {
+        assert_eq!(export_file_name("Foo.java").as_deref(), Some("Foo.java"));
+        // A display name carrying a path is reduced to its file, so the export writes
+        // where the reader chose and not next to it.
+        assert_eq!(
+            export_file_name("io/github/Foo.java").as_deref(),
+            Some("Foo.java")
+        );
+        assert_eq!(
+            export_file_name("C:\\..\\Foo.java").as_deref(),
+            Some("Foo.java")
+        );
+        assert_eq!(export_file_name(".."), None);
+        assert_eq!(export_file_name(""), None);
     }
 
     #[test]

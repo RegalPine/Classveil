@@ -55,9 +55,9 @@ use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
 use crate::state::{BottomTab, DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
 use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::view::{
-    self, ArtifactItem, ClassView, ConfigView, CountsView, DiagnosticItem, InputItem,
-    InputScanView, IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem,
-    ViewResult,
+    self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
+    IntegrityView, PackageClaim, ProjectItem, ResultView, SourceMarker, SourceView, TaskExport,
+    TaskItem, ViewResult,
 };
 use crate::widgets::theme::{self, pt};
 use crate::widgets::{self, ButtonKind, Mark};
@@ -79,6 +79,21 @@ pub const SOURCE_ROW: Pixels = px(layout::SOURCE_ROW);
 /// A background query job: runs off the UI thread and returns a typed result.
 pub type Job = Box<dyn FnOnce() -> Loaded + Send>;
 
+/// Whether the explorer has asked the source files where they live, and what came
+/// back (§9.3).
+///
+/// Kept apart from [`Workbench::source_packages`] because "no file declared a
+/// package" and "no one has asked yet" have to stay distinguishable: the first is a
+/// fact about the jar and the second is a fact about this shell.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum PackageScan {
+    #[default]
+    Idle,
+    Reading,
+    Ready,
+    Failed(String),
+}
+
 /// What a background query resolved to, matched back onto a page's view state.
 #[derive(Debug)]
 pub enum Loaded {
@@ -95,12 +110,18 @@ pub enum Loaded {
     /// A source read on behalf of the explorer tree, which needs a file's types
     /// without the editor having to show that file.
     Outline(String, ViewResult<SourceView>),
+    /// What each source file of a task declared as its own package, keyed by the
+    /// task it was read for so a switch mid-scan cannot file one jar's folders onto
+    /// another.
+    Packages(String, ViewResult<Vec<(ArtifactId, PackageClaim)>>),
     Artifacts(ViewResult<Vec<ArtifactItem>>),
     Diagnostics(ViewResult<Vec<DiagnosticItem>>),
     Counts(ViewResult<CountsView>),
     Config(ViewResult<ConfigView>),
     Integrity(ViewResult<IntegrityView>),
     Exported(ViewResult<u64>),
+    /// A whole task written out under the package directories its sources declare.
+    TaskExport(ViewResult<TaskExport>),
     Validated(ViewResult<()>),
     /// The result of a native dialog that ran off the UI thread, so the window
     /// keeps painting while the panel is up (§7.1).
@@ -308,32 +329,25 @@ impl TreeContext<'_> {
 
 /// Which package each source file belongs to, as `(artifact id, name, package)`.
 ///
-/// The package is a fact about the *class* the engine recovered, not about the
-/// artifact — `ArtifactItem` deliberately carries no path (§5.8) — so the file is
-/// joined onto the class rows through the same matcher DT-024 uses.
+/// The package comes from the file's own bytes — a generated `Foo.java` opens with
+/// `package io.github.x;`, and that statement is the decompiler's output, not
+/// something a store has to have kept a copy of. The artifact index deliberately
+/// carries no path (§5.8), which is why the read happens in
+/// [`view::scan_source_packages`] rather than being a field already at hand.
+///
+/// A file with no answer yet (`None` below) sits at the root: the tree lists what it
+/// knows and [`Workbench::explorer_note`] says why the rest is ungrouped, rather than
+/// filing a source under a package nothing reported (§9.3).
 fn package_paths(
     files: &[(ArtifactId, String)],
-    classes: &[(String, String)],
+    claims: &HashMap<String, PackageClaim>,
 ) -> Vec<(String, String, String)> {
     files
         .iter()
         .map(|(artifact, name)| {
-            // Inner classes share their outer file, so several class rows
-            // legitimately agree on one package. Two *different* packages
-            // claiming one file name means a jar holds `Foo.java` twice, and
-            // nothing the artifact list reports can say which is which — the
-            // file then stays at the root rather than being guessed in (§9.3).
-            let mut claimed: Vec<&str> = classes
-                .iter()
-                .filter(|(class_id, _)| view::source_matches_class(name, class_id))
-                .map(|(_, package)| package.as_str())
-                .collect();
-            claimed.sort_unstable();
-            claimed.dedup();
-            let package = if claimed.len() == 1 {
-                claimed[0].to_owned()
-            } else {
-                String::new()
+            let package = match claims.get(artifact.as_str()) {
+                Some(PackageClaim::Declared(package)) => package.clone(),
+                _ => String::new(),
             };
             (artifact.to_string(), name.clone(), package)
         })
@@ -647,6 +661,11 @@ pub struct Workbench {
     pub(crate) tasks: ViewState<Vec<TaskItem>>,
     pub(crate) result: ViewState<Option<ResultView>>,
     pub(crate) artifact_index: ViewState<Vec<(ArtifactId, String)>>,
+    /// Which package each source file declared for itself, by artifact id.
+    pub(crate) source_packages: HashMap<String, PackageClaim>,
+    /// Where that read is, so an ungrouped tree can say whether it is in flight,
+    /// failed, or genuinely flat (§9.3).
+    pub(crate) package_scan: PackageScan,
     /// Per-tab source content and the outline derived from it (M6-WF-01).
     pub(crate) tab_content: HashMap<String, ViewState<SourceView>>,
     pub(crate) tab_outlines: HashMap<String, Vec<ClassOutline>>,
@@ -754,6 +773,8 @@ impl Workbench {
             tasks: ViewState::Idle,
             result: ViewState::Idle,
             artifact_index: ViewState::Idle,
+            source_packages: HashMap::new(),
+            package_scan: PackageScan::Idle,
             tab_content: HashMap::new(),
             tab_outlines: HashMap::new(),
             outline_reads: HashMap::new(),
@@ -950,6 +971,14 @@ impl Workbench {
                     }
                 }
                 self.projects = list_or_empty(items);
+                // The explorer hangs off a selected task and a launch selects none, so
+                // the task list is asked here instead of waiting for a page visit the
+                // single-screen workbench no longer makes (§5.4). Bounded by the same
+                // `is_none` guard the adoption below uses, and by the list not having
+                // been asked already.
+                if self.state.selected_task.is_none() && matches!(self.tasks, ViewState::Idle) {
+                    self.reload_tasks();
+                }
             }
             Loaded::Projects(Err(e)) => self.projects = ViewState::Error(e.display()),
             Loaded::Created(Ok(project)) => {
@@ -973,7 +1002,28 @@ impl Workbench {
             }
             Loaded::Removed(Err(e)) => self.notice = Some(e.display()),
             Loaded::Tasks(Ok(items)) => {
+                // A cold start selects no task, and with no task the explorer has
+                // nothing to ask for: `load_artifact_index` answers "no task
+                // selected" and the pane stays blank forever. The newest terminal
+                // task is adopted instead — guarded by `is_none`, so a deliberate
+                // choice is never overridden, the same way the project is (§5.4).
+                let adopt = self.state.selected_task.is_none();
+                let newest = adopt.then(|| {
+                    items
+                        .iter()
+                        .filter(|task| task.status.is_terminal())
+                        .max_by(|left, right| {
+                            left.created_at
+                                .cmp(&right.created_at)
+                                .then_with(|| left.id.cmp(&right.id))
+                        })
+                        .map(|task| task.id.clone())
+                });
                 self.tasks = list_or_empty(items);
+                if let Some(Some(id)) = newest {
+                    self.state.selected_task = Some(id);
+                    self.load_result();
+                }
             }
             Loaded::Tasks(Err(e)) => self.tasks = ViewState::Error(e.display()),
             Loaded::Result(Ok(Some(view))) => self.result = ViewState::Ready(Some(view)),
@@ -982,6 +1032,9 @@ impl Workbench {
             Loaded::ArtifactIndex(Ok(list)) => {
                 let auto_open = list.first().cloned();
                 self.artifact_index = list_or_empty(list);
+                // The tree cannot group a single file until the files themselves
+                // have said where they live, so the scan rides in on the index.
+                self.scan_source_packages();
                 // Focus the first source automatically so "open a file → read
                 // source" needs no extra click once the decompile finishes.
                 if self.state.tabs.is_empty()
@@ -1030,6 +1083,25 @@ impl Workbench {
                 self.outline_reads
                     .insert(artifact_id, OutlineRead::Failed(e.display()));
             }
+            Loaded::Packages(task_id, Ok(claims)) => {
+                // A scan that answers for a task the reader has since left is
+                // dropped rather than merged: filing this jar's files under the
+                // folders of the previous one would be a guess wearing data's
+                // clothes.
+                if self.state.selected_task.as_deref() != Some(task_id.as_str()) {
+                    return;
+                }
+                for (id, claim) in claims {
+                    self.source_packages.insert(id.to_string(), claim);
+                }
+                self.package_scan = PackageScan::Ready;
+            }
+            Loaded::Packages(task_id, Err(e)) => {
+                if self.state.selected_task.as_deref() != Some(task_id.as_str()) {
+                    return;
+                }
+                self.package_scan = PackageScan::Failed(e.display());
+            }
             Loaded::Source(artifact_id, Err(e)) => {
                 self.body = None;
                 self.tab_content
@@ -1051,6 +1123,8 @@ impl Workbench {
             Loaded::Integrity(Err(e)) => self.integrity = ViewState::Error(e.display()),
             Loaded::Exported(Ok(bytes)) => self.notice = Some(format!("exported {bytes} bytes")),
             Loaded::Exported(Err(e)) => self.notice = Some(e.display()),
+            Loaded::TaskExport(Ok(summary)) => self.notice = Some(export_notice(&summary)),
+            Loaded::TaskExport(Err(e)) => self.notice = Some(e.display()),
             Loaded::Validated(Ok(())) => self.notice = Some("configuration is valid".into()),
             Loaded::Validated(Err(e)) => self.notice = Some(e.display()),
             Loaded::Picked(target, outcome) => {
@@ -1310,8 +1384,35 @@ impl Workbench {
             return;
         };
         self.artifact_index = ViewState::Loading;
+        // Artifact ids are unique per task, so the previous task's answers cannot be
+        // reused — carrying them over would draw one jar's folders over another's
+        // files.
+        self.source_packages.clear();
+        self.package_scan = PackageScan::Idle;
         let services = Arc::clone(&self.services);
         self.spawn(move || Loaded::ArtifactIndex(view::source_artifacts(&services, &task_id)));
+    }
+
+    /// Asks every source file of the selected task which package it declares.
+    ///
+    /// The read is IO, so it goes to the loader thread and never to a repaint
+    /// (§7.1); one message carries the whole task's answers rather than one per file,
+    /// because 233 arrivals would each ask for a repaint of the same tree.
+    fn scan_source_packages(&mut self) {
+        let Some(task_id) = self.task_id() else {
+            return;
+        };
+        if !matches!(&self.artifact_index, ViewState::Ready(rows) if !rows.is_empty()) {
+            return;
+        }
+        self.package_scan = PackageScan::Reading;
+        let services = Arc::clone(&self.services);
+        self.spawn(move || {
+            Loaded::Packages(
+                task_id.to_string(),
+                view::scan_source_packages(&services, &task_id),
+            )
+        });
     }
 
     /// Opens (or focuses) a source tab and makes the viewer active; loading a
@@ -1592,6 +1693,33 @@ impl Workbench {
         });
     }
 
+    /// Writes the whole task out under the export directory, one folder per package
+    /// segment, which is the shape a decompiler's output has to have to be compiled
+    /// again (§5.8).
+    ///
+    /// The directory is the one the reader picked, never a location invented here; an
+    /// empty field is reported rather than guessed at.
+    pub(crate) fn export_task(&mut self) {
+        let Some(task_id) = self.task_id() else {
+            self.notice = Some("还没有可导出的任务".into());
+            return;
+        };
+        let dir = self.paths.export_dir.trim().to_string();
+        if dir.is_empty() {
+            self.notice = Some("先选择一个导出目录".into());
+            return;
+        }
+        self.notice = Some("正在导出整个任务…".into());
+        let services = Arc::clone(&self.services);
+        self.spawn(move || {
+            Loaded::TaskExport(view::export_task_sources(
+                &services,
+                &task_id,
+                Path::new(&dir),
+            ))
+        });
+    }
+
     pub(crate) fn submit_decompile(&mut self, source_path: String) {
         let spec = DecompileSpec {
             project_id: self.project_id().to_string(),
@@ -1662,11 +1790,19 @@ impl Workbench {
             Page::Settings => self.load_config(),
             Page::Results => self.load_result(),
             Page::SourceViewer => {
-                self.load_artifact_index();
-                // The explorer groups its files by the package the engine
-                // reported, and that fact lives on the class rows rather than on
-                // the artifact list (§5.6, §5.8).
-                self.load_result();
+                // The tree lists one task's files. With no task yet, asking for the
+                // index would only record "no task selected", so the task list is
+                // fetched first and its arrival adopts the newest terminal task
+                // above (§6.3: the ask runs off the UI thread).
+                if self.state.selected_task.is_none() {
+                    self.reload_tasks();
+                } else {
+                    self.load_artifact_index();
+                    // The explorer groups its files by the package the engine
+                    // reported, and that fact lives on the class rows rather than on
+                    // the artifact list (§5.6, §5.8).
+                    self.load_result();
+                }
             }
             Page::Artifacts => self.load_artifacts(),
             Page::Diagnostics => self.load_diagnostics(),
@@ -1871,12 +2007,11 @@ impl Workbench {
 
     /// The explorer's package tree, flattened to the rows it paints.
     ///
-    /// Files come from the artifact index and their packages from the class rows,
-    /// joined by [`view::source_matches_class`] — the artifact list carries no path
-    /// by design (§5.8), so the package is the class's fact projected onto its
-    /// file. With no class rows loaded yet every file lands at the root, which is
-    /// the truthful shape rather than a claim that everything sits in the default
-    /// package; [`Workbench::explorer_note`] says so out loud (§9.3).
+    /// Files come from the artifact index and each one's package from its own source
+    /// header, read once per task by [`Workbench::scan_source_packages`] — the
+    /// artifact list carries no path by design (§5.8), and the generated file states
+    /// its package anyway, so no stored result is needed to group it. A task whose
+    /// class rows were never published still opens as a tree.
     ///
     /// Types and members are read out of the outline cache, which only holds a file
     /// the reader has opened, so building the list costs no IO of its own — a closed
@@ -1890,20 +2025,7 @@ impl Workbench {
         if files.is_empty() {
             return Vec::new();
         }
-        let classes: Vec<(String, String)> = match &self.result {
-            ViewState::Ready(Some(view)) => view
-                .classes
-                .iter()
-                .map(|class: &ClassView| {
-                    (
-                        class.class_id.clone(),
-                        class.package.clone().unwrap_or_default(),
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let entries = package_paths(files, &classes);
+        let entries = package_paths(files, &self.source_packages);
         let cx = TreeContext {
             outlines: &self.tab_outlines,
             reads: &self.outline_reads,
@@ -1921,15 +2043,61 @@ impl Workbench {
     /// Silence here would read as "this jar has no packages", which is a claim about
     /// the artifact rather than about this workbench's own load state.
     #[must_use]
-    pub(crate) fn explorer_note(&self) -> Option<&'static str> {
-        if matches!(&self.artifact_index, ViewState::Ready(rows) if !rows.is_empty()) {
-            match &self.result {
-                ViewState::Loading => Some("正在读取类信息，文件暂未分组"),
-                ViewState::Error(_) => Some("包名不可用，文件暂未分组"),
-                _ => None,
+    pub(crate) fn explorer_note(&self) -> Option<String> {
+        if !matches!(&self.artifact_index, ViewState::Ready(rows) if !rows.is_empty()) {
+            return None;
+        }
+        match &self.package_scan {
+            // An index that arrived without a scan means the shell never asked; the
+            // files are real, so they list, flat and labelled as such.
+            PackageScan::Idle => Some("还没读过这些文件的内容，文件按根目录平铺".to_owned()),
+            PackageScan::Reading => {
+                Some("正在读取每个源文件自己声明的包名，文件暂未分组".to_owned())
             }
-        } else {
-            None
+            PackageScan::Failed(message) => {
+                Some(format!("包名读取失败，文件按根目录平铺：{message}"))
+            }
+            PackageScan::Ready => {
+                // Every file has now been asked. A source that answered "no package"
+                // is the default package and belongs at the root with no apology, so
+                // only the files that could not be read at all are worth naming.
+                let unreadable = self
+                    .source_packages
+                    .values()
+                    .filter(|claim| **claim == PackageClaim::Unreadable)
+                    .count();
+                (unreadable > 0).then(|| format!("{unreadable} 个文件读不出包名，按根目录平铺"))
+            }
+        }
+    }
+
+    /// What the file section says when it holds no file rows, as data (§9.1, §9.3).
+    ///
+    /// The four load states get four sentences. Collapsing them into "没有已生成的源文
+    /// 件" would make a workbench that never asked, or one whose ask failed, claim that
+    /// the jar produced nothing — a statement about the artifact the shell has no
+    /// evidence for.
+    #[must_use]
+    pub(crate) fn explorer_empty_line(&self) -> Option<String> {
+        // The untouched start of a session never asked for an index at all, so the
+        // task list is the honest thing to report on. Once anything has been asked —
+        // or opened — the index state carries the explanation.
+        let cold_start = self.state.selected_task.is_none()
+            && self.state.tabs.is_empty()
+            && matches!(&self.artifact_index, ViewState::Idle);
+        if cold_start {
+            return match &self.tasks {
+                ViewState::Loading => Some("正在读取任务列表…".to_owned()),
+                ViewState::Error(message) => Some(format!("任务列表读取失败：{message}")),
+                ViewState::Empty => Some("还没有反编译过任何输入".to_owned()),
+                _ => Some("尚未选择任务".to_owned()),
+            };
+        }
+        match &self.artifact_index {
+            ViewState::Loading => Some("正在读取源文件清单…".to_owned()),
+            ViewState::Error(message) => Some(format!("源文件清单读取失败：{message}")),
+            ViewState::Empty | ViewState::Ready(_) => Some("没有已生成的源文件".to_owned()),
+            ViewState::Idle => None,
         }
     }
 
@@ -2445,9 +2613,40 @@ fn list_or_empty<T>(items: Vec<T>) -> ViewState<Vec<T>> {
     }
 }
 
+/// What a finished whole-task export reports: the count, the bytes and — never left
+/// out — the files it refused to write (§9.3).
+#[must_use]
+fn export_notice(summary: &TaskExport) -> String {
+    let written = if summary.files == 0 {
+        "没有导出任何文件".to_owned()
+    } else {
+        format!(
+            "已导出 {} 个文件 · {}",
+            summary.files,
+            view::bytes_text(Some(summary.bytes))
+        )
+    };
+    if summary.skipped.is_empty() {
+        return written;
+    }
+    let first = summary
+        .skipped
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    let more = summary.skipped.len() - 1;
+    let tail = if more == 0 {
+        format!("（{first}）")
+    } else {
+        format!("（{first} 等 {more} 个）")
+    };
+    format!("{written}，跳过 {} 个{}", summary.skipped.len(), tail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use classveil_application::common::TaskStatus;
     use gpui::{TestAppContext, VisualTestContext};
 
     /// A loaded source model of `lines` synthetic lines.
@@ -2498,10 +2697,10 @@ mod tests {
         }
     }
 
-    /// One class row, carrying only the two fields the explorer tree reads: the
-    /// binary class name it is matched on and the package the engine recovered.
-    fn class_row(class_id: &str, package: Option<&str>) -> ClassView {
-        ClassView {
+    /// One class row, carrying only the two fields the class list reads: the binary
+    /// class name and the package the engine recovered.
+    fn class_row(class_id: &str, package: Option<&str>) -> view::ClassView {
+        view::ClassView {
             id: format!("class-{class_id}"),
             class_id: class_id.into(),
             status: "COMPLETE".into(),
@@ -2520,7 +2719,7 @@ mod tests {
 
     /// A result view holding exactly these class rows; the counts around them are
     /// figures the explorer never looks at.
-    fn result_of(classes: Vec<ClassView>) -> ResultView {
+    fn result_of(classes: Vec<view::ClassView>) -> ResultView {
         let total = classes.len() as u64;
         ResultView {
             task_id: "task".into(),
@@ -2624,21 +2823,33 @@ mod tests {
         }
     }
 
-    /// A workbench holding one packaged file, its class row loaded and its source
-    /// not yet read.
+    /// The claim a source file makes when its header reads `package a.b.c;`.
+    fn declared(package: &str) -> PackageClaim {
+        PackageClaim::Declared(package.into())
+    }
+
+    /// Stands in for a package scan that has landed: these are the answers the files'
+    /// own bytes would have given, so a tree test needs no artifact store behind it.
+    fn claims(this: &mut Workbench, entries: &[(&str, PackageClaim)]) {
+        this.source_packages = entries
+            .iter()
+            .map(|(id, claim)| ((*id).to_string(), claim.clone()))
+            .collect();
+        this.package_scan = PackageScan::Ready;
+    }
+
+    /// A workbench holding one packaged file, its package read and its source not
+    /// yet opened.
     fn one_file(cx: &mut TestAppContext, view: &Entity<Workbench>) {
         view.update(cx, |this, _| {
             this.artifact_index =
                 ViewState::Ready(vec![(ArtifactId::from("a"), "Alpha.java".into())]);
-            this.result = ViewState::Ready(Some(result_of(vec![class_row(
-                "com.demo.Alpha",
-                Some("com.demo"),
-            )])));
+            claims(this, &[("a", declared("com.demo"))]);
         });
     }
 
     #[gpui::test]
-    fn the_explorer_groups_files_under_the_package_the_engine_reported(cx: &mut TestAppContext) {
+    fn the_explorer_groups_files_by_the_package_their_own_source_declares(cx: &mut TestAppContext) {
         let (view, _tmp) = workbench(cx);
         view.update(cx, |this, _| {
             this.artifact_index = ViewState::Ready(vec![
@@ -2647,29 +2858,69 @@ mod tests {
                 (ArtifactId::from("m"), "Match.java".into()),
                 (ArtifactId::from("o"), "Orphan.java".into()),
             ]);
-            this.result = ViewState::Ready(Some(result_of(vec![
-                class_row("com.demo.Alpha", Some("com.demo")),
-                // An inner class shares its outer file, so two rows agreeing on
-                // one package must not read as a conflict.
-                class_row("com.demo.Alpha$Nested", Some("com.demo")),
-                class_row("com.demo.other.Deep", Some("com.demo.other")),
-            ])));
+            claims(
+                this,
+                &[
+                    ("a", declared("com.demo")),
+                    // A file whose bytes state no package *is* default-package, and
+                    // one that could not be read at all is simply ungrouped; neither
+                    // is filed under a folder nothing reported (§9.3). `d` is absent
+                    // from the answers entirely, the way an artifact that is not
+                    // Available is never read.
+                    ("m", PackageClaim::Default),
+                    ("o", PackageClaim::Unreadable),
+                ],
+            );
             this.state.active_tab = Some("m".into());
         });
         // Eclipse presents a package whole rather than as a folder chain, packages
-        // sort by name (the default package first), and no file is opened on the
-        // reader's behalf — each one costs a source read.
+        // sort by name (the default package first) and files sort by name inside a
+        // group. No file is opened on the reader's behalf — each one costs a read.
         assert_eq!(
             view.read_with(cx, |this, _| shape(&this.explorer_rows())),
             vec![
+                "file Deep.java=d d0 shut",
                 "file Match.java=m d0 shut focused",
                 "file Orphan.java=o d0 shut",
                 "pkg com.demo d0 open (1)",
                 "file Alpha.java=a d1 shut",
-                "pkg com.demo.other d0 open (1)",
-                "file Deep.java=d d1 shut",
             ],
-            "a reported package becomes one node holding its files, and a file no class claims stays at the root"
+            "a declared package becomes one node holding its files, and a file that \
+             answered nothing — or could not be asked — stays at the root"
+        );
+    }
+
+    #[gpui::test]
+    fn a_task_with_no_stored_result_still_groups_its_files(cx: &mut TestAppContext) {
+        // A real database held 56 tasks whose structured result never landed while
+        // their sources were published and readable. Grouping used to be a projection
+        // of those missing rows, so every one of them opened as a flat pile; the
+        // files state their own package, so they no longer need the store to say it.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Ready(vec![
+                (ArtifactId::from("a"), "Alpha.java".into()),
+                (ArtifactId::from("r"), "Root.java".into()),
+            ]);
+            this.result = ViewState::Empty;
+            claims(
+                this,
+                &[("a", declared("io.github.x")), ("r", PackageClaim::Default)],
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "file Root.java=r d0 shut",
+                "pkg io.github.x d0 open (1)",
+                "file Alpha.java=a d1 shut",
+            ],
+            "the tree groups on what the bytes said, with no result to group by"
+        );
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            None,
+            "and nothing is left unexplained once the files themselves have answered"
         );
     }
 
@@ -2805,10 +3056,14 @@ mod tests {
                 (ArtifactId::from("d"), "Deep.java".into()),
                 (ArtifactId::from("r"), "Root.java".into()),
             ]);
-            this.result = ViewState::Ready(Some(result_of(vec![
-                class_row("com.demo.Alpha", Some("com.demo")),
-                class_row("com.demo.other.Deep", Some("com.demo.other")),
-            ])));
+            claims(
+                this,
+                &[
+                    ("a", declared("com.demo")),
+                    ("d", declared("com.demo.other")),
+                    ("r", PackageClaim::Default),
+                ],
+            );
         });
         view.update(cx, |this, _| this.toggle_explorer_package("com.demo"));
         assert_eq!(
@@ -2835,8 +3090,10 @@ mod tests {
     #[gpui::test]
     fn the_explorer_refuses_to_guess_where_a_file_belongs(cx: &mut TestAppContext) {
         let (view, _tmp) = workbench(cx);
-        // One file name, two packages claiming it. The artifact list reports no
-        // path (§5.8), so nothing can say which `Foo.java` this row is.
+        // The stored class rows disagree about `Foo.java` — a jar holding one simple
+        // name twice. Nothing the artifact list reports says which of them this row
+        // is, so the file stays at the root; the class rows are not consulted for
+        // grouping at all now that the file itself can answer (§9.3).
         view.update(cx, |this, _| {
             this.artifact_index =
                 ViewState::Ready(vec![(ArtifactId::from("f"), "Foo.java".into())]);
@@ -2844,21 +3101,25 @@ mod tests {
                 class_row("com.a.Foo", Some("com.a")),
                 class_row("com.b.Foo", Some("com.b")),
             ])));
+            claims(this, &[("f", PackageClaim::Unreadable)]);
         });
         assert_eq!(
             view.read_with(cx, |this, _| shape(&this.explorer_rows())),
             vec!["file Foo.java=f d0 shut"],
-            "a contested file stays at the root rather than being filed under a guess"
+            "a file whose own bytes never answered stays at the root, however the class rows are split"
         );
-        // A class with no package reported *is* the default package: the file
-        // belongs at the root and no `(default)` folder is invented for it.
-        view.update(cx, |this, _| {
-            this.result = ViewState::Ready(Some(result_of(vec![class_row("Foo", None)])));
-        });
+        // A file that reads no package declaration *is* default-package: it belongs at
+        // the root and no `(default)` folder is invented for it.
+        view.update(cx, |this, _| claims(this, &[("f", PackageClaim::Default)]));
         assert_eq!(
             view.read_with(cx, |this, _| shape(&this.explorer_rows())),
             vec!["file Foo.java=f d0 shut"],
-            "no package reported means no package node drawn"
+            "no declared package means no package node drawn"
+        );
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            None,
+            "and that is a fact about the file, so there is nothing to explain away"
         );
     }
 
@@ -2869,53 +3130,297 @@ mod tests {
             this.artifact_index =
                 ViewState::Ready(vec![(ArtifactId::from("a"), "Alpha.java".into())]);
         });
-        assert_eq!(
-            view.read_with(cx, |this, _| this.explorer_note()),
-            None,
-            "nothing has been read yet, so there is nothing to explain away"
-        );
-        view.update(cx, |this, _| this.result = ViewState::Loading);
+        // The index arrived and nothing has been read through it yet. The file lists
+        // flat and the shell owns that as its own state, rather than letting the shape
+        // read as "this jar has no packages" (§9.3).
         assert_eq!(
             view.read_with(cx, |this, _| shape(&this.explorer_rows())),
             vec!["file Alpha.java=a d0 shut"],
-            "while the class rows are in flight every file waits at the root"
+            "an unread file waits at the root"
         );
-        assert!(
-            view.read_with(cx, |this, _| this.explorer_note()).is_some(),
-            "and the reader is told the packages are missing because of the load"
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            Some("还没读过这些文件的内容，文件按根目录平铺".to_owned()),
+            "and says so"
+        );
+        view.update(cx, |this, _| this.package_scan = PackageScan::Reading);
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            Some("正在读取每个源文件自己声明的包名，文件暂未分组".to_owned()),
+            "an in-flight scan is reported as one"
         );
         view.update(cx, |this, _| {
-            this.result = ViewState::Error("no result".into())
-        });
-        assert!(
-            view.read_with(cx, |this, _| this.explorer_note()).is_some(),
-            "a failed read is explained, not folded into a plain list (§9.3)"
-        );
-        view.update(cx, |this, _| {
-            this.result = ViewState::Ready(Some(result_of(vec![class_row(
-                "com.demo.Alpha",
-                Some("com.demo"),
-            )])));
+            this.package_scan = PackageScan::Failed("CV-APP-ART-001: 产物不可读".into())
         });
         assert_eq!(
             view.read_with(cx, |this, _| this.explorer_note()),
+            Some("包名读取失败，文件按根目录平铺：CV-APP-ART-001: 产物不可读".to_owned()),
+            "a failed read keeps its own message instead of collapsing into a flat list"
+        );
+        view.update(cx, |this, _| claims(this, &[("a", declared("com.demo"))]));
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
             None,
-            "once the packages arrive the explanation leaves with the ungrouped shape"
+            "once the files answer, the explanation leaves with the ungrouped shape"
         );
         assert_eq!(
             view.read_with(cx, |this, _| shape(&this.explorer_rows())),
             vec!["pkg com.demo d0 open (1)", "file Alpha.java=a d1 shut",],
-            "the same file, now under the package it belongs to"
+            "the same file, now under the package it declared"
+        );
+        // A file that could not be read is counted out loud, because a silent row at
+        // the root would claim it declares nothing.
+        view.update(cx, |this, _| {
+            claims(this, &[("a", PackageClaim::Unreadable)])
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            Some("1 个文件读不出包名，按根目录平铺".to_owned())
         );
         view.update(cx, |this, _| {
             this.artifact_index = ViewState::Empty;
-            this.result = ViewState::Loading;
+            this.package_scan = PackageScan::Reading;
         });
         assert_eq!(
             view.read_with(cx, |this, _| this.explorer_note()),
             None,
             "with no files at all nothing is being hidden"
         );
+    }
+
+    #[test]
+    fn an_export_report_names_what_it_refused_to_write() {
+        // "已导出 130 个文件" over a run that lost three is the same kind of claim the
+        // flat tree was: a figure the shell had no evidence for (§9.3).
+        let clean = TaskExport {
+            files: 130,
+            bytes: 4096,
+            skipped: Vec::new(),
+        };
+        assert_eq!(export_notice(&clean), "已导出 130 个文件 · 4.0 KB");
+        let partial = TaskExport {
+            files: 1,
+            bytes: 10,
+            skipped: vec![
+                "Foo.java: 产物内容读不出来".into(),
+                "Bar.java: 写失败".into(),
+            ],
+        };
+        assert_eq!(
+            export_notice(&partial),
+            "已导出 1 个文件 · 10 B，跳过 2 个（Foo.java: 产物内容读不出来 等 1 个）"
+        );
+        let none = TaskExport {
+            files: 0,
+            bytes: 0,
+            skipped: Vec::new(),
+        };
+        assert_eq!(export_notice(&none), "没有导出任何文件");
+    }
+
+    /// One task row, carrying only the three fields a cold start reads: its id, its
+    /// lifecycle status and the submission time they are ranked by.
+    fn task_row(id: &str, status: TaskStatus, created_at: &str) -> view::TaskItem {
+        view::TaskItem {
+            id: id.into(),
+            status,
+            input_id: "input-1".into(),
+            progress: classveil_application::dto::TaskProgress::default(),
+            stage: None,
+            completed_units: None,
+            total_units: None,
+            percentage: None,
+            created_at: created_at.into(),
+            started_at: None,
+            completed_at: None,
+            elapsed: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_cold_start_adopts_the_newest_finished_task(cx: &mut TestAppContext) {
+        // With no selected task the tree asks for nothing and stays blank, which is how
+        // this workbench opened on a database holding sixty tasks. The task list arriving
+        // has to close that gap by itself.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::Tasks(Ok(vec![
+                    task_row("task-old", TaskStatus::Partial, "2026-01-01 00:00:00"),
+                    task_row("task-new", TaskStatus::Completed, "2026-01-03 00:00:00"),
+                    // A running task can have no artifacts to list, so it is not a
+                    // candidate however recent it is.
+                    task_row("task-live", TaskStatus::Running, "2026-01-09 00:00:00"),
+                ])),
+                app,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.state.selected_task.clone())
+                .as_deref(),
+            Some("task-new"),
+            "the newest terminal task is the one the reader last finished"
+        );
+        assert!(
+            view.read_with(cx, |this, _| matches!(
+                this.artifact_index,
+                ViewState::Loading
+            )),
+            "adopting a task has to ask for its files, or the tree is still blank"
+        );
+    }
+
+    #[gpui::test]
+    fn a_task_the_reader_picked_is_never_overridden(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, app| {
+            this.state.selected_task = Some("mine".into());
+            this.apply_loaded(
+                Loaded::Tasks(Ok(vec![task_row(
+                    "task-new",
+                    TaskStatus::Completed,
+                    "2026-01-03 00:00:00",
+                )])),
+                app,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.state.selected_task.clone())
+                .as_deref(),
+            Some("mine"),
+            "a deliberate choice outranks a convenience"
+        );
+        assert!(
+            view.read_with(cx, |this, _| matches!(this.artifact_index, ViewState::Idle)),
+            "and nothing is re-read for a list that arrived"
+        );
+    }
+
+    #[gpui::test]
+    fn entering_the_viewer_without_a_task_asks_for_the_list_first(cx: &mut TestAppContext) {
+        // Asking for an index without a task can only record "no task selected", which
+        // the pane would then report as if it were a fact about the jar.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| this.on_enter(Page::SourceViewer));
+        assert!(
+            view.read_with(cx, |this, _| matches!(this.tasks, ViewState::Loading)),
+            "the task list is what a blank workbench is missing"
+        );
+        assert!(
+            view.read_with(cx, |this, _| matches!(this.artifact_index, ViewState::Idle)),
+            "and no failing ask is recorded in its place"
+        );
+    }
+
+    #[gpui::test]
+    fn the_launch_that_read_a_project_asks_for_the_tasks_beneath_it(cx: &mut TestAppContext) {
+        // A launch reads its project list on its own (§5.4), and the explorer's content
+        // hangs off a selected task — so reading projects has to lead on to reading
+        // tasks, or the tree stays blank until the reader opens a jar by hand.
+        let (view, _tmp) = workbench(cx);
+        cx.run_until_parked();
+        assert!(
+            !view.read_with(cx, |this, _| matches!(this.tasks, ViewState::Idle)),
+            "the launched shell asked for its task list, not only for its projects"
+        );
+    }
+
+    #[gpui::test]
+    fn the_tree_names_the_reason_it_lists_nothing(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        cx.run_until_parked();
+        let line =
+            |cx: &mut TestAppContext| view.read_with(cx, |this, _| this.explorer_empty_line());
+        // Four states, four sentences — never one line standing in for all of them.
+        // The launch has already asked, so an empty database is named as one (§9.3).
+        assert_eq!(
+            line(cx).as_deref(),
+            Some("还没有反编译过任何输入"),
+            "a workbench with nothing to show says what it actually found"
+        );
+        view.update(cx, |this, _| this.tasks = ViewState::Loading);
+        assert_eq!(line(cx).as_deref(), Some("正在读取任务列表…"));
+        // A list that arrived but holds no finished task is its own case: the reader
+        // is looking at a running job, not at an empty workspace.
+        view.update(cx, |this, _| {
+            this.tasks = ViewState::Ready(vec![task_row(
+                "task-live",
+                TaskStatus::Running,
+                "2026-01-04 00:00:00",
+            )]);
+        });
+        assert_eq!(line(cx).as_deref(), Some("尚未选择任务"));
+        view.update(cx, |this, _| {
+            this.tasks = ViewState::Error("db is locked".into())
+        });
+        assert_eq!(line(cx).as_deref(), Some("任务列表读取失败：db is locked"));
+        // Once the index itself has been asked, its state carries the explanation.
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Error("artifact service is down".into())
+        });
+        assert_eq!(
+            line(cx).as_deref(),
+            Some("源文件清单读取失败：artifact service is down")
+        );
+        view.update(cx, |this, _| this.artifact_index = ViewState::Empty);
+        assert_eq!(line(cx).as_deref(), Some("没有已生成的源文件"));
+        // A task is selected and a tab is open, so the tree is neither cold nor
+        // empty — an index nobody has re-asked yet earns no sentence at all.
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Idle;
+            this.state.open_tab("a", "Alpha.java");
+        });
+        assert_eq!(
+            line(cx),
+            None,
+            "the pane stays quiet rather than inventing a reason"
+        );
+    }
+
+    #[gpui::test]
+    fn a_press_on_a_tree_row_reaches_the_shell(cx: &mut TestAppContext) {
+        // Every test above asserts the *plan*. This one asserts the wiring, because a
+        // plan the pointer cannot reach is a picture of a tree rather than one (§12.2).
+        let (shell, mut window, _tmp) = painted(cx);
+        shell.update_in(&mut window, |this, _, cx| {
+            this.state.navigate(Page::SourceViewer);
+            this.artifact_index =
+                ViewState::Ready(vec![(ArtifactId::from("a"), "Alpha.java".into())]);
+            claims(this, &[("a", declared("com.demo"))]);
+            cx.notify();
+        });
+        // Hit-testing reads the *painted* frame, so the rows have to be laid out
+        // before a pointer can find one: `notify` marks the view dirty and `refresh`
+        // runs the draw the shell would otherwise only do on the next event loop.
+        window.refresh().expect("repaint the loaded workbench");
+        // The column's own geometry: title strip, then the two section headers, then
+        // one `layout::ROW` per tree row — the package node at index 0, its file at 1.
+        let row_center = |index: usize| {
+            gpui::point(
+                px(crate::style::layout::ACTIVITY + crate::style::layout::SIDEBAR / 2.),
+                px(crate::style::layout::TITLEBAR
+                    + crate::style::layout::ROW * (2.5 + index as f32)),
+            )
+        };
+        window.simulate_click(row_center(1), gpui::Modifiers::default());
+        assert_eq!(
+            shell
+                .read_with(&window, |this, _| this.state.active_tab.clone())
+                .as_deref(),
+            Some("a"),
+            "the file row under the cursor is the file that opens"
+        );
+        // Folding the package is the same gesture one row up, and it must not open
+        // anything else on the way.
+        window.simulate_click(row_center(0), gpui::Modifiers::default());
+        shell.read_with(&window, |this, _| {
+            assert!(
+                !shape(&this.explorer_rows())
+                    .iter()
+                    .any(|row| row.starts_with("file ")),
+                "a folded package holds its files back"
+            );
+        });
     }
 
     /// A workbench over a throwaway database, in a window that has already drawn

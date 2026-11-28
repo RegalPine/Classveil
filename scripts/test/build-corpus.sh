@@ -47,3 +47,14 @@ echo "m3 corpus ready: tests/corpus/m3/manifest.json"
 mkdir -p tests/corpus/truth
 "$JAVAC" -g -encoding UTF-8 -d tests/corpus/truth tests/fixtures/java-src/truth/*.java
 echo "truth corpus ready: tests/corpus/truth"
+
+# Packaged fixture for the explorer's package tree (`DT-029`). Every other sample
+# in this corpus is compiled from a default-package source, so nothing else can
+# say whether a recovered class carries its package out of the class file, into
+# the result store and up into the source tree. Two packages, because one folder
+# is a grouping a reader can mistake for a flat list.
+mkdir -p tests/corpus/pkg
+"$JAVAC" -g -encoding UTF-8 -d tests/corpus/pkg \
+    tests/fixtures/java-src/pkg/com/example/Greeter.java \
+    tests/fixtures/java-src/pkg/com/example/util/Counter.java
+echo "packaged fixture ready: tests/corpus/pkg"
