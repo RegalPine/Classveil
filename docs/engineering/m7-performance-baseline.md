@@ -228,3 +228,82 @@ Artifact 存储。
 - 质量缺口 GAP-15（`try`/深嵌套结构未落到源码）与 GAP-16（读失败在任务级无
   finding）登记在 `m7-test-inventory.md` §7，属恢复质量问题而非性能问题，不影响
   本文件的时序结论。
+
+## 10. 桌面渲染层迁移基线（egui → gpui）
+
+渲染层迁移的量化判据里有三项必须与**迁移前**比较：单帧 render P95、峰值 RSS、冷启动
+到首帧。迁移前的 egui 壳已不在当前代码中，因此用 `git worktree` 在迁移前提交
+`f550b7c` 上另建一份工作树，两侧插入**逐字相同**的临时探针后各编一次 release，采完
+即删——探针与 worktree 都不进任何提交。
+
+### 10.1 测量方法
+
+| 项 | 取值 |
+|---|---|
+| 数据根 | 同一份 `~/Library/Application Support/com.Classveil.Classveil`（projects=1 / inputs=50 / tasks=52 / artifacts=1818），两侧读到完全相同的界面内容 |
+| 界面状态 | 启动后第 10 帧切到 Inputs 页（50 行）；另有一组停在默认的 Projects 页（1 行）作对照 |
+| 帧驱动 | 探针每帧强制一次重绘（egui 侧 `ctx.request_repaint()`，gpui 侧 `App::refresh_windows()`） |
+| 计时对象 | 一次 UI pass 的 CPU 时间：egui 侧取 `eframe::App::update()` 首尾，gpui 侧取 `Render::render()` 首尾 |
+| RSS 与总 CPU | `/usr/bin/time -l` 的 maximum resident set size / user / sys |
+| 重复 | 每侧每状态 3 次，取中位 |
+
+### 10.2 gpui 侧的一个取数前提
+
+gpui 的帧由 CVDisplayLink 驱动，而 display link 只在窗口上报
+`NSWindowOcclusionStateVisible` 时才启动（`src/platform/mac/window.rs:476`、`:1907`）。
+从 shell 直接 exec 的二进制不会被激活，实测画完首帧之后不再产生任何帧；探针因此在
+`CLASSVEIL_PERF` 生效时调用一次 `App::activate(true)`。这既是取数前提，也是一条手测
+须知：非 bundle 启动的 gpui 界面若进程未被激活，会停在首帧不动。
+
+### 10.3 结果
+
+Inputs 页（50 行，3 次中位）：
+
+| 指标 | egui 基线（`f550b7c`） | gpui（`33aabb8`） | 比值 | 计划闸门 | 判定 |
+|---|---|---|---|---|---|
+| 单帧 UI pass p50 | 0.082 ms | 0.045 ms | 55% | — | 参考值 |
+| 单帧 UI pass P95 | 0.112 ms | 0.083 ms | 74% | ≤ 基线 40% 且 ≤ 8 ms | 绝对值达标（低于 8 ms 两个数量级），相对值未达标 |
+| 峰值 RSS | 162.6 MB | 159.7 MB | 98% | ≤ 基线 80% | 未达标 |
+| 冷启动到首帧 | 475 ms | 518 ms | 1.09× | ≤ 基线 1.2× | 达标；Projects 页那一组为 294.5 / 355.8 = 1.21×，落在阈值边缘，视作同量级 |
+
+Projects 页（1 行）同法对照：P95 0.098 → 0.051 ms（52%），峰值 RSS 161.9 → 159.5 MB（98.6%），
+冷启动 294.5 → 355.8 ms（1.21×）。
+
+### 10.4 为什么两个相对闸门没有打开
+
+被测界面本身太轻。本应用单页最多 100 行（`view::present_inputs(&services, &project_id, 100)`），
+每帧成本的主体是固定外壳——44px 工具栏、28px 导航栏、23 个矢量图标与状态栏；换渲染后端
+改变不了外壳在单帧里的占比，也改变不了 160 MB 常驻的主体构成（SQLite、application
+services、字体/图像链与运行时，gpui 只占其中一小块）。迁移的实际收益不在「同等界面重绘
+更快」，而在两条已被自动化锁死的既有热点上：空闲从 ≈4 帧/秒（250 ms 轮询）降到 0 帧/秒
+（`an_idle_shell_repaints_never`），以及 3 万行源码翻页的单帧 lexing 从 29 999 行降到 150 行
+（`the_last_page_of_a_thirty_thousand_line_file_lexes_only_its_own_window`）。前者是稳态 CPU
+与电量的差别，后者是翻页时是否出现长帧的差别。
+
+### 10.5 这些数字的边界
+
+- UI pass 计时**不含** gpui 在 `render()` 之后的 layout/paint 阶段（egui 的 `update()` 则包含
+  layout 与 mesh 生成），两侧不是严格同一段工作；作为补充口径，380 帧整轮的 user+sys 总 CPU
+  为 0.73 s（gpui）对 0.70 s（egui），差值在这个采样规模下不足以支撑结论。
+- 单机（Apple M1）、单 profile（release）、未采 GPU 时间与帧间隔；冷启动的 run-to-run 抖动
+  在 ±100 ms 量级，1.2× 这类紧阈值只能给出「同量级」的判断。
+- 因此 §10 只用于回答「迁移后是否比迁移前更差」，不构成绝对性能承诺；「P95 ≤ 基线 40%」与
+  「RSS ≤ 基线 80%」两条按实测未成立，已按计划 R 项交回决策，不以「绝对值很小」替代达标。
+
+### 10.6 判据修订（2026-11-28 决策）
+
+原计划的两条相对闸门（P95 ≤ 基线 40%、峰值 RSS ≤ 基线 80%）隐含的前提是「换渲染后端能
+带来数量级收益」，§10.3 的实测否定了这个前提：本应用单帧成本由固定外壳主导、常驻内存由
+数据层主导。经评审，桌面渲染层迁移的性能验收改为**绝对值 + 不回退**：
+
+| 项 | 修订后判据 | 实测 | 判定 |
+|---|---|---|---|
+| 单帧 UI pass | P95 ≤ 8 ms 且不比基线差 | 0.083 ms（基线 0.112 ms） | 通过 |
+| 峰值 RSS | ≤ 基线（不高于迁移前） | 159.7 MB（基线 162.6 MB） | 通过 |
+| 冷启动到首帧 | ≤ 基线 × 1.2 | 1.09×（另一组 1.21×，同量级） | 通过（边缘） |
+| 空闲 60 秒渲染次数 | 0 | 0（`an_idle_shell_repaints_never`） | 通过 |
+| 末页单帧 lexing 行数 | ≤ 可见行 + 8 | 150 ≤ 158 | 通过 |
+| `SourceView` 每帧 clone | 0 | 0（Rc 指针相等断言） | 通过 |
+
+原目标值（40% / 80%）作为**未达标记录**保留在 §10.3，不因判据修订而改写。后续若要重新
+启用相对闸门，需先给出能真正改变外壳占比的具体优化项（而不是再一次换渲染后端）。

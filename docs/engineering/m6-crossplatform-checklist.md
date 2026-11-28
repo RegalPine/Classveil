@@ -131,6 +131,7 @@
 - [ ] 拖放 `.jar` 落到 Inputs / Decompile 的路径框，路径写入后立即可反编译。
 - [ ] ⌘/Ctrl 快捷键与 Settings 页帮助面板文案逐条一致（§3 表）。
 - [ ] 关闭主窗口后进程干净退出（0.2.2 需显式 `quit`，见 `main.rs`）：`pgrep classveil-desktop` 无残留。
+- [ ] 直接 exec 二进制（非 `.app` bundle）时确认窗口正常连续刷新：gpui 的帧由 CVDisplayLink 驱动，而 display link 只在窗口上报可见时启动，进程未被激活就会停在首帧（基线采集时实测到，见 `m7-performance-baseline.md` §10.2）。
 
 ## 7. 复核记录
 
@@ -139,4 +140,5 @@
 | 2026-11-24 | macOS（Apple Silicon，无显示器 CI 等价 headless） | `cargo test -p classveil-desktop`：61 lib + 28 集成 + 2 version 全通过；`cargo test -p classveil-platform`：19 通过；`cargo clippy --workspace --all-targets -- -D warnings` 干净。三平台字体/快捷键/对话框分支均在 mac 宿主上经注入谓词覆盖。 |
 | 2026-11-24 | 同上 | 遗留 rfd 改动经评审保留（§5 决策登记）；`cargo deny check licenses bans sources` 与 `cargo audit --no-fetch` 复核通过，锁文件净增 rfd / block2 0.6.2 / pollster 三包。 |
 | 2026-11-28 | macOS（Apple Silicon，`--features runtime-shaders`） | 渲染后端由 egui/eframe 迁移至 gpui `=0.2.2` 后的等价复跑：`cargo test -p classveil-desktop --features runtime-shaders` → 125 lib + 28 集成（DT-001~028 无回退）+ 5 gpui 冒烟 + 3 version 全通过；`cargo clippy -p classveil-desktop --all-targets` 干净；`cargo deny check licenses bans sources` ok（新增 cbindgen/dwrote/ar_archive_writer/libfuzzer-sys 四项例外与 CC0-1.0 全局放行，撤销 epaint_default_fonts 例外，BSL-1.0 重新归因到 ryu）；egui/eframe/epaint/egui-winit/winit/arboard/clipboard-win/error-code 已全部退出 `Cargo.lock`。新增自动化：首帧渲染不 panic、keystroke→action→notify、TextInput 输入回读、两套 keymap 可解析、fonts 适配器只声明文本系统认可的族、空闲 60 秒渲染次数为 0。§6.6 为迁移新增的三平台手测项，待执行。本轮另按计划的量化判据补了两项 headless 断言：`an_idle_shell_repaints_never`（虚拟推进 60 秒重绘次数不变）与 `the_last_page_of_a_thirty_thousand_line_file_lexes_only_its_own_window`——后者当场打出一个真缺陷：`SourceBody::spans()` 的 `anchors` 是逐行连续推进的，直接跳末页会把前 29 999 行全部送入着色器。修法是利用「跨行状态只剩 `in_block_comment`」这一事实把状态推进（`highlight::block_comment_tail()`，纯字符扫描）与完整着色解耦，再加行级 span 缓存；末页单帧 lexing 由 29 999 行降到 150 行（≤ 可见行 + 8），两个函数的状态等价性由 `block_comment_tail_matches_the_colorer_state` 逐行守死（含藏在行注释/字符串/字符字面量/转义符后的注释标记）。全 workspace 串行复跑：1358 passed / 0 failed、clippy `--locked -D warnings` 干净、`cargo doc --no-deps` 与 doc tests 通过、`scripts/architecture-check.py` PASS、truth-check（fixture 语料）15/15 导出 / javac 0 / 占位符全 0 / methods 129/129，与迁移前基线数值完全一致（迁移不触碰引擎，此项为回归护栏）。 |
+| 2026-11-28 | macOS（Apple Silicon，release 双二进制对照） | 计划判据 4 的三项相对数字用 `git worktree` 在迁移前提交 `f550b7c` 上实测采集（两侧插入逐字相同的临时探针，采完即删）：单帧 UI pass P95 0.112 → 0.083 ms（74%，绝对值低于 8 ms 闸门两个数量级）、峰值 RSS 162.6 → 159.7 MB（98%）、冷启动到首帧 475 → 518 ms（1.09×）。**「≤ 基线 40%」与「≤ 基线 80%」两条未达标**，成因是单页最多 100 行、每帧成本由固定外壳主导；已达标的是空闲 240 → 0 帧/分钟、末页单帧 lexing 29 999 → 150 行、每帧 clone → 0。方法、对照样本与测量边界见 `m7-performance-baseline.md` §10。未达标两项经用户决策改为**绝对值 + 不回退**判据（P95 ≤ 8 ms 且不比基线差、RSS ≤ 基线），修订后的六项全部通过，记录在 §10.6；原 40% / 80% 目标值保留为未达标记录，不改写。 |
 | — | Windows / Linux 真实桌面 | §6 手测项待执行人填写。 |
