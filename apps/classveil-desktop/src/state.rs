@@ -570,6 +570,24 @@ pub struct DesktopState {
     /// ⌘F opens and focuses it, the overlay's own cross closes it; the query text
     /// is kept either way, so hiding the layer never loses a search.
     pub find_open: bool,
+    /// Explorer nodes the tree currently holds closed, keyed by the row's own
+    /// identity: `pkg:com.demo` for a package, `type:<artifact id>:<line>` for a
+    /// declared type. Empty means every node is open, which is what a reader sees
+    /// the first time a jar loads.
+    ///
+    /// Each kind carries its own key rather than nesting by prefix, so closing a
+    /// package cannot rewrite what a type was holding, and reopening the package
+    /// leaves the inner folds where the reader left them.
+    ///
+    /// Deliberately not written to the data root, and deliberately not pruned when
+    /// a task changes: a key no row reports can never be looked up, so a stale
+    /// entry costs one comparison and cannot hide a file.
+    pub explorer_collapsed: Vec<String>,
+    /// Source files the reader has opened in the tree, by artifact id. Opposite
+    /// polarity from every other fold, and deliberately starting empty: a file's
+    /// types only exist in its source text, so revealing one costs a read and the
+    /// tree must not ask for every file the moment a page is entered.
+    pub explorer_units: Vec<String>,
     /// Selected Inputs row (manifest table).
     pub selected_input: Option<String>,
     /// Selected Artifacts row.
@@ -604,6 +622,8 @@ impl Default for DesktopState {
             bottom_tab: None,
             sidebar_open: true,
             find_open: false,
+            explorer_collapsed: Vec::new(),
+            explorer_units: Vec::new(),
             selected_input: None,
             selected_artifact: None,
             selected_diagnostic: None,
@@ -645,6 +665,60 @@ impl DesktopState {
     pub fn toggle_find(&mut self) -> bool {
         self.find_open = !self.find_open;
         self.find_open
+    }
+
+    /// Whether the explorer shows what lives under `key`.
+    #[must_use]
+    pub fn node_open(&self, key: &str) -> bool {
+        !self.explorer_collapsed.iter().any(|held| held == key)
+    }
+
+    /// Opens or closes one tree node, returning whether it is open after the
+    /// press. Pure, so a twisty is unit-testable without a window.
+    pub fn toggle_node(&mut self, key: &str) -> bool {
+        match self.explorer_collapsed.iter().position(|held| held == key) {
+            Some(at) => {
+                self.explorer_collapsed.remove(at);
+                true
+            }
+            None => {
+                self.explorer_collapsed.push(key.to_owned());
+                false
+            }
+        }
+    }
+
+    /// Whether the tree is showing one source file's types.
+    #[must_use]
+    pub fn unit_open(&self, artifact_id: &str) -> bool {
+        self.explorer_units.iter().any(|held| held == artifact_id)
+    }
+
+    /// Opens or closes one source file, returning whether it is open after the
+    /// press.
+    pub fn toggle_unit(&mut self, artifact_id: &str) -> bool {
+        match self
+            .explorer_units
+            .iter()
+            .position(|held| held == artifact_id)
+        {
+            Some(at) => {
+                self.explorer_units.remove(at);
+                false
+            }
+            None => {
+                self.explorer_units.push(artifact_id.to_owned());
+                true
+            }
+        }
+    }
+
+    /// Reveals one source file's node without closing it again, for the case where
+    /// something else already paid for its source.
+    pub fn open_unit(&mut self, artifact_id: &str) {
+        if !self.unit_open(artifact_id) {
+            self.explorer_units.push(artifact_id.to_owned());
+        }
     }
 
     /// Navigates to a page (§4.2). Returns the newly active page.
@@ -987,6 +1061,50 @@ mod tests {
         let state = DesktopState::default();
         assert!(state.sidebar_open);
         assert_eq!(state.bottom_tab, None);
+        // Every tree node starts open: a collapsed explorer on first load would
+        // hide the very files it exists to show.
+        assert!(state.explorer_collapsed.is_empty());
+    }
+
+    #[test]
+    fn a_tree_node_holds_its_own_place_in_the_collapsed_set() {
+        let mut state = DesktopState::default();
+        assert!(state.node_open("pkg:com"), "open until one press says so");
+        assert!(!state.toggle_node("pkg:com"), "the press closed it");
+        assert!(!state.node_open("pkg:com"));
+        // A type inside that package folds on its own terms, so closing the
+        // package cannot rewrite it and reopening the package cannot reset it.
+        assert!(!state.toggle_node("type:alpha:12"));
+        assert!(
+            state.toggle_node("pkg:com"),
+            "the second press opened it again"
+        );
+        assert_eq!(state.explorer_collapsed, vec!["type:alpha:12".to_owned()]);
+        // Pressing an already-open node twice cannot duplicate or drop it.
+        assert!(!state.toggle_node("pkg:com"));
+        assert!(state.toggle_node("pkg:com"));
+        assert_eq!(state.explorer_collapsed, vec!["type:alpha:12".to_owned()]);
+    }
+
+    #[test]
+    fn a_source_file_starts_closed_and_stays_where_the_reader_left_it() {
+        let mut state = DesktopState::default();
+        // Unlike a package, revealing a file's types costs a source read, so no
+        // file is opened on the reader's behalf until they ask.
+        assert!(!state.unit_open("alpha"));
+        assert!(state.toggle_unit("alpha"), "the press opened it");
+        // Revealing it again for the focused tab cannot stack a second entry, or
+        // the first press after that would appear to do nothing.
+        state.open_unit("alpha");
+        state.open_unit("alpha");
+        assert_eq!(state.explorer_units, vec!["alpha".to_owned()]);
+        assert!(!state.toggle_unit("alpha"), "the next press closed it");
+        state.open_unit("beta");
+        assert!(state.unit_open("beta"));
+        assert!(
+            !state.unit_open("alpha"),
+            "one file's fold is not another's"
+        );
     }
 
     #[test]

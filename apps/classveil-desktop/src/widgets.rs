@@ -715,20 +715,106 @@ pub enum RowState {
     Active,
 }
 
-/// One sidebar or panel row: 22px tall, a 16px leading icon, one truncating
-/// label, and the list's own two state floors.
-pub fn list_row(
+/// Where one row sits in a nesting tree.
+///
+/// A type rather than a `depth` plus an `Option<bool>` because that pair allows
+/// two shapes that mean nothing — a file with a chevron, a folder without one —
+/// and both of them read as a broken tree.
+#[derive(Clone)]
+pub enum Depth {
+    /// A leaf: no chevron, `depth` indent steps.
+    Leaf { depth: usize },
+    /// A foldable node: a chevron in its reserved slot, `depth` indent steps.
+    ///
+    /// The chevron has to be handed a press of its own, because a node row usually
+    /// has a second action on the same line — open the file, not just fold it.
+    /// Keeping `twisty` mandatory is what stops a node from growing an arrow that
+    /// folds nothing (§12.2).
+    Node {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// Whether the node's children are showing, which decides the arrow.
+        open: bool,
+        /// What pressing the chevron does.
+        twisty: Click,
+    },
+}
+
+/// One row of a nesting tree: [`list_row`] plus an indent step and, for a node,
+/// a disclosure chevron that answers on its own.
+///
+/// Each level steps the row right by `layout::INDENT`, and the chevron's
+/// `layout::TWISTY` slot is reserved whether or not it paints — a leaf's label
+/// still starts where a folder's does. The slot is not simply dropped for leaves:
+/// a tree whose children drift left into their parent's column reads as two lists.
+///
+/// The chevron stops the press from reaching the row. gpui bubbles a click up the
+/// element tree — the event has no `stop_propagation` of its own, but the handler's
+/// `App` does — so without it, folding a folder would also switch the editor away
+/// from whatever the reader had open (§12.1).
+pub fn tree_row(
     id: impl Into<ElementId>,
     p: &Palette,
     mark: Mark,
     label: impl Into<SharedString>,
+    at: Depth,
     state: RowState,
     handler: Option<Click>,
 ) -> Stateful<Div> {
-    let (floor, ink) = match state {
-        RowState::Rest => (None, p.foreground),
-        RowState::Active => (Some(p.list_active), p.list_active_ink),
+    let id = id.into();
+    let slot = div()
+        .id((id.clone(), "fold"))
+        .flex_none()
+        .w(theme::pt(layout::TWISTY))
+        .flex()
+        .items_center();
+    let slot = if let Depth::Node { open, twisty, .. } = &at {
+        let fold = twisty.clone();
+        with_press(
+            slot.child(mark_element(
+                if *open { Mark::Down } else { Mark::Right },
+                theme::pt(layout::ICON),
+                theme::ink(p.foreground),
+            )),
+            Some(on(move |event, window, app| {
+                app.stop_propagation();
+                fold(event, window, app);
+            })),
+        )
+    } else {
+        slot
     };
+    let depth = match at {
+        Depth::Leaf { depth } | Depth::Node { depth, .. } => depth,
+    };
+    row_shell(id, p, state, handler)
+        // `px` sets both sides, so the indent has to come after it to win.
+        .pl(theme::pt(space::SM + layout::INDENT * depth as f32))
+        .child(slot)
+        .children(row_mark(p, state, mark))
+        .child(label.into())
+}
+
+/// The label ink a row of this state carries.
+fn row_ink(p: &Palette, state: RowState) -> Rgb {
+    match state {
+        RowState::Rest => p.foreground,
+        RowState::Active => p.list_active_ink,
+    }
+}
+
+/// The shared shell of both row primitives: the list's two state floors, the 22px
+/// height, the truncation and the press.
+///
+/// The children stay flat on purpose. gpui's `truncate()` clips the element it is
+/// set on and nothing deeper, so wrapping icon-plus-label in an inner row div
+/// would turn a long file name into a hard cut instead of an ellipsis.
+fn row_shell(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    state: RowState,
+    handler: Option<Click>,
+) -> Stateful<Div> {
     let base = div()
         .id(id)
         .flex()
@@ -739,7 +825,7 @@ pub fn list_row(
         .flex_none()
         .px(theme::pt(space::SM))
         .text_size(theme::pt(text::BODY_SM))
-        .text_color(theme::ink(ink))
+        .text_color(theme::ink(row_ink(p, state)))
         .truncate()
         .active(|style| style.bg(theme::ink(p.list_active)));
     // Only a resting row can be highlighted by a pointer: hovering the selected
@@ -747,19 +833,32 @@ pub fn list_row(
     let base = if state == RowState::Rest {
         base.hover(|style| style.bg(theme::ink(p.list_hover)))
     } else {
-        base
+        base.bg(theme::fill(p.list_active))
     };
-    let base = match floor {
-        Some(floor) => base.bg(theme::fill(floor)),
-        None => base,
-    };
-    let base = with_press(base, handler);
-    if mark == Mark::None {
-        base.child(label.into())
-    } else {
-        base.child(mark_element(mark, theme::pt(layout::ICON), theme::ink(ink)))
-            .child(label.into())
-    }
+    with_press(base, handler)
+}
+
+/// A row's leading icon, absent for [`Mark::None`] so the label can start at the
+/// row's own padding. The icon takes the *state's* ink, so a selected row does not
+/// keep a label-coloured glyph behind a selection-coloured label.
+fn row_mark(p: &Palette, state: RowState, mark: Mark) -> Option<impl IntoElement> {
+    (mark != Mark::None)
+        .then(|| mark_element(mark, theme::pt(layout::ICON), theme::ink(row_ink(p, state))))
+}
+
+/// One sidebar or panel row: 22px tall, a 16px leading icon, one truncating
+/// label, and the list's own two state floors.
+pub fn list_row(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    mark: Mark,
+    label: impl Into<SharedString>,
+    state: RowState,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    row_shell(id, p, state, handler)
+        .children(row_mark(p, state, mark))
+        .child(label.into())
 }
 
 /// Whether a tab shows its close slot.
@@ -1403,7 +1502,7 @@ mod tests {
 
     #[test]
     fn the_skeleton_primitives_take_their_colour_only_from_the_palette() {
-        // The six VS Code shapes must be buildable under either theme without a
+        // The seven VS Code shapes must be buildable under either theme without a
         // literal reaching the tree: what is asserted here is that each one is a
         // pure function of `(palette, data, handler)` and paints nothing that the
         // token table cannot explain.
@@ -1415,6 +1514,44 @@ mod tests {
                 p,
                 Mark::Code,
                 "Foo.java",
+                RowState::Active,
+                None,
+            );
+            // A node row carries a chevron of its own; a leaf row carries no chevron
+            // but keeps the slot, and both can be the selected row.
+            let fold = on(|_, _, _| {});
+            let _ = tree_row(
+                "package",
+                p,
+                Mark::Folder,
+                "com.demo",
+                Depth::Node {
+                    depth: 0,
+                    open: true,
+                    twisty: fold.clone(),
+                },
+                RowState::Rest,
+                None,
+            );
+            let _ = tree_row(
+                "file-closed",
+                p,
+                Mark::Code,
+                "Foo.java",
+                Depth::Node {
+                    depth: 1,
+                    open: false,
+                    twisty: fold.clone(),
+                },
+                RowState::Rest,
+                Some(fold),
+            );
+            let _ = tree_row(
+                "member",
+                p,
+                Mark::Dot,
+                "private int bar",
+                Depth::Leaf { depth: 3 },
                 RowState::Active,
                 None,
             );

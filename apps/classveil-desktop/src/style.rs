@@ -453,6 +453,14 @@ pub mod layout {
     pub const SOURCE_ROW: f32 = 20.0;
     /// A toolbar/sidebar icon box.
     pub const ICON: f32 = 16.0;
+    /// One tree level's indent (☆ `tree.indent`, 8px). Both explorer package
+    /// folders and outline members step by this, so the two trees read as one
+    /// system rather than two lists that happen to nest.
+    pub const INDENT: f32 = 8.0;
+    /// The disclosure chevron box a tree row reserves (☆ sized to `ICON`). A leaf
+    /// keeps the slot empty rather than dropping it, so a file's label starts
+    /// where a folder's label starts.
+    pub const TWISTY: f32 = 16.0;
     /// Minimum window size the layout is verified against: the rail (48) plus a
     /// sidebar (268) must still leave a readable editor column.
     pub const MIN_WIDTH: f32 = 900.0;
@@ -824,6 +832,12 @@ mod tests {
         assert_eq!(layout::PANEL_BAR, 24.0);
         assert_eq!(layout::ROW, 22.0);
         assert_eq!(layout::SOURCE_ROW, 20.0);
+        assert_eq!(layout::INDENT, 8.0);
+        assert_eq!(
+            layout::TWISTY,
+            layout::ICON,
+            "the chevron slot is icon-sized"
+        );
         assert_eq!(layout::MIN_WIDTH, 900.0);
         assert_eq!(layout::MIN_HEIGHT, 520.0);
         assert_eq!(text::MONO_MD, 12.0);

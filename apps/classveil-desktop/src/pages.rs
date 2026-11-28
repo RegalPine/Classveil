@@ -8,9 +8,10 @@
 //! none of those concepts surface here.
 //!
 //! The body is laid out the way VS Code lays an editor group out: an explorer
-//! column holding the source list and the outline of the focused file, then the
-//! editor column itself — tab strip, breadcrumb, source rows, bottom panel — with
-//! the find overlay floating over its top-right corner. Which of those columns
+//! column holding an Eclipse-style package tree — package, source file, declared
+//! type, member — then the editor column itself — tab strip, breadcrumb, source
+//! rows, bottom panel — with the find overlay floating over its top-right corner.
+//! Which of those columns
 //! show is decided by the shell ([`Workbench::layout_plan`],
 //! [`Workbench::panel_plan`]) and projected here, so a headless test and a painted
 //! frame can never disagree about what is on screen.
@@ -35,12 +36,12 @@ use gpui::{
     StyledText, TextRun, UniformList, Window, div, prelude::*, uniform_list,
 };
 
-use crate::app::{BodyPlan, PanelPlan, SOURCE_ROW, Workbench};
+use crate::app::{BodyPlan, ExplorerRow, PanelPlan, SOURCE_ROW, Workbench};
 use crate::highlight::{self, TokenKind};
 use crate::state::{BottomTab, PickTarget, ViewState};
 use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::widgets::theme::{self, pt};
-use crate::widgets::{self, ButtonKind, Floor, Mark, RowState};
+use crate::widgets::{self, ButtonKind, Depth, Floor, Mark, RowState};
 
 // ---------------------------------------------------------------------------
 // Colour decisions (pure, so they are testable without a display)
@@ -120,6 +121,85 @@ fn line_runs(line: &str, spans: &[highlight::Span], p: &Palette, font: gpui::Fon
             strikethrough: None,
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Explorer row helpers
+// ---------------------------------------------------------------------------
+
+/// The two children that put a closed node's hidden count at its right end: a
+/// spacer, then the figure in `description` ink.
+///
+/// Only a *closed* node gets one. An open node's children are on screen and
+/// counting them again is noise, and the figure is what makes "this folder is not
+/// empty, it is folded" readable without expanding it.
+fn hiding(chrome: &theme::ChromeColors, count: usize) -> [gpui::Div; 2] {
+    [
+        div().flex_1(),
+        div()
+            .flex_none()
+            .pr(pt(space::SM))
+            .text_color(chrome.description)
+            .child(count.to_string()),
+    ]
+}
+
+/// What the two member kinds carry, gathered so one builder can render both — they
+/// differ only in which glyph sits in front of the declaration.
+struct Member<'a> {
+    /// `Dot` for a field, `Play` for a method.
+    mark: Mark,
+    /// Levels from the tree's root.
+    depth: usize,
+    /// The file the member was read out of.
+    artifact_id: &'a str,
+    /// Member name, used when the outline has no signature for it.
+    name: &'a str,
+    /// The declaration as the outline collapsed it.
+    signature: &'a str,
+    /// 1-based line the member sits at.
+    line: usize,
+}
+
+/// One field or method row: the declaration the outline read, pressing which
+/// focuses its file and lands the editor on the line it sits at.
+///
+/// The signature is the label rather than the bare name because that is what tells
+/// two `getName()` overloads apart, and a member with no signature falls back to its
+/// name rather than rendering an empty row.
+fn member_row(entity: &Entity<Workbench>, p: &Palette, member: Member<'_>) -> AnyElement {
+    let Member {
+        mark,
+        depth,
+        artifact_id,
+        name,
+        signature,
+        line,
+    } = member;
+    let shown = if signature.is_empty() {
+        name
+    } else {
+        signature
+    };
+    let landing = artifact_id.to_owned();
+    let named = name.to_owned();
+    let row_entity = entity.clone();
+    widgets::tree_row(
+        (
+            ElementId::from("explorer-member"),
+            format!("{landing}:{line}:{named}"),
+        ),
+        p,
+        mark,
+        widgets::fit_text(shown, 34),
+        Depth::Leaf { depth },
+        RowState::Rest,
+        Some(widgets::press(row_entity, move |this, _window, app| {
+            this.reveal_line(&landing, &named, line, app);
+        })),
+    )
+    .flex_none()
+    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -256,25 +336,24 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The 268px explorer column: the generated source files and the outline of
-    /// the focused one, on `sideBar.background` behind a 1px right divider.
+    /// The 268px explorer column: an Eclipse-style package tree — package, source
+    /// file, declared type, member — on `sideBar.background` behind a 1px divider.
     ///
-    /// The index is walked by reference and each row copies only the two strings
-    /// its own press needs — the code this replaces cloned the entire artifact list
-    /// to build a frame that threw the copy away (M6-WF-02 render budget).
+    /// The frame's cost, stated rather than claimed (`M6-WF-02` render budget):
+    /// [`Workbench::explorer_rows`] copies the index into `(id, name, package)`
+    /// triples and groups them, because a `BTreeMap` must own its keys. That is one
+    /// pass over *one task's* class list per repaint, and a repaint follows a press
+    /// or a load — never a scroll — so it is not the per-row copy this body
+    /// originally replaced. Types and members only become rows once their file is
+    /// open, so a jar of a thousand classes costs one row per file until the reader
+    /// asks.
     fn render_sidebar(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
         let entity = cx.entity();
         let chrome = self.chrome();
-        let active = self.state.active_tab.clone();
         let files: &[(ArtifactId, String)] = match &self.artifact_index {
             ViewState::Ready(rows) => rows,
             _ => &[],
         };
-        let types: &[crate::outline::ClassOutline] = active
-            .as_deref()
-            .and_then(|id| self.tab_outlines.get(id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let (badge, badge_ink) = theme::count_badge(p);
 
         let column = widgets::panel_surface(p, Floor::SideBar)
@@ -287,6 +366,7 @@ impl Workbench {
             .child(widgets::section_header(p, "资源管理器", false));
 
         // --- 源文件 ---
+        let rows = self.explorer_rows();
         let header = div()
             .flex()
             .items_center()
@@ -318,110 +398,211 @@ impl Workbench {
                 .flex_col()
                 .overflow_y_scroll()
                 .track_scroll(&self.class_scroll)
-                .children(files.iter().enumerate().map(|(ix, (artifact, name))| {
-                    let id = artifact.to_string();
-                    let is_active = active.as_deref() == Some(id.as_str());
-                    let picked = id.clone();
-                    let named = name.clone();
-                    let row_entity = entity.clone();
-                    widgets::list_row(
-                        ("class-row", ix),
-                        p,
-                        Mark::Code,
-                        widgets::fit_text(name, 30),
-                        if is_active {
-                            RowState::Active
-                        } else {
-                            RowState::Rest
-                        },
-                        Some(widgets::press(row_entity, move |this, _window, app| {
-                            if this.state.active_tab.as_deref() != Some(picked.as_str()) {
-                                this.open_source_tab(&picked, &named, app);
+                .children(rows.into_iter().map(|row| {
+                    match row {
+                        // A package folds on its arrow, and pressing anywhere else on the
+                        // row folds it too — there is nothing else for the row to do.
+                        ExplorerRow::Package {
+                            depth,
+                            path,
+                            open,
+                            files: hidden,
+                        } => {
+                            let named = path.clone();
+                            let row_entity = entity.clone();
+                            let fold_entity = entity.clone();
+                            let folded = named.clone();
+                            let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                this.toggle_explorer_package(&folded);
+                            });
+                            let row = widgets::tree_row(
+                                (ElementId::from("explorer-package"), path),
+                                p,
+                                Mark::Folder,
+                                widgets::fit_text(&named, 30),
+                                Depth::Node {
+                                    depth,
+                                    open,
+                                    twisty,
+                                },
+                                RowState::Rest,
+                                Some(widgets::press(row_entity, move |this, _, _| {
+                                    this.toggle_explorer_package(&named);
+                                })),
+                            )
+                            .flex_none();
+                            if open || hidden == 0 {
+                                row.into_any_element()
+                            } else {
+                                row.children(hiding(&chrome, hidden)).into_any_element()
                             }
-                        })),
-                    )
-                    .flex_none()
-                    .into_any_element()
+                        }
+                        // The arrow opens the file's types, which costs a source read;
+                        // the rest of the row opens the file, which costs the same read a
+                        // tab would. Neither press does the other's job.
+                        ExplorerRow::File {
+                            depth,
+                            artifact_id,
+                            name,
+                            active: is_active,
+                            open,
+                            types,
+                        } => {
+                            let picked = artifact_id.clone();
+                            let named = name.clone();
+                            let row_entity = entity.clone();
+                            let fold_entity = entity.clone();
+                            let folded = picked.clone();
+                            let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                this.toggle_explorer_unit(&folded);
+                            });
+                            let row = widgets::tree_row(
+                                (ElementId::from("explorer-file"), artifact_id),
+                                p,
+                                Mark::Code,
+                                widgets::fit_text(&name, 30),
+                                Depth::Node {
+                                    depth,
+                                    open,
+                                    twisty,
+                                },
+                                if is_active {
+                                    RowState::Active
+                                } else {
+                                    RowState::Rest
+                                },
+                                Some(widgets::press(row_entity, move |this, _window, app| {
+                                    if this.state.active_tab.as_deref() != Some(picked.as_str()) {
+                                        this.open_source_tab(&picked, &named, app);
+                                    }
+                                })),
+                            )
+                            .flex_none();
+                            // A file that has never been read shows no figure rather than
+                            // the zero it would imply (§9.3).
+                            if open || types == 0 {
+                                row.into_any_element()
+                            } else {
+                                row.children(hiding(&chrome, types)).into_any_element()
+                            }
+                        }
+                        ExplorerRow::Type {
+                            depth,
+                            artifact_id,
+                            kind,
+                            name,
+                            line,
+                            open,
+                            members,
+                        } => {
+                            let landing = artifact_id.clone();
+                            let named = name.clone();
+                            let row_entity = entity.clone();
+                            let fold_entity = entity.clone();
+                            let folded = landing.clone();
+                            let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                this.toggle_explorer_type(&folded, line);
+                            });
+                            // Only a type that declares something grows an arrow; a twisty
+                            // that folds nothing is a false affordance (§12.2).
+                            let at = if members > 0 {
+                                Depth::Node {
+                                    depth,
+                                    open,
+                                    twisty,
+                                }
+                            } else {
+                                Depth::Leaf { depth }
+                            };
+                            let label = format!("{kind} {name}");
+                            let row = widgets::tree_row(
+                                (
+                                    ElementId::from("explorer-type"),
+                                    format!("{artifact_id}:{line}"),
+                                ),
+                                p,
+                                Mark::Cube,
+                                widgets::fit_text(&label, 30),
+                                at,
+                                RowState::Rest,
+                                Some(widgets::press(row_entity, move |this, _window, app| {
+                                    this.reveal_line(&landing, &named, line, app);
+                                })),
+                            )
+                            .flex_none();
+                            if open || members == 0 {
+                                row.into_any_element()
+                            } else {
+                                row.children(hiding(&chrome, members)).into_any_element()
+                            }
+                        }
+                        ExplorerRow::Field {
+                            depth,
+                            artifact_id,
+                            name,
+                            signature,
+                            line,
+                        } => member_row(
+                            &entity,
+                            p,
+                            Member {
+                                mark: Mark::Dot,
+                                depth,
+                                artifact_id: &artifact_id,
+                                name: &name,
+                                signature: &signature,
+                                line,
+                            },
+                        ),
+                        ExplorerRow::Method {
+                            depth,
+                            artifact_id,
+                            name,
+                            signature,
+                            line,
+                        } => member_row(
+                            &entity,
+                            p,
+                            Member {
+                                mark: Mark::Play,
+                                depth,
+                                artifact_id: &artifact_id,
+                                name: &name,
+                                signature: &signature,
+                                line,
+                            },
+                        ),
+                        // A file the reader opened but whose source is still on a worker.
+                        // Shown as a row of its own so the count above cannot read as a
+                        // file with no types (§9.3).
+                        ExplorerRow::Reading { depth } => div()
+                            .flex_none()
+                            .pl(pt(space::SM + layout::INDENT * depth as f32))
+                            .text_color(chrome.description)
+                            .child("正在读取源文件…")
+                            .into_any_element(),
+                        ExplorerRow::Failed { depth, message } => div()
+                            .flex_none()
+                            .pl(pt(space::SM + layout::INDENT * depth as f32))
+                            .pr(pt(space::SM))
+                            .text_color(chrome.description)
+                            .child(message)
+                            .into_any_element(),
+                    }
                 }))
+                // The grouping is missing because the class rows are, not because
+                // the jar has no packages — said rather than left to be inferred.
+                .children(
+                    self.explorer_note()
+                        .map(|note| widgets::caption(p, note).px(pt(space::SM))),
+                )
                 .children(
                     (files.is_empty())
                         .then(|| widgets::caption(p, "没有已生成的源文件").px(pt(space::SM))),
                 ),
         );
 
-        // --- 大纲 ---
-        column
-            .child(widgets::section_header(p, "大纲", types.is_empty()))
-            .child(
-                div()
-                    .id("explorer-outline")
-                    .flex_none()
-                    .w_full()
-                    .children(types.iter().enumerate().flat_map(|(ix, class)| {
-                        // Collected eagerly rather than chained lazily: the member
-                        // rows need this class's index to keep their element ids
-                        // unique across classes, and an iterator that captured it
-                        // would outlive the frame that built it.
-                        let mut rows = Vec::new();
-                        let type_line = class.line;
-                        // The type row first, then its members indented one step:
-                        // the shape VS Code's outline tree paints, built from the
-                        // lines [`crate::outline`] actually reports.
-                        rows.push(
-                            widgets::list_row(
-                                ("outline-type", ix),
-                                p,
-                                Mark::Code,
-                                format!("{} {}", class.kind, class.name),
-                                RowState::Rest,
-                                Some(widgets::press(entity.clone(), move |this, _, _| {
-                                    this.locate(type_line);
-                                })),
-                            )
-                            .flex_none()
-                            .into_any_element(),
-                        );
-                        for (member, field) in class.fields.iter().enumerate() {
-                            let line = field.line;
-                            rows.push(
-                                widgets::list_row(
-                                    (ElementId::from("outline-field"), format!("{ix}-{member}")),
-                                    p,
-                                    Mark::Dot,
-                                    format!("  {}", widgets::fit_text(&field.name, 26)),
-                                    RowState::Rest,
-                                    Some(widgets::press(entity.clone(), move |this, _, _| {
-                                        this.locate(line);
-                                    })),
-                                )
-                                .flex_none()
-                                .into_any_element(),
-                            );
-                        }
-                        for (member, method) in class.methods.iter().enumerate() {
-                            let line = method.line;
-                            rows.push(
-                                widgets::list_row(
-                                    (ElementId::from("outline-method"), format!("{ix}-{member}")),
-                                    p,
-                                    Mark::Play,
-                                    format!("  {}", widgets::fit_text(&method.name, 26)),
-                                    RowState::Rest,
-                                    Some(widgets::press(entity.clone(), move |this, _, _| {
-                                        this.locate(line);
-                                    })),
-                                )
-                                .flex_none()
-                                .into_any_element(),
-                            );
-                        }
-                        rows
-                    }))
-                    .children(types.is_empty().then(|| {
-                        widgets::caption(p, "选择一个源文件后显示大纲").px(pt(space::SM))
-                    })),
-            )
-            .into_any_element()
+        column.into_any_element()
     }
 
     /// The editor column: tab strip, breadcrumb, the source rows, the bottom panel

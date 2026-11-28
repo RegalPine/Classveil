@@ -24,6 +24,7 @@
 //! point of the migration.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -54,8 +55,9 @@ use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
 use crate::state::{BottomTab, DesktopState, Page, PathFields, PathSlot, PickTarget, ViewState};
 use crate::style::{self, Palette, Tone, layout, space, text};
 use crate::view::{
-    self, ArtifactItem, ConfigView, CountsView, DiagnosticItem, InputItem, InputScanView,
-    IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem, ViewResult,
+    self, ArtifactItem, ClassView, ConfigView, CountsView, DiagnosticItem, InputItem,
+    InputScanView, IntegrityView, ProjectItem, ResultView, SourceMarker, SourceView, TaskItem,
+    ViewResult,
 };
 use crate::widgets::theme::{self, pt};
 use crate::widgets::{self, ButtonKind, Mark};
@@ -90,6 +92,9 @@ pub enum Loaded {
     ArtifactIndex(ViewResult<Vec<(ArtifactId, String)>>),
     /// A source tab resolved for one artifact id (M6-WF-01 tabs).
     Source(String, ViewResult<SourceView>),
+    /// A source read on behalf of the explorer tree, which needs a file's types
+    /// without the editor having to show that file.
+    Outline(String, ViewResult<SourceView>),
     Artifacts(ViewResult<Vec<ArtifactItem>>),
     Diagnostics(ViewResult<Vec<DiagnosticItem>>),
     Counts(ViewResult<CountsView>),
@@ -154,6 +159,324 @@ pub enum PanelPlan {
         /// The failure text as the shared error model reported it.
         message: String,
     },
+}
+
+/// One row the explorer's package tree paints, already flattened.
+///
+/// The shape is Eclipse's Package Explorer: a package is a single node carrying its
+/// whole dotted name, a `.java` file hangs beneath it, and a file opens into the
+/// types it declares, each of those into its fields and methods. What the sidebar's
+/// outline section used to show for the focused file alone, this tree now shows for
+/// whichever file the reader opens.
+///
+/// A tree and a plan are the same idea: what the list shows is decided ahead of the
+/// element tree, so a headless test can state that a closed package hides its files,
+/// that a file still being read says so rather than painting as one with no types,
+/// and that a file the class rows never placed stays visible at the root instead of
+/// vanishing into a package the data did not report (§9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerRow {
+    /// A package, named whole rather than split into a folder chain.
+    Package {
+        /// Levels from the tree's root; always zero, since a package *is* a root.
+        depth: usize,
+        /// Dotted package name — also the key its fold is kept under.
+        path: String,
+        /// Whether the package's files are showing.
+        open: bool,
+        /// Compilation units in it, so a closed node still reports its size.
+        files: usize,
+    },
+    /// One generated source file — Eclipse's compilation unit.
+    File {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// The artifact pressing the row opens.
+        artifact_id: String,
+        /// File name as the artifact list reports it.
+        name: String,
+        /// Whether this file is the focused editor.
+        active: bool,
+        /// Whether its declared types are showing.
+        open: bool,
+        /// Types found in its source, once they have been read.
+        types: usize,
+    },
+    /// A type declared by that file.
+    Type {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// The file the type was found in, so the row can land on its line.
+        artifact_id: String,
+        /// `class` | `interface` | `enum` | `record` | `@interface`.
+        kind: String,
+        /// Simple type name.
+        name: String,
+        /// 1-based line of the type keyword.
+        line: usize,
+        /// Whether its members are showing.
+        open: bool,
+        /// Fields plus methods, so a closed type still reports its size.
+        members: usize,
+    },
+    /// A field or enum constant, `signature` copied from the declaration.
+    Field {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// The file it was read out of, which a click needs to focus that tab.
+        artifact_id: String,
+        /// Member name.
+        name: String,
+        /// Declaration text, collapsed and truncated by the outline.
+        signature: String,
+        /// 1-based line, which is what a click jumps to.
+        line: usize,
+    },
+    /// A method or constructor.
+    Method {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// The file it was read out of, which a click needs to focus that tab.
+        artifact_id: String,
+        /// Member name.
+        name: String,
+        /// Declaration text, collapsed and truncated by the outline.
+        signature: String,
+        /// 1-based line, which is what a click jumps to.
+        line: usize,
+    },
+    /// Under a file whose types are still on their way from the artifact store.
+    Reading {
+        /// Levels from the tree's root.
+        depth: usize,
+    },
+    /// Under a file whose source could not be read: the message as reported, not an
+    /// empty node (§9.3).
+    Failed {
+        /// Levels from the tree's root.
+        depth: usize,
+        /// What the read came back saying.
+        message: String,
+    },
+}
+
+/// Where one file's outline fetch stands, kept out of [`ExplorerRow`] so a twisty
+/// cannot start a second read behind itself and a failure is not retried by every
+/// repaint (§7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutlineRead {
+    /// The read is on a worker.
+    Reading,
+    /// It came back wrong, and the text is what the tree shows under the file.
+    Failed(String),
+}
+
+/// What a file's node is able to show right now.
+enum UnitRead<'a> {
+    /// Its types, as the outline found them.
+    Loaded(&'a [ClassOutline]),
+    /// On a worker.
+    Reading,
+    /// Its source could not be read.
+    Failed(&'a str),
+    /// Never asked for. The row stays a leaf rather than claiming the file holds no
+    /// types when none were read (§9.3).
+    Unread,
+}
+
+/// What building the tree needs besides the file list.
+struct TreeContext<'a> {
+    state: &'a DesktopState,
+    outlines: &'a HashMap<String, Vec<ClassOutline>>,
+    reads: &'a HashMap<String, OutlineRead>,
+    active: Option<&'a str>,
+}
+
+impl TreeContext<'_> {
+    /// Resolves one file's node against the two caches that could answer it.
+    fn unit(&self, artifact_id: &str) -> UnitRead<'_> {
+        if let Some(rows) = self.outlines.get(artifact_id) {
+            return UnitRead::Loaded(rows);
+        }
+        match self.reads.get(artifact_id) {
+            Some(OutlineRead::Reading) => UnitRead::Reading,
+            Some(OutlineRead::Failed(message)) => UnitRead::Failed(message),
+            _ => UnitRead::Unread,
+        }
+    }
+}
+
+/// Which package each source file belongs to, as `(artifact id, name, package)`.
+///
+/// The package is a fact about the *class* the engine recovered, not about the
+/// artifact — `ArtifactItem` deliberately carries no path (§5.8) — so the file is
+/// joined onto the class rows through the same matcher DT-024 uses.
+fn package_paths(
+    files: &[(ArtifactId, String)],
+    classes: &[(String, String)],
+) -> Vec<(String, String, String)> {
+    files
+        .iter()
+        .map(|(artifact, name)| {
+            // Inner classes share their outer file, so several class rows
+            // legitimately agree on one package. Two *different* packages
+            // claiming one file name means a jar holds `Foo.java` twice, and
+            // nothing the artifact list reports can say which is which — the
+            // file then stays at the root rather than being guessed in (§9.3).
+            let mut claimed: Vec<&str> = classes
+                .iter()
+                .filter(|(class_id, _)| view::source_matches_class(name, class_id))
+                .map(|(_, package)| package.as_str())
+                .collect();
+            claimed.sort_unstable();
+            claimed.dedup();
+            let package = if claimed.len() == 1 {
+                claimed[0].to_owned()
+            } else {
+                String::new()
+            };
+            (artifact.to_string(), name.clone(), package)
+        })
+        .collect()
+}
+
+/// The key a package node's fold is kept under, built in one place so the row and
+/// the press handler cannot disagree about which node they are naming.
+fn package_key(package: &str) -> String {
+    format!("pkg:{package}")
+}
+
+/// The key a type node's fold is kept under. The line is part of it because a file
+/// may declare two types of the same simple name across nested scopes, and the
+/// outline reports each one by where it sits.
+fn type_key(artifact_id: &str, line: usize) -> String {
+    format!("type:{artifact_id}:{line}")
+}
+
+/// Writes the tree: every package as one node, its files beneath it, and for each
+/// file the reader has opened the types its source declares.
+///
+/// A package the engine reported as `com.demo` stays one label rather than becoming
+/// a `com` › `demo` chain, because that is how Eclipse presents packages by default —
+/// it keeps a deep package tree from costing two indents per segment before any file
+/// is in sight.
+fn flatten_tree(
+    entries: &[(String, String, String)],
+    cx: &TreeContext<'_>,
+    out: &mut Vec<ExplorerRow>,
+) {
+    // Grouping is a single map because packages are not nested. `BTreeMap` rather
+    // than `HashMap` because the explorer has to list the same packages in the same
+    // order every frame: an unordered map would reshuffle the tree on each repaint
+    // and make the element ids lie about which row is which.
+    let mut groups: BTreeMap<&str, Vec<&(String, String, String)>> = BTreeMap::new();
+    for entry in entries {
+        groups.entry(entry.2.as_str()).or_default().push(entry);
+    }
+    for (package, mut units) in groups {
+        units.sort_by(|left, right| left.1.cmp(&right.1));
+        if package.is_empty() {
+            // Default-package files sit at the root the way Eclipse lists them,
+            // rather than under a folder name no class row ever reported (§9.3).
+            for (artifact_id, name, _) in units {
+                push_unit(artifact_id, name, 0, cx, out);
+            }
+            continue;
+        }
+        let key = package_key(package);
+        let open = cx.state.node_open(&key);
+        out.push(ExplorerRow::Package {
+            depth: 0,
+            files: units.len(),
+            path: package.to_owned(),
+            open,
+        });
+        if open {
+            for (artifact_id, name, _) in units {
+                push_unit(artifact_id, name, 1, cx, out);
+            }
+        }
+    }
+}
+
+/// Writes one source file and, once the reader has opened it, what its source
+/// declares.
+fn push_unit(
+    artifact_id: &str,
+    name: &str,
+    depth: usize,
+    cx: &TreeContext<'_>,
+    out: &mut Vec<ExplorerRow>,
+) {
+    let open = cx.state.unit_open(artifact_id);
+    let read = cx.unit(artifact_id);
+    let types = match &read {
+        UnitRead::Loaded(rows) => rows.len(),
+        _ => 0,
+    };
+    out.push(ExplorerRow::File {
+        types,
+        name: name.to_owned(),
+        open,
+        depth,
+        active: cx.active == Some(artifact_id),
+        artifact_id: artifact_id.to_owned(),
+    });
+    if !open {
+        return;
+    }
+    match read {
+        UnitRead::Loaded(rows) => {
+            // Source order, because that is what the outline reports: it says where
+            // each declaration sits in the file the reader is about to scroll, and
+            // re-sorting them would be a choice the data does not make.
+            //
+            // Member types are *not* nested under their outer type here. A
+            // `ClassOutline` carries no parent link, so the nesting would have to
+            // come from a name prefix — a guess, and one the row would present as
+            // fact (§9.3).
+            for class in rows {
+                let key = type_key(artifact_id, class.line);
+                let open = cx.state.node_open(&key);
+                out.push(ExplorerRow::Type {
+                    members: class.fields.len() + class.methods.len(),
+                    name: class.name.clone(),
+                    line: class.line,
+                    kind: class.kind.clone(),
+                    open,
+                    depth: depth + 1,
+                    artifact_id: artifact_id.to_owned(),
+                });
+                if !open {
+                    continue;
+                }
+                for field in &class.fields {
+                    out.push(ExplorerRow::Field {
+                        name: field.name.clone(),
+                        signature: field.signature.clone(),
+                        line: field.line,
+                        depth: depth + 2,
+                        artifact_id: artifact_id.to_owned(),
+                    });
+                }
+                for method in &class.methods {
+                    out.push(ExplorerRow::Method {
+                        name: method.name.clone(),
+                        signature: method.signature.clone(),
+                        line: method.line,
+                        depth: depth + 2,
+                        artifact_id: artifact_id.to_owned(),
+                    });
+                }
+            }
+        }
+        UnitRead::Reading => out.push(ExplorerRow::Reading { depth: depth + 1 }),
+        UnitRead::Failed(message) => out.push(ExplorerRow::Failed {
+            message: message.to_owned(),
+            depth: depth + 1,
+        }),
+        UnitRead::Unread => {}
+    }
 }
 
 /// One artifact's source, sliced once per generation instead of once per frame.
@@ -327,6 +650,9 @@ pub struct Workbench {
     /// Per-tab source content and the outline derived from it (M6-WF-01).
     pub(crate) tab_content: HashMap<String, ViewState<SourceView>>,
     pub(crate) tab_outlines: HashMap<String, Vec<ClassOutline>>,
+    /// Which source reads the explorer has asked for, so one twisty cannot queue a
+    /// second one and a failed read is not retried on every repaint (§7.1).
+    pub(crate) outline_reads: HashMap<String, OutlineRead>,
     /// Per-tab inline markers (M6-WF-02 uncertainty + fidelity bands).
     pub(crate) tab_markers: HashMap<String, Vec<SourceMarker>>,
     /// The source viewport's top line (M6-WF-02), mirrored into
@@ -430,6 +756,7 @@ impl Workbench {
             artifact_index: ViewState::Idle,
             tab_content: HashMap::new(),
             tab_outlines: HashMap::new(),
+            outline_reads: HashMap::new(),
             tab_markers: HashMap::new(),
             first_row: 0,
             search: String::new(),
@@ -677,10 +1004,31 @@ impl Workbench {
                 ));
                 self.tab_markers.insert(artifact_id.clone(), markers);
                 self.tab_outlines.insert(artifact_id.clone(), outlines);
+                self.outline_reads.remove(&artifact_id);
                 self.tab_content.insert(artifact_id, ViewState::Ready(src));
                 // A locate requested before the tab loaded lands now
                 // (M6-WF-03).
                 self.consume_pending_jump();
+            }
+            Loaded::Outline(artifact_id, Ok(src)) => {
+                // The tree needs a file's types, not its editor, so this is the one
+                // source read that must not touch `body` — an expansion in the
+                // sidebar cannot be allowed to change what the reader is looking at.
+                let outlines = outline::outline_of(&src.text);
+                // The bytes are the generation a tab would fetch, so they are worth
+                // caching unless a tab is already waiting on its own copy.
+                if !matches!(
+                    self.tab_content.get(&artifact_id),
+                    Some(ViewState::Loading | ViewState::Ready(_))
+                ) {
+                    self.tab_content
+                        .insert(artifact_id.clone(), ViewState::Ready(src));
+                }
+                self.tab_outlines.insert(artifact_id, outlines);
+            }
+            Loaded::Outline(artifact_id, Err(e)) => {
+                self.outline_reads
+                    .insert(artifact_id, OutlineRead::Failed(e.display()));
             }
             Loaded::Source(artifact_id, Err(e)) => {
                 self.body = None;
@@ -864,6 +1212,7 @@ impl Workbench {
                     Some(id) => {
                         self.reset_viewport(cx);
                         self.ensure_tab_loaded(&id);
+                        self.state.open_unit(&id);
                     }
                     None => self.notice = Some("no source tab is open".into()),
                 }
@@ -977,21 +1326,73 @@ impl Workbench {
         if created || !self.tab_content.contains_key(artifact_id) {
             self.ensure_tab_loaded(artifact_id);
         }
+        // The file the editor shows is the file the tree reveals. Its source is
+        // already paid for, so opening its node costs nothing and the reader does
+        // not have to click twice to see what the outline section used to show.
+        self.state.open_unit(artifact_id);
+    }
+
+    /// Opens a file the tree is listing types for and lands the editor on one of
+    /// its lines.
+    ///
+    /// The rows under a file come out of its already-read source, so this only has
+    /// to focus the tab and move the viewport — no second fetch, and a click on a
+    /// member of a file that is not showing costs one frame (§7.1).
+    pub(crate) fn reveal_line(
+        &mut self,
+        artifact_id: &str,
+        label: &str,
+        line: usize,
+        app: &mut App,
+    ) {
+        self.open_source_tab(artifact_id, label, app);
+        self.adopt_source(artifact_id);
+        self.locate(line);
+    }
+
+    /// Asks for one file's source so the tree can list what it declares.
+    ///
+    /// Called on the transition into *open*, never from a repaint: reading a class's
+    /// source is IO, and a geometry change may not trigger it (§7.1). A file whose
+    /// outline is cached or still on a worker is left alone; a failed one is retried,
+    /// because reopening it is the reader asking again.
+    pub(crate) fn ensure_unit_outline(&mut self, artifact_id: &str) {
+        if self.tab_outlines.contains_key(artifact_id) {
+            // A tab that has since read the file answers the question outright, and
+            // any older failure with it.
+            self.outline_reads.remove(artifact_id);
+            return;
+        }
+        if self.outline_reads.get(artifact_id) == Some(&OutlineRead::Reading) {
+            return;
+        }
+        self.outline_reads
+            .insert(artifact_id.to_string(), OutlineRead::Reading);
+        let services = Arc::clone(&self.services);
+        let id = ArtifactId::from(artifact_id);
+        let key = artifact_id.to_string();
+        self.spawn(move || Loaded::Outline(key, view::present_source(&services, &id)));
     }
 
     /// Removes one tab and everything the render surface cached for it.
     ///
     /// `⌘W` and a tab's own close box both land here, so closing a tab that is
-    /// *not* focused cannot leave its source, outline or markers behind. The
-    /// viewport belongs to the focused file, so only losing the focus resets it:
-    /// shutting a background tab must not wipe a search the user still sees, and
-    /// closing the last tab has to drop the body — otherwise the breadcrumb would
-    /// keep naming a file no tab has open (§9.3).
+    /// *not* focused cannot leave its source or markers behind. The viewport belongs
+    /// to the focused file, so only losing the focus resets it: shutting a background
+    /// tab must not wipe a search the user still sees, and closing the last tab has
+    /// to drop the body — otherwise the breadcrumb would keep naming a file no tab
+    /// has open (§9.3).
     pub(crate) fn drop_tab(&mut self, artifact_id: &str, cx: &mut App) {
         let was_active = self.state.active_tab.as_deref() == Some(artifact_id);
         self.tab_content.remove(artifact_id);
-        self.tab_outlines.remove(artifact_id);
         self.tab_markers.remove(artifact_id);
+        // A file the reader has open in the tree is showing types that came out of
+        // this cache; dropping them would leave the row claiming the file declares
+        // nothing. Only a closed node's copy goes with its tab.
+        if !self.state.unit_open(artifact_id) {
+            self.tab_outlines.remove(artifact_id);
+            self.outline_reads.remove(artifact_id);
+        }
         let remains = self.state.close_tab(artifact_id).is_some();
         if was_active {
             self.reset_viewport(cx);
@@ -1260,7 +1661,13 @@ impl Workbench {
             Page::Tasks => self.reload_tasks(),
             Page::Settings => self.load_config(),
             Page::Results => self.load_result(),
-            Page::SourceViewer => self.load_artifact_index(),
+            Page::SourceViewer => {
+                self.load_artifact_index();
+                // The explorer groups its files by the package the engine
+                // reported, and that fact lives on the class rows rather than on
+                // the artifact list (§5.6, §5.8).
+                self.load_result();
+            }
             Page::Artifacts => self.load_artifacts(),
             Page::Diagnostics => self.load_diagnostics(),
             // The Dashboard states that every number comes from a live
@@ -1460,6 +1867,94 @@ impl Workbench {
                 }
             }
         }
+    }
+
+    /// The explorer's package tree, flattened to the rows it paints.
+    ///
+    /// Files come from the artifact index and their packages from the class rows,
+    /// joined by [`view::source_matches_class`] — the artifact list carries no path
+    /// by design (§5.8), so the package is the class's fact projected onto its
+    /// file. With no class rows loaded yet every file lands at the root, which is
+    /// the truthful shape rather than a claim that everything sits in the default
+    /// package; [`Workbench::explorer_note`] says so out loud (§9.3).
+    ///
+    /// Types and members are read out of the outline cache, which only holds a file
+    /// the reader has opened, so building the list costs no IO of its own — a closed
+    /// file contributes a single row however much it declares.
+    #[must_use]
+    pub fn explorer_rows(&self) -> Vec<ExplorerRow> {
+        let files: &[(ArtifactId, String)] = match &self.artifact_index {
+            ViewState::Ready(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let classes: Vec<(String, String)> = match &self.result {
+            ViewState::Ready(Some(view)) => view
+                .classes
+                .iter()
+                .map(|class: &ClassView| {
+                    (
+                        class.class_id.clone(),
+                        class.package.clone().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let entries = package_paths(files, &classes);
+        let cx = TreeContext {
+            outlines: &self.tab_outlines,
+            reads: &self.outline_reads,
+            state: &self.state,
+            active: self.state.active_tab.as_deref(),
+        };
+        let mut rows = Vec::with_capacity(entries.len());
+        flatten_tree(&entries, &cx, &mut rows);
+        rows
+    }
+
+    /// Why the tree may be painting files with no package above them, as data
+    /// (§9.3).
+    ///
+    /// Silence here would read as "this jar has no packages", which is a claim about
+    /// the artifact rather than about this workbench's own load state.
+    #[must_use]
+    pub(crate) fn explorer_note(&self) -> Option<&'static str> {
+        if matches!(&self.artifact_index, ViewState::Ready(rows) if !rows.is_empty()) {
+            match &self.result {
+                ViewState::Loading => Some("正在读取类信息，文件暂未分组"),
+                ViewState::Error(_) => Some("包名不可用，文件暂未分组"),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Opens or closes one package node. The press repaints through
+    /// [`widgets::press`], so only the row set changes — no data is re-read, which
+    /// is the §7.1 rule that a control changing geometry must not trigger IO.
+    pub(crate) fn toggle_explorer_package(&mut self, package: &str) {
+        self.state.toggle_node(&package_key(package));
+    }
+
+    /// Opens or closes one source file, asking for its source on the way in.
+    ///
+    /// This is the only fold in the tree that can cost a read, and it asks once per
+    /// opening rather than per repaint: closing a file again leaves the outline
+    /// cached, so reopening it is free.
+    pub(crate) fn toggle_explorer_unit(&mut self, artifact_id: &str) {
+        if self.state.toggle_unit(artifact_id) {
+            self.ensure_unit_outline(artifact_id);
+        }
+    }
+
+    /// Opens or closes one type's member list. Free either way — the fields and
+    /// methods came out of the same read that produced the type.
+    pub(crate) fn toggle_explorer_type(&mut self, artifact_id: &str, line: usize) {
+        self.state.toggle_node(&type_key(artifact_id, line));
     }
 
     /// The `行 N–M / 总行` readout of the source viewport, or nothing at all when
@@ -2001,6 +2496,426 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             published_at: None,
         }
+    }
+
+    /// One class row, carrying only the two fields the explorer tree reads: the
+    /// binary class name it is matched on and the package the engine recovered.
+    fn class_row(class_id: &str, package: Option<&str>) -> ClassView {
+        ClassView {
+            id: format!("class-{class_id}"),
+            class_id: class_id.into(),
+            status: "COMPLETE".into(),
+            method_total: 1,
+            method_partial: 0,
+            method_failed: 0,
+            method_completed: 1,
+            method_unsupported: 0,
+            package: package.map(str::to_owned),
+            diagnostics: view::DiagSummary::default(),
+            fidelity: None,
+            quality: None,
+            artifacts: 1,
+        }
+    }
+
+    /// A result view holding exactly these class rows; the counts around them are
+    /// figures the explorer never looks at.
+    fn result_of(classes: Vec<ClassView>) -> ResultView {
+        let total = classes.len() as u64;
+        ResultView {
+            task_id: "task".into(),
+            status: "COMPLETED".into(),
+            total_classes: total,
+            completed_classes: total,
+            partial_classes: 0,
+            unsupported_classes: 0,
+            failed_classes: 0,
+            skipped_classes: 0,
+            methods: view::MethodCounts::default(),
+            diagnostics: view::DiagSummary::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: None,
+            pipeline_version: "test".into(),
+            engine_version: "test".into(),
+            classes,
+        }
+    }
+
+    /// The tree as text, so an assertion reads as the shape it is describing
+    /// instead of as fifteen field comparisons. A count only appears where there is
+    /// one to report: a file whose source was never read prints no figure rather than
+    /// the zero that would claim it declares nothing.
+    fn shape(rows: &[ExplorerRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                ExplorerRow::Package {
+                    depth,
+                    path,
+                    open,
+                    files,
+                } => format!(
+                    "pkg {path} d{depth} {} ({files})",
+                    if *open { "open" } else { "shut" }
+                ),
+                ExplorerRow::File {
+                    depth,
+                    artifact_id,
+                    name,
+                    active,
+                    open,
+                    types,
+                } => format!(
+                    "file {name}={artifact_id} d{depth}{}{}{}",
+                    if *open { " open" } else { " shut" },
+                    if *active { " focused" } else { "" },
+                    if *types == 0 {
+                        String::new()
+                    } else {
+                        format!(" ({types})")
+                    }
+                ),
+                ExplorerRow::Type {
+                    depth,
+                    artifact_id,
+                    kind,
+                    name,
+                    line,
+                    open,
+                    members,
+                } => format!(
+                    "type {kind} {name}@{line} d{depth} {} [{artifact_id}] ({members})",
+                    if *open { "open" } else { "shut" }
+                ),
+                ExplorerRow::Field {
+                    depth,
+                    name,
+                    signature,
+                    ..
+                } => format!("field {name} d{depth} {signature}"),
+                ExplorerRow::Method {
+                    depth,
+                    name,
+                    signature,
+                    ..
+                } => format!("method {name} d{depth} {signature}"),
+                ExplorerRow::Reading { depth } => format!("reading d{depth}"),
+                ExplorerRow::Failed { depth, message } => format!("failed d{depth} {message}"),
+            })
+            .collect()
+    }
+
+    /// A file that declares one field and one method, as the outline would report it.
+    fn alpha_outline() -> ClassOutline {
+        ClassOutline {
+            name: "Alpha".into(),
+            kind: "class".into(),
+            package: "com.demo".into(),
+            line: 3,
+            fields: vec![crate::outline::OutlineEntry {
+                name: "bar".into(),
+                signature: "private int bar".into(),
+                line: 4,
+            }],
+            methods: vec![crate::outline::OutlineEntry {
+                name: "run".into(),
+                signature: "public void run()".into(),
+                line: 6,
+            }],
+        }
+    }
+
+    /// A workbench holding one packaged file, its class row loaded and its source
+    /// not yet read.
+    fn one_file(cx: &mut TestAppContext, view: &Entity<Workbench>) {
+        view.update(cx, |this, _| {
+            this.artifact_index =
+                ViewState::Ready(vec![(ArtifactId::from("a"), "Alpha.java".into())]);
+            this.result = ViewState::Ready(Some(result_of(vec![class_row(
+                "com.demo.Alpha",
+                Some("com.demo"),
+            )])));
+        });
+    }
+
+    #[gpui::test]
+    fn the_explorer_groups_files_under_the_package_the_engine_reported(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Ready(vec![
+                (ArtifactId::from("a"), "Alpha.java".into()),
+                (ArtifactId::from("d"), "Deep.java".into()),
+                (ArtifactId::from("m"), "Match.java".into()),
+                (ArtifactId::from("o"), "Orphan.java".into()),
+            ]);
+            this.result = ViewState::Ready(Some(result_of(vec![
+                class_row("com.demo.Alpha", Some("com.demo")),
+                // An inner class shares its outer file, so two rows agreeing on
+                // one package must not read as a conflict.
+                class_row("com.demo.Alpha$Nested", Some("com.demo")),
+                class_row("com.demo.other.Deep", Some("com.demo.other")),
+            ])));
+            this.state.active_tab = Some("m".into());
+        });
+        // Eclipse presents a package whole rather than as a folder chain, packages
+        // sort by name (the default package first), and no file is opened on the
+        // reader's behalf — each one costs a source read.
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "file Match.java=m d0 shut focused",
+                "file Orphan.java=o d0 shut",
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 shut",
+                "pkg com.demo.other d0 open (1)",
+                "file Deep.java=d d1 shut",
+            ],
+            "a reported package becomes one node holding its files, and a file no class claims stays at the root"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_a_file_in_the_tree_reveals_its_types_and_members(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        one_file(cx, &view);
+        view.update(cx, |this, _| {
+            // Standing in for a read that has landed: the outline the source text
+            // would have produced, without needing a database behind it.
+            this.tab_outlines.insert("a".into(), vec![alpha_outline()]);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec!["pkg com.demo d0 open (1)", "file Alpha.java=a d1 shut (1)",],
+            "closed, the file still reports the one type it holds"
+        );
+        view.update(cx, |this, _| this.toggle_explorer_unit("a"));
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open (1)",
+                "type class Alpha@3 d2 open [a] (2)",
+                "field bar d3 private int bar",
+                "method run d3 public void run()",
+            ],
+            "one click gives the tree Eclipse's four levels"
+        );
+        // A type folds on its own, and the file's node is untouched by it.
+        view.update(cx, |this, _| this.toggle_explorer_type("a", 3));
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open (1)",
+                "type class Alpha@3 d2 shut [a] (2)",
+            ],
+            "closing a type takes its members with it and keeps the file open"
+        );
+    }
+
+    #[gpui::test]
+    fn a_file_asked_for_says_so_instead_of_painting_as_empty(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        one_file(cx, &view);
+        view.update(cx, |this, _| this.toggle_explorer_unit("a"));
+        // Nothing has come back yet. The tree states that rather than showing a
+        // file that looks like it declares no types (§9.3).
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open",
+                "reading d2",
+            ],
+            "an in-flight read is shown as one"
+        );
+        view.update(cx, |this, _| {
+            this.outline_reads
+                .insert("a".into(), OutlineRead::Failed("产物不可读".into()));
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open",
+                "failed d2 产物不可读",
+            ],
+            "and a failure keeps its own message instead of collapsing into empty"
+        );
+    }
+
+    #[gpui::test]
+    fn one_open_file_asks_for_its_source_once(cx: &mut TestAppContext) {
+        // §7.1: reading an artifact is IO, so it belongs to the press that opens a
+        // file and to nothing else — not to a repaint, and not to a second press on
+        // a row already waiting.
+        let (view, _tmp) = workbench(cx);
+        one_file(cx, &view);
+        view.update(cx, |this, _| this.toggle_explorer_unit("a"));
+        let asked = view.read_with(cx, |this, _| {
+            matches!(this.outline_reads.get("a"), Some(OutlineRead::Reading))
+        });
+        assert!(asked, "opening the node queued the read");
+        view.update(cx, |this, _| this.toggle_explorer_unit("a"));
+        view.update(cx, |this, _| this.toggle_explorer_unit("a"));
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open",
+                "reading d2",
+            ],
+            "closing and reopening while a read is in flight neither doubles it nor loses the row"
+        );
+    }
+
+    #[gpui::test]
+    fn the_focused_file_opens_in_the_tree_on_its_own(cx: &mut TestAppContext) {
+        // The outline section used to show the focused file's members unprompted.
+        // Its source is already in hand, so the tree reveals that file for free
+        // rather than making the reader click to get back what they were looking at.
+        let (view, _tmp) = workbench(cx);
+        one_file(cx, &view);
+        view.update(cx, |this, app| {
+            // Standing in for the source a focused tab would have read, so opening
+            // it needs no database behind it.
+            this.tab_outlines.insert("a".into(), vec![alpha_outline()]);
+            this.tab_content
+                .insert("a".into(), ViewState::Ready(source_view(10)));
+            this.open_source_tab("a", "Alpha.java", app);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "pkg com.demo d0 open (1)",
+                "file Alpha.java=a d1 open focused (1)",
+                "type class Alpha@3 d2 open [a] (2)",
+                "field bar d3 private int bar",
+                "method run d3 public void run()",
+            ],
+            "focusing a tab shows its contents in the tree without a second click"
+        );
+    }
+
+    #[gpui::test]
+    fn a_closed_package_hides_its_files_and_still_counts_them(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Ready(vec![
+                (ArtifactId::from("a"), "Alpha.java".into()),
+                (ArtifactId::from("d"), "Deep.java".into()),
+                (ArtifactId::from("r"), "Root.java".into()),
+            ]);
+            this.result = ViewState::Ready(Some(result_of(vec![
+                class_row("com.demo.Alpha", Some("com.demo")),
+                class_row("com.demo.other.Deep", Some("com.demo.other")),
+            ])));
+        });
+        view.update(cx, |this, _| this.toggle_explorer_package("com.demo"));
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec![
+                "file Root.java=r d0 shut",
+                "pkg com.demo d0 shut (1)",
+                "pkg com.demo.other d0 open (1)",
+                "file Deep.java=d d1 shut",
+            ],
+            "one press closes one package, and its count says what it hides"
+        );
+        // Folding a package leaves what the reader opened inside it alone, so
+        // unfolding cannot silently reset a file's node.
+        view.update(cx, |this, _| this.toggle_explorer_unit("d"));
+        view.update(cx, |this, _| this.toggle_explorer_package("com.demo.other"));
+        view.update(cx, |this, _| this.toggle_explorer_package("com.demo.other"));
+        assert!(
+            view.read_with(cx, |this, _| this.state.unit_open("d")),
+            "the file keeps the state its own press left it in"
+        );
+    }
+
+    #[gpui::test]
+    fn the_explorer_refuses_to_guess_where_a_file_belongs(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        // One file name, two packages claiming it. The artifact list reports no
+        // path (§5.8), so nothing can say which `Foo.java` this row is.
+        view.update(cx, |this, _| {
+            this.artifact_index =
+                ViewState::Ready(vec![(ArtifactId::from("f"), "Foo.java".into())]);
+            this.result = ViewState::Ready(Some(result_of(vec![
+                class_row("com.a.Foo", Some("com.a")),
+                class_row("com.b.Foo", Some("com.b")),
+            ])));
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec!["file Foo.java=f d0 shut"],
+            "a contested file stays at the root rather than being filed under a guess"
+        );
+        // A class with no package reported *is* the default package: the file
+        // belongs at the root and no `(default)` folder is invented for it.
+        view.update(cx, |this, _| {
+            this.result = ViewState::Ready(Some(result_of(vec![class_row("Foo", None)])));
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec!["file Foo.java=f d0 shut"],
+            "no package reported means no package node drawn"
+        );
+    }
+
+    #[gpui::test]
+    fn the_explorer_says_when_files_have_no_package_above_them(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.artifact_index =
+                ViewState::Ready(vec![(ArtifactId::from("a"), "Alpha.java".into())]);
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            None,
+            "nothing has been read yet, so there is nothing to explain away"
+        );
+        view.update(cx, |this, _| this.result = ViewState::Loading);
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec!["file Alpha.java=a d0 shut"],
+            "while the class rows are in flight every file waits at the root"
+        );
+        assert!(
+            view.read_with(cx, |this, _| this.explorer_note()).is_some(),
+            "and the reader is told the packages are missing because of the load"
+        );
+        view.update(cx, |this, _| {
+            this.result = ViewState::Error("no result".into())
+        });
+        assert!(
+            view.read_with(cx, |this, _| this.explorer_note()).is_some(),
+            "a failed read is explained, not folded into a plain list (§9.3)"
+        );
+        view.update(cx, |this, _| {
+            this.result = ViewState::Ready(Some(result_of(vec![class_row(
+                "com.demo.Alpha",
+                Some("com.demo"),
+            )])));
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            None,
+            "once the packages arrive the explanation leaves with the ungrouped shape"
+        );
+        assert_eq!(
+            view.read_with(cx, |this, _| shape(&this.explorer_rows())),
+            vec!["pkg com.demo d0 open (1)", "file Alpha.java=a d1 shut",],
+            "the same file, now under the package it belongs to"
+        );
+        view.update(cx, |this, _| {
+            this.artifact_index = ViewState::Empty;
+            this.result = ViewState::Loading;
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_note()),
+            None,
+            "with no files at all nothing is being hidden"
+        );
     }
 
     /// A workbench over a throwaway database, in a window that has already drawn
