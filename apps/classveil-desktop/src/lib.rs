@@ -4,7 +4,8 @@
 //! The crate is split so that everything meaningful is testable **without a
 //! display**: [`bootstrap`], [`state`], [`message`], [`outline`], [`runtime`],
 //! [`filedialog`] (its pick *decisions* are pure; only the OS call is not),
-//! [`commands`] (the shortcut table), [`style`] (the design tokens) and [`view`]
+//! [`commands`] (the shortcut table), [`menu`] (the menu bar table), [`style`]
+//! (the design tokens) and [`view`]
 //! depend only on `classveil-application` / `classveil-infrastructure` / each
 //! other, never on a UI framework (§11.1, §15.2).
 //! [`app`] (the gpui `Render` view) owns the workbench shell; the rendering it
@@ -44,6 +45,7 @@ pub mod filedialog;
 pub mod fonts;
 pub mod highlight;
 pub mod input;
+pub mod menu;
 pub mod message;
 pub mod outline;
 pub mod pages;
@@ -58,6 +60,7 @@ pub use commands::{Action, Key, Modifiers, action_for, shortcut_label};
 pub use filedialog::{INPUT_FILTERS, PickOutcome, pick, start_dir, title};
 pub use fonts::{Installed, Resolution, candidates, resolve};
 pub use input::TextInput;
+pub use menu::Menu;
 pub use message::DesktopMessage;
 pub use outline::{ClassOutline, OutlineEntry, outline_of};
 pub use runtime::{DecompileHandle, TaskRunner};

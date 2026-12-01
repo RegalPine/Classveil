@@ -68,7 +68,7 @@
 | Windows | Microsoft YaHei → SimHei |
 | Linux | Noto Sans CJK SC（`opentype/noto`）→ Noto Sans CJK SC（`google-noto-cjk`）→ WenQuanYi Micro Hei → Droid Sans Fallback |
 
-语义：`bundled()` 先确定随框架分发的拉丁字体家族（主位不变），`install()` 再把首个"存在且可读"的候选注册进 `TextSystem` 作为回退，并用 `all_font_names()` 复核**是否真的注册成功**——报告只写文本系统承认的事实；无候选或读取失败 → 只保留内置字体并在状态栏报告原因，不 panic、不猜路径。首帧结果写入状态栏（`font_report`），手测时以该文本为判据。
+语义：`bundled()` 先确定随框架分发的拉丁字体家族（主位不变），`install()` 再把首个"存在且可读"的候选注册进 `TextSystem` 作为回退，并用 `all_font_names()` 复核**是否真的注册成功**——报告只写文本系统承认的事实；无候选或读取失败 → 只保留内置字体并在「输出」面板报告原因，不 panic、不猜路径。首帧结果写入输出通道（`Workbench::output_lines()` 的 `字体链：` 行，手测时以该行为判据；状态栏不再携带自诊断段，见 TECH-013 §6.1）。
 
 ## 5. 对话框与拖放（rfd 决策登记）
 
@@ -84,9 +84,9 @@
 
 ### 6.1 DPI 与布局（§10.4）
 
-- [ ] macOS 100% / 200%（Retina）：状态栏 `px/pt` 报告随缩放变化，源码区行高与行号对齐无裁切。
+- [ ] macOS 100% / 200%（Retina）：输出面板的「界面缩放」行随缩放变化，源码区行高与行号对齐无裁切。
 - [ ] Windows 100% / 150% / 200%，并在 150% 下拖拽窗口尺寸：布局不溢出、分页控件可达。
-- [ ] Linux（X11 与 Wayland 各一次）`GDK_SCALE`/分数缩放：状态栏 `px/pt` 与实际一致。
+- [ ] Linux（X11 与 Wayland 各一次）`GDK_SCALE`/分数缩放：输出面板的「界面缩放」行与实际一致。
 - [ ] 多显示器混合 DPI：窗口从 200% 屏拖到 100% 屏后文字清晰、无重新缩放导致的错位。
 - [ ] 窗口缩至最小 720×420：导航栏 + 源码区仍可用，无重叠。
 - [ ] 深色/浅色主题切换后 CJK 字形与语法配色均可读（TECH-013 §14.1）。
@@ -94,12 +94,12 @@
 ### 6.2 字体（§10.5）
 
 - [ ] 三平台默认安装状态下反编译含中文注释/标识符的 class：无豆腐块（tofu）。
-- [ ] 删除/隐藏首选候选字体（或 Linux 未装 Noto）后启动：状态栏报告 `no system CJK font found; using bundled fonts`，应用正常可用。
-- [ ] 候选存在但不可读（权限收窄）：报告 `font fallback candidate could not be read`，不崩溃。
+- [ ] 删除/隐藏首选候选字体（或 Linux 未装 Noto）后启动：输出面板报告 `no system CJK font found; using bundled fonts`，应用正常可用。
+- [ ] 候选存在但不可读（权限收窄）：输出面板报告 `font fallback candidate could not be read`，不崩溃。
 
 ### 6.3 对话框与拖放（§10.3、§15.5）
 
-- [ ] macOS：Inputs/Decompile/Projects/Artifacts 四处 Browse 弹出 NSOpenPanel，标题与 §5 路由一致；取消 → 状态栏显示 `selection cancelled`。
+- [ ] macOS：「文件」菜单与侧栏空状态/欢迎页上的打开入口弹出 NSOpenPanel，标题与 §5 路由一致；取消 → 状态栏显示 `selection cancelled`。
 - [ ] Windows：同上，走 COM shell；过滤下拉显示 "Java class" / "Java archive"。
 - [ ] Linux XDG portal：面板出现；无 portal 环境（`DBUS_SESSION_BUS_ADDRESS` 清空）→ 报告 Unavailable 且手输路径仍可用。
 - [ ] 拖放：`.class` 落入 Inputs 与 Decompile 生效；目录落入 Projects/Artifacts 生效；落入 Tasks/Results 等页给出"不能放置于此页"提示。
@@ -123,11 +123,11 @@
 
 ## 6.6 渲染面迁移（egui → gpui）手测项
 
-- [ ] 三平台逐一核对 23 个 `Mark` 图标形状（`widgets::Mark` 由 `mark_prims()` 展开为 `Prim` 图元、经 `mark_element()` 成元素）：箭头、勾选、叉、点、状态形状与迁移前一致，无缺失或错位。
+- [ ] 三平台逐一核对 25 个 `Mark` 图标形状（`widgets::Mark` 由 `mark_prims()` 展开为 `Prim` 图元、经 `mark_element()` 成元素，另有 `Mark::None` 占位）：箭头、勾选、叉、点、状态形状与迁移前一致，无缺失或错位。
 - [ ] 悬停提示缺口确认：工具栏 chip 与行内 marker 的 `on_hover_text` 在 gpui 0.2.2 无轻量等价物（tooltip 需 `AnyView` 层），迁移后只保留文本截断（`fit_text`），不做悬停说明。手测时确认这一降级可接受，否则按 TECH-013 §3.2 的约束另立任务。
-- [ ] 固定栏高：工具栏 44px、状态栏 28px 在缩放后仍不塌陷、不溢出（`flex_none()` + 显式高度）。
+- [ ] 固定栏高：标题栏（菜单栏）30px、状态栏 22px、活动栏 48px、侧栏 268px、面板 tab 条 24px 在缩放后仍不塌陷、不溢出（`flex_none()` + 显式高度，真值见 `style::layout`）。
 - [ ] CJK 回退：含中文注释/标识符的产物不乱码，且内置拉丁字体仍是主位（Latin 字形不变）。
-- [ ] 明暗主题切换：色值取自 `style.rs` 令牌，切换后工具栏/源码区/状态栏对比度与迁移前一致。
+- [ ] 明暗主题切换：色值取自 `style.rs` 令牌，切换后菜单栏/下拉层/源码区/状态栏对比度与迁移前一致。
 - [ ] 拖放 `.jar` 落到 Inputs / Decompile 的路径框，路径写入后立即可反编译。
 - [ ] ⌘/Ctrl 快捷键与 Settings 页帮助面板文案逐条一致（§3 表）。
 - [ ] 关闭主窗口后进程干净退出（0.2.2 需显式 `quit`，见 `main.rs`）：`pgrep classveil-desktop` 无残留。

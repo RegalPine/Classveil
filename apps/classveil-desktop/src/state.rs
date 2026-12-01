@@ -177,19 +177,27 @@ impl TaskFilter {
     }
 }
 
-/// The Source Viewer's bottom panel tabs (`Diagnostics / Source Map / Recovery
-/// Details`). A tab is a *view over already-loaded data*, never a new query.
+/// The Source Viewer's bottom panel tabs (`问题 / 输出 / Source Map / 恢复详情`).
+/// A tab is a *view over already-loaded data*, never a new query.
+///
+/// The two names VS Code owns outright come first: `问题` is its
+/// `problems panel` and `输出` its `output` channel — the latter is where every
+/// runtime fact the workbench can state but has no status-rail segment for is
+/// written (data root, DPI, font chain, engine lifecycle), which is exactly the
+/// job VS Code's Output channel does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
     Diagnostics,
+    Output,
     SourceMap,
     Recovery,
 }
 
 impl BottomTab {
     /// Tabs in bar order.
-    pub const ALL: [BottomTab; 3] = [
+    pub const ALL: [BottomTab; 4] = [
         BottomTab::Diagnostics,
+        BottomTab::Output,
         BottomTab::SourceMap,
         BottomTab::Recovery,
     ];
@@ -197,7 +205,8 @@ impl BottomTab {
     /// The tab label, verbatim from the VS Code panel tab bar.
     pub fn label(self) -> &'static str {
         match self {
-            BottomTab::Diagnostics => "诊断",
+            BottomTab::Diagnostics => "问题",
+            BottomTab::Output => "输出",
             BottomTab::SourceMap => "Source Map",
             BottomTab::Recovery => "恢复详情",
         }
@@ -601,7 +610,22 @@ pub struct DesktopState {
     /// the shell swaps its [`crate::commands::OVERLAY_CONTEXT`] in on this flag
     /// and a workbench shortcut such as ⌘W stops acting behind the layer (§10.6).
     /// Kept as explicit state, never inferred from a widget tree.
+    ///
+    /// A dropped menu bar counts as one of these layers: while a menu is open the
+    /// keystrokes belong to the menu, and VS Code closes the tab under it if the
+    /// workbench context keeps answering.
     pub overlay_open: bool,
+    /// Which top-level menu is dropped open, if any (VS Code's menu bar).
+    /// Exactly one menu can be open, and pressing its title again closes it.
+    pub menu_open: Option<crate::menu::Menu>,
+    /// Whether the bottom panel is maximised (VS Code's `面板最大化` toggle, the
+    /// first icon of the panel toolbar). The panel keeps its tabs either way; only
+    /// how much of the editor column it takes changes.
+    pub panel_maximized: bool,
+    /// Whether the explorer's file section is expanded. VS Code's sidebar is a
+    /// stack of collapsible sections, and the section header — not a tree row —
+    /// owns this fold.
+    pub explorer_section_open: bool,
 }
 
 impl Default for DesktopState {
@@ -629,6 +653,9 @@ impl Default for DesktopState {
             selected_diagnostic: None,
             selected_class: None,
             overlay_open: false,
+            menu_open: None,
+            panel_maximized: false,
+            explorer_section_open: true,
         }
     }
 }
@@ -648,10 +675,26 @@ impl DesktopState {
     /// Opens the bottom panel on `tab`, or collapses it when that tab is
     /// already showing (the prototype's tab bar toggles against its own panel).
     /// Returns the panel state after the press.
+    ///
+    /// A press that closes the panel also drops `panel_maximized`, which is the
+    /// only thing keeping the editor stage hidden while the panel is up: leave it
+    /// set and reopening the panel on another tab shows an empty editor column.
     pub fn toggle_bottom(&mut self, tab: BottomTab) -> Option<BottomTab> {
         let opened = self.bottom_tab != Some(tab);
         self.bottom_tab = opened.then_some(tab);
+        if self.bottom_tab.is_none() {
+            self.panel_maximized = false;
+        }
         self.bottom_tab
+    }
+
+    /// Puts the bottom panel away, whatever tab it was showing — the `cross` at the
+    /// panel's right end, which is the only control that closes it without having to
+    /// know which tab is open. Clears the maximise flag for the same reason
+    /// [`Self::toggle_bottom`] does.
+    pub fn close_bottom(&mut self) {
+        self.bottom_tab = None;
+        self.panel_maximized = false;
     }
 
     /// Shows or hides the explorer column, returning the state after the press.
@@ -665,6 +708,48 @@ impl DesktopState {
     pub fn toggle_find(&mut self) -> bool {
         self.find_open = !self.find_open;
         self.find_open
+    }
+
+    /// Drops `menu`, or closes it when it is already the open one. Returns what is
+    /// open afterwards, so one press on a title can never leave two layers down.
+    pub fn toggle_menu(&mut self, menu: crate::menu::Menu) -> Option<crate::menu::Menu> {
+        let opened = self.menu_open != Some(menu);
+        self.menu_open = opened.then_some(menu);
+        self.menu_open
+    }
+
+    /// Puts every dropped menu away. A menu item, an outside press or a second
+    /// press on the title all end in this call, so the layer cannot outlive the
+    /// press that raised it.
+    pub fn close_menu(&mut self) {
+        self.menu_open = None;
+    }
+
+    /// Maximises or restores the bottom panel, returning the state after the press.
+    pub fn toggle_panel_maximize(&mut self) -> bool {
+        self.panel_maximized = !self.panel_maximized;
+        self.panel_maximized
+    }
+
+    /// Collapses or expands the explorer's file section, returning the state after
+    /// the press.
+    pub fn toggle_explorer_section(&mut self) -> bool {
+        self.explorer_section_open = !self.explorer_section_open;
+        self.explorer_section_open
+    }
+
+    /// Collapses every node of the explorer tree at once, the way VS Code's
+    /// `Collapse All` codicon does. `keys` is the whole node set the shell's data
+    /// currently implies — packages and types, which live in the collapsed list —
+    /// and the file nodes are emptied from their own open list, since a file shows
+    /// its types only while it is held in [`Self::explorer_units`].
+    ///
+    /// The list is *replaced* rather than extended, so folds of files that are no
+    /// longer in the index cannot accumulate. Nothing is read here, which is what
+    /// makes the button legal under §7.1: it only moves geometry.
+    pub fn collapse_all(&mut self, keys: &[String]) {
+        self.explorer_collapsed = keys.to_vec();
+        self.explorer_units.clear();
     }
 
     /// Whether the explorer shows what lives under `key`.
@@ -807,6 +892,9 @@ impl DesktopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The state only ever names the type through a full path, so a test that writes
+    // `Menu::File` imports it itself rather than widening the module's surface.
+    use crate::menu::Menu;
 
     #[test]
     fn navigation_is_stable_and_wraps() {
@@ -1207,10 +1295,107 @@ mod tests {
             Some(BottomTab::Diagnostics)
         );
         assert_eq!(state.toggle_bottom(BottomTab::Diagnostics), None);
-        assert_eq!(BottomTab::ALL.len(), 3);
+        assert_eq!(BottomTab::ALL.len(), 4);
         for tab in BottomTab::ALL {
             assert!(!tab.label().is_empty());
         }
+    }
+
+    #[test]
+    fn maximising_the_panel_is_reversed_when_the_panel_goes_away() {
+        let mut state = DesktopState::default();
+        assert_eq!(state.bottom_tab, None, "the panel starts collapsed");
+        assert!(!state.panel_maximized);
+        state.toggle_bottom(BottomTab::Output);
+        assert!(state.toggle_panel_maximize());
+        // A press on the open tab collapses the panel, and a maximised panel is the one
+        // thing that hides the editor's stage — so the flag has to go with it, or the
+        // column would be left empty with no control that can refill it.
+        assert_eq!(state.toggle_bottom(BottomTab::Output), None);
+        assert!(
+            !state.panel_maximized,
+            "the editor's height comes back with the panel"
+        );
+        state.toggle_bottom(BottomTab::Recovery);
+        state.toggle_panel_maximize();
+        state.close_bottom();
+        assert_eq!(state.bottom_tab, None);
+        assert!(
+            !state.panel_maximized,
+            "the cross puts the panel away however it was raised, without naming the tab"
+        );
+    }
+
+    #[test]
+    fn a_dropped_menu_is_the_only_layer_the_bar_can_have() {
+        let mut state = DesktopState::default();
+        assert_eq!(
+            state.menu_open, None,
+            "no column is dropped on the first frame"
+        );
+        assert_eq!(state.toggle_menu(Menu::File), Some(Menu::File));
+        // Moving along the bar swaps the layer instead of stacking a second one, which is
+        // what lets a press on the next title be one press rather than a close and an
+        // open.
+        assert_eq!(state.toggle_menu(Menu::View), Some(Menu::View));
+        assert_eq!(
+            state.toggle_menu(Menu::View),
+            None,
+            "the open title closes itself"
+        );
+        state.toggle_menu(Menu::Run);
+        state.close_menu();
+        assert_eq!(
+            state.menu_open, None,
+            "and any row's press ends the same way"
+        );
+    }
+
+    #[test]
+    fn the_section_fold_and_the_tree_fold_are_separate_decisions() {
+        let mut state = DesktopState::default();
+        assert!(
+            state.explorer_section_open,
+            "VS Code leaves the file section expanded when the view opens"
+        );
+        assert!(!state.toggle_explorer_section());
+        assert!(
+            state.toggle_explorer_section(),
+            "and the same header expands it back"
+        );
+        // Collapse All takes the node set the shell's data implies and shuts every one of
+        // them. A tree node starts open and is folded by name; a file node starts shut and
+        // is opened by name — two opposite lists, so the action has to reach both.
+        state.toggle_unit("a");
+        state.toggle_node("pkg:com.demo");
+        assert!(state.unit_open("a"), "the file is expanded");
+        assert!(
+            !state.node_open("pkg:com.demo") && state.node_open("type:a:3"),
+            "one package was folded by hand while the type under it is still showing"
+        );
+        state.collapse_all(&["pkg:com.demo".to_owned(), "type:a:3".to_owned()]);
+        assert!(
+            !state.node_open("pkg:com.demo") && !state.node_open("type:a:3"),
+            "every node the shell names ends up folded, touched or not"
+        );
+        assert!(
+            state.node_open("pkg:org.demo"),
+            "a node the shell never named keeps its own state — the set is the tree, not a global switch"
+        );
+        assert!(
+            !state.unit_open("a"),
+            "and a file node, held as an open list rather than a closed one, is emptied with it"
+        );
+        // The list is replaced rather than extended, so folds of files that dropped out of
+        // the index cannot pile up frame after frame.
+        state.collapse_all(&["pkg:org.demo".to_owned()]);
+        assert!(
+            state
+                .explorer_collapsed
+                .iter()
+                .all(|held| held != "pkg:com.demo"),
+            "a collapse does not remember a package that is no longer there"
+        );
     }
 
     #[test]

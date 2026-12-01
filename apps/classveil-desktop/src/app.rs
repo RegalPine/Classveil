@@ -40,8 +40,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FileDropEvent, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled,
-    UniformListScrollHandle, Window, div, px,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px,
 };
 
 use crate::commands::{self, Action as Command};
@@ -49,6 +49,7 @@ use crate::filedialog::{self, PickOutcome};
 use crate::fonts::Installed;
 use crate::highlight::LineState;
 use crate::input::TextInput;
+use crate::menu::{self, Menu};
 use crate::message::DesktopMessage;
 use crate::outline::{self, ClassOutline};
 use crate::runtime::{DecompileSpec, TaskRunner, detect_input_source};
@@ -60,7 +61,7 @@ use crate::view::{
     TaskItem, ViewResult,
 };
 use crate::widgets::theme::{self, pt};
-use crate::widgets::{self, ButtonKind, Mark};
+use crate::widgets::{self, Mark};
 
 /// The application context id used when none is selected yet (§4.3). The UI
 /// only ever passes identifiers through the services, never paths.
@@ -180,6 +181,43 @@ pub enum PanelPlan {
         /// The failure text as the shared error model reported it.
         message: String,
     },
+}
+
+/// One status-rail segment, as the shell decides it before any painting.
+///
+/// A rail is the region easiest to lie with, so its inventory *is* the promise: a
+/// segment exists only when the data behind it answered (§9.3). Keeping the list as
+/// plain values is what lets a headless test state the order VS Code uses, that the two
+/// problem counters are the only items a press reaches, and that no process self-test —
+/// scale, font chain, lifecycle — is still printed here after moving to the 输出 panel
+/// (§10.4, §10.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusSegment {
+    /// The element id, which doubles as the segment's name in the tests.
+    pub(crate) id: &'static str,
+    /// The leading glyph.
+    pub(crate) mark: Mark,
+    /// The state colour; `None` is plain rail ink.
+    pub(crate) tone: Option<Tone>,
+    /// The text, already formatted.
+    pub(crate) text: String,
+    /// Which end of the rail draws it, since that alignment is part of the VS Code
+    /// contract rather than a layout free choice (§6.2).
+    pub(crate) side: RailSide,
+    /// Whether a press opens the 问题 panel. VS Code gives the rail exactly one such
+    /// command, so every other segment is inert (§12.2).
+    pub(crate) opens_problems: bool,
+}
+
+/// Which end of the status rail a segment belongs to.
+///
+/// VS Code left-aligns the workspace's own state and right-aligns what the focused
+/// editor reports, with one growing spacer between the groups; a reader who has seen
+/// the editor's `Ln 12, Col 4` never looks for it on the left (§6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RailSide {
+    Left,
+    Right,
 }
 
 /// One row the explorer's package tree paints, already flattened.
@@ -365,6 +403,34 @@ fn package_key(package: &str) -> String {
 /// outline reports each one by where it sits.
 fn type_key(artifact_id: &str, line: usize) -> String {
     format!("type:{artifact_id}:{line}")
+}
+
+/// The error and warning totals of one diagnostic list, in that order.
+///
+/// One function rather than two passes written out twice, because the status rail's
+/// counters and the 问题 panel's header have to agree about what counts as an error
+/// (§9.3).
+fn severity_counts(rows: &[DiagnosticItem]) -> (usize, usize) {
+    (
+        rows.iter()
+            .filter(|row| style::tone_for_severity(&row.severity) == Tone::Error)
+            .count(),
+        rows.iter()
+            .filter(|row| style::tone_for_severity(&row.severity) == Tone::Warning)
+            .count(),
+    )
+}
+
+/// The left edge of the menu dropped from bar `slot`.
+///
+/// The bar places its titles in fixed [`layout::MENU_ITEM`] slots behind one
+/// [`space::SM`] of padding, so a dropped column can be aligned to the title that
+/// opened it by arithmetic alone — gpui 0.2.2 offers a paint-time caller no way to
+/// read a sibling's bounds, and guessing it from measured text would leave a menu
+/// whose left edge depended on how wide 文件 happens to render.
+#[must_use]
+pub fn menu_left(slot: usize) -> Pixels {
+    pt(space::SM) + pt(layout::MENU_ITEM) * slot as f32
 }
 
 /// Writes the tree: every package as one node, its files beneath it, and for each
@@ -880,7 +946,7 @@ impl Workbench {
         app
     }
 
-    /// The resolved data root for the title bar (§4.1).
+    /// The resolved data root, reported on the panel's 输出 channel (§4.1).
     pub fn data_root(&self) -> String {
         self.context.paths.root.display().to_string()
     }
@@ -1155,7 +1221,7 @@ impl Workbench {
 
     // --- path picking (native dialog + drag & drop, M6 desktop UX) ---
 
-    /// Opens the platform dialog for one target on a background thread and folds
+    /// Opens the platform dialog for one target on a dedicated thread and folds
     /// the answer back in through [`Loaded::Picked`].
     ///
     /// A native open panel is modal *to the user* but it no longer gets to be
@@ -1163,17 +1229,23 @@ impl Workbench {
     /// keeps task messages flowing while it is up (§7.1, DT-018). While it is
     /// open the shell marks [`DesktopState::overlay_open`], which is what stops a
     /// workbench shortcut acting on a screen the user cannot see (§10.6).
-    pub(crate) fn browse(&mut self, target: PickTarget, cx: &mut App) {
+    ///
+    /// The thread is a plain [`std::thread`], deliberately *not* the background
+    /// executor: on Windows gpui dispatches background tasks onto the WinRT
+    /// thread pool, whose threads are COM **MTA**. rfd's shell backend needs an
+    /// **STA** (`CoInitializeEx(APARTMENTTHREADED)`), which fails there with
+    /// `RPC_E_CHANGED_MODE` — a failure rfd silently reports as "cancelled",
+    /// so the dialog never appears. A fresh thread lets rfd pick its own
+    /// apartment, exactly like rfd's own async implementation does.
+    pub(crate) fn browse(&mut self, target: PickTarget, _cx: &mut App) {
         let start = filedialog::start_dir(self.paths.get(target.slot()));
         self.state.overlay_open = true;
         self.notice = Some(format!("{}: 选择中…", target.label()));
         let delivery = self.loaded_tx.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let outcome = filedialog::pick(target, start.as_deref());
-                let _ = delivery.unbounded_send(Loaded::Picked(target, outcome));
-            })
-            .detach();
+        std::thread::spawn(move || {
+            let outcome = filedialog::pick(target, start.as_deref());
+            let _ = delivery.unbounded_send(Loaded::Picked(target, outcome));
+        });
     }
 
     /// Stores a resolved path in the field its slot owns and reports the text
@@ -1968,6 +2040,26 @@ impl Workbench {
         hops
     }
 
+    /// The bottom panel's tab strip, in painted order.
+    ///
+    /// Spelled once because the strip and the 视图 menu's panel rows have to name the same
+    /// views in the same order; `the_menu_and_the_panel_strip_offer_the_same_views` asserts
+    /// that against [`crate::menu::entries`], so a tab added to one side cannot be forgot
+    /// on the other (§6.2, §9.3).
+    ///
+    /// [`BottomTab::SourceMap`] stays out even though the state model carries it: the
+    /// source-map positioning rules (DT-012) are about where a finding anchors, while a
+    /// tab would advertise a list of mappings no query in this single-screen flow ever
+    /// runs, and an empty panel about data nobody loaded is the one thing §12.2 forbids.
+    #[must_use]
+    pub(crate) fn panel_tabs() -> [BottomTab; 3] {
+        [
+            BottomTab::Diagnostics,
+            BottomTab::Output,
+            BottomTab::Recovery,
+        ]
+    }
+
     /// What the bottom panel's diagnostics tab would show, as data (§9.3).
     ///
     /// The `Recovery` tab is deliberately not modelled here: it lists the focused
@@ -1990,16 +2082,11 @@ impl Workbench {
                 if rows.is_empty() {
                     return PanelPlan::Empty;
                 }
+                let (errors, warnings) = severity_counts(rows);
                 PanelPlan::Ready {
                     rows: rows.len(),
-                    errors: rows
-                        .iter()
-                        .filter(|row| style::tone_for_severity(&row.severity) == Tone::Error)
-                        .count(),
-                    warnings: rows
-                        .iter()
-                        .filter(|row| style::tone_for_severity(&row.severity) == Tone::Warning)
-                        .count(),
+                    errors,
+                    warnings,
                 }
             }
         }
@@ -2035,6 +2122,60 @@ impl Workbench {
         let mut rows = Vec::with_capacity(entries.len());
         flatten_tree(&entries, &cx, &mut rows);
         rows
+    }
+
+    /// The explorer's section heading: the file name of the input the tree came out
+    /// of, which is the role VS Code gives the open folder's name (§6.2).
+    ///
+    /// The path is the one picked or typed for the last decompile (§5.1) and only its
+    /// last component is shown, because a 260px column cannot carry a full path and the
+    /// view title above already says which view this is. With no input named the header
+    /// admits it instead of borrowing a name from somewhere else (§9.3).
+    #[must_use]
+    pub(crate) fn explorer_root(&self) -> String {
+        let raw = self.paths.decompile.trim();
+        if raw.is_empty() {
+            return "无打开的文件夹".to_owned();
+        }
+        Path::new(raw).file_name().map_or_else(
+            || raw.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// Whether the explorer's file section has nothing to list, as data (§9.3).
+    ///
+    /// The same test the row builder makes, stated once, so the empty column and the
+    /// tree above it cannot disagree about whether a folder is showing.
+    #[must_use]
+    pub(crate) fn explorer_is_empty(&self) -> bool {
+        !matches!(&self.artifact_index, ViewState::Ready(rows) if !rows.is_empty())
+    }
+
+    /// Folds every node of the tree, the explorer's `全部折叠` icon.
+    ///
+    /// The node set comes from the same two caches the tree is built from — the package
+    /// claims of the index and the outlines already read — so it also covers nodes
+    /// hidden *inside* a closed parent: reopening a package afterwards does not reveal a
+    /// type that is still expanded. Nothing is queried, so the press stays a geometry
+    /// change (§7.1).
+    pub(crate) fn collapse_explorer_tree(&mut self) {
+        let files: &[(ArtifactId, String)] = match &self.artifact_index {
+            ViewState::Ready(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        let mut keys: Vec<String> = package_paths(files, &self.source_packages)
+            .into_iter()
+            .map(|(_, _, package)| package_key(&package))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for (artifact_id, types) in &self.tab_outlines {
+            for class in types {
+                keys.push(type_key(artifact_id, class.line));
+            }
+        }
+        self.state.collapse_all(&keys);
     }
 
     /// Why the tree may be painting files with no package above them, as data
@@ -2172,117 +2313,179 @@ impl Workbench {
             .filter(|format| !format.trim().is_empty())
     }
 
-    /// The 30px title bar (`titleBar`): the identity tile, the two entry actions
-    /// and the resolved data root.
+    /// The 30px title bar (`titleBar`): the menu bar, and nothing else.
     ///
-    /// The prototype's `Help` icon is still absent — the Desktop has no help target
-    /// to open, and a control that nothing backs is a false affordance (§12.2). The
-    /// element ids stay `toolbar-open-file` / `toolbar-open-dir`, because they are
-    /// the handles the smoke test and the keymap reasoning refer to, not a claim
-    /// about which strip the buttons sit in.
+    /// That is all VS Code draws here once `window.titleBarStyle` is `custom`:
+    /// 文件 / 编辑 / 视图 / 转到 / 运行, with no product title and no command buttons.
+    /// The two 打开… actions this strip used to carry were never title-bar controls in
+    /// VS Code — they are `文件` rows, repeated only where VS Code repeats an entry
+    /// action (the explorer's empty state, the editor's welcome page) — and the data
+    /// root it printed is a line of the 输出 panel instead.
+    ///
+    /// gpui 0.2.2 ships no native menu, so the bar is painted inside the window and
+    /// each title occupies a fixed [`layout::MENU_ITEM`] slot; that fixed slot is also
+    /// what lets [`Workbench::render_menu_layer`] place the dropped column without a
+    /// way to measure its siblings at paint time. 选择 / 终端 / 帮助 are absent because
+    /// no row of theirs has a backend here (§12.2), and the bar is never padded out
+    /// with a title that would open an empty menu.
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         let chrome = self.chrome();
-        let root = self.data_root();
         let entity = cx.entity();
-        let open = |target: PickTarget| {
-            widgets::press(entity.clone(), move |this, _window, app| {
-                this.open_and_decompile(target, app);
-            })
-        };
+        let dropped = self.state.menu_open;
         div()
             .flex_none()
             .h(pt(layout::TITLEBAR))
             .w_full()
             .flex()
             .items_center()
-            .gap(pt(space::SM))
             .px(pt(space::SM))
             .bg(chrome.title_bar)
             .text_color(chrome.foreground)
             .border_b_1()
             .border_color(chrome.divider)
-            .child(widgets::logomark(p, Mark::Code))
-            .child(widgets::title(p, "Classveil"))
-            .child(widgets::button_mark(
-                "toolbar-open-file",
-                p,
-                ButtonKind::Primary,
-                Mark::Folder,
-                "打开文件…",
-                Some(open(PickTarget::DecompileFile)),
-            ))
-            .child(widgets::button_mark(
-                "toolbar-open-dir",
-                p,
-                ButtonKind::Secondary,
-                Mark::Inbox,
-                "打开目录…",
-                Some(open(PickTarget::DecompileDirectory)),
-            ))
-            .child(div().flex_1())
-            // The data root is a readout, not a control: VS Code draws the strip's
-            // trailing facts as a bordered slot rather than a chip with a fill, so
-            // nothing here looks pressable that is not.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(pt(space::XS))
-                    .px(pt(space::XS))
-                    .h(pt(20.))
-                    .flex_none()
-                    .border_1()
-                    .border_color(chrome.border)
-                    .text_color(chrome.description)
-                    .truncate()
-                    .child(widgets::mark_element(
-                        Mark::Folder,
-                        widgets::MARK_SM,
-                        chrome.description,
-                    ))
-                    .child(widgets::mono(p, widgets::fit_text(&root, 44))),
-            )
+            .children(Menu::ALL.iter().copied().enumerate().map(|(slot, menu)| {
+                let press = widgets::press(entity.clone(), move |this, _window, _app| {
+                    // Pressing the open title again shuts it, which is what
+                    // `toggle_menu` guarantees — a bar can never stack two layers.
+                    this.state.toggle_menu(menu);
+                });
+                widgets::menu_title(
+                    ("menu-bar", slot),
+                    p,
+                    menu.label(),
+                    dropped == Some(menu),
+                    Some(press),
+                )
+                .into_any_element()
+            }))
             .into_any_element()
     }
 
-    /// The 48px activity rail.
+    /// The open menu as elements: a dismiss backdrop, then the dropped column.
     ///
-    /// Exactly five icons, because exactly five commands have a real backend
-    /// (§12.2). VS Code's own rail carries 源代码管理 / 运行和调试 / 扩展 among
-    /// others; none of them exists here, so none is drawn. Two icons report a
-    /// selection because two *are* selections — the explorer icon is current while
-    /// the sidebar column shows and the problems icon while its panel tab is open —
-    /// and the remaining three are commands, so they never light up.
+    /// Both are absolutely positioned siblings added last to the root, so gpui raises
+    /// them over the body without a z-index to claim (§12.1). The backdrop deliberately
+    /// starts *below* the 30px bar rather than covering it: a press on the next title
+    /// must reach that title, so moving 文件 → 视图 is one press and not a close
+    /// followed by an open. Everywhere else the shield swallows the click, which is
+    /// also why no workbench shortcut answers while a menu is up (`key_context`, and
+    /// §10.6).
+    ///
+    /// A row press runs its command and shuts the layer in the same breath, so the
+    /// workbench is never left under a shield the reader cannot see.
+    fn render_menu_layer(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(dropped) = self.state.menu_open else {
+            return Vec::new();
+        };
+        let p = self.palette();
+        let entity = cx.entity();
+        let os = self.os();
+        let slot = Menu::ALL
+            .iter()
+            .position(|menu| *menu == dropped)
+            .unwrap_or(0);
+        let dismiss = widgets::press(entity.clone(), |this, _window, _app| {
+            this.state.close_menu();
+        });
+        let rows = menu::entries(dropped)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let run = row.run;
+                // The accelerator is rendered from the row's own `key`, so the column
+                // can never print a stale ⌘/Ctrl spelling next to a command the
+                // keymap has moved.
+                let accel = row.key.map(|action| commands::shortcut_label(action, os));
+                let press = widgets::press(entity.clone(), move |this, _window, app| {
+                    this.run_menu(run, app);
+                    this.state.close_menu();
+                });
+                widgets::menu_row(
+                    ("menu-row", ix),
+                    p,
+                    row.label,
+                    accel.as_deref(),
+                    row.group,
+                    Some(press),
+                )
+                .into_any_element()
+            });
+        vec![
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .left(px(0.))
+                .top(pt(layout::TITLEBAR))
+                .size_full()
+                .flex()
+                .on_click(move |event, window, app| dismiss(event, window, app))
+                .into_any_element(),
+            widgets::menu_layer(p, menu_left(slot), pt(layout::TITLEBAR))
+                .children(rows)
+                .into_any_element(),
+        ]
+    }
+
+    /// Runs one menu row.
+    ///
+    /// No arm here does anything the shell could not already do: every keyed row is
+    /// handed back to [`Workbench::apply_action`] — the same entry point the keymap
+    /// uses — so a menu row and its shortcut can never drift apart (§10.6), and the
+    /// rest call the existing open/export/region methods.
+    pub(crate) fn run_menu(&mut self, run: menu::Run, cx: &mut App) {
+        match run {
+            menu::Run::Key(action) => self.apply_action(action, cx),
+            menu::Run::Open(target) => self.open_and_decompile(target, cx),
+            menu::Run::Export(export) => match export {
+                menu::Export::ActiveFile => {
+                    let dir = self.paths.export_dir.trim().to_string();
+                    self.export_active_source(&dir);
+                }
+                menu::Export::WholeTask => self.export_task(),
+                menu::Export::PickDirectory => self.browse(PickTarget::ExportDirectory, cx),
+            },
+            menu::Run::Region(region) => match region {
+                menu::Region::Sidebar => {
+                    self.state.toggle_sidebar();
+                }
+                menu::Region::Panel(tab) => {
+                    let opening = self.state.toggle_bottom(tab).is_some();
+                    // Same rule the panel's own tab strip follows: the read runs on
+                    // the first open and never on a toggle back (§7.1).
+                    if tab == BottomTab::Diagnostics
+                        && opening
+                        && matches!(self.diagnostics, ViewState::Idle)
+                    {
+                        self.load_diagnostics();
+                    }
+                }
+                menu::Region::PanelMaximize => {
+                    self.state.toggle_panel_maximize();
+                }
+            },
+        }
+    }
+
+    /// The 48px activity rail: the view switcher, and nothing else.
+    ///
+    /// A VS Code rail only ever switches *views* — every icon opens a sidebar view and
+    /// lights up while that view shows — which is why the 打开文件 / 打开目录 / 搜索 /
+    /// 问题 icons this rail used to carry are gone: three of them ran commands, and
+    /// commands live in the menu bar. One view exists here (资源管理器), so one icon
+    /// does, and it is selected exactly while the explorer column is showing.
+    ///
+    /// 源代码管理 / 运行和调试 / 扩展 stay un-drawn, and so does the rail's bottom
+    /// 管理 / 账户 gear: the workbench has no such view, no settings screen and no
+    /// account to open (§12.2).
     fn render_activity_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         let chrome = self.chrome();
         let entity = cx.entity();
-        let open = |target: PickTarget| {
-            widgets::press(entity.clone(), move |this, _window, app| {
-                this.open_and_decompile(target, app);
-            })
-        };
         let sidebar = self.state.sidebar_open;
-        let explorer = widgets::press(entity.clone(), move |this, _window, _app| {
+        let explorer = widgets::press(entity, move |this, _window, _app| {
             this.state.toggle_sidebar();
         });
-        let problems = widgets::press(entity.clone(), move |this, _window, _app| {
-            let opening = this.state.toggle_bottom(BottomTab::Diagnostics).is_some();
-            // The load runs the first time the tab opens and never again for a
-            // toggle: re-reading on every collapse would be IO behind a click that
-            // only changes geometry (§7.1).
-            if opening && matches!(this.diagnostics, ViewState::Idle) {
-                this.load_diagnostics();
-            }
-        });
-        let find = widgets::press(entity.clone(), move |this, _window, app| {
-            // The same path ⌘F takes, so the rail cannot open a search the
-            // keyboard would then fail to focus.
-            this.apply_action(Command::FindFocus, app);
-        });
-        let selected = self.state.bottom_tab == Some(BottomTab::Diagnostics);
-
         div()
             .flex_none()
             .w(pt(layout::ACTIVITY))
@@ -2294,39 +2497,11 @@ impl Workbench {
             .border_r_1()
             .border_color(chrome.divider)
             .child(widgets::activity_icon(
-                "activity-open-file",
-                p,
-                Mark::Folder,
-                false,
-                Some(open(PickTarget::DecompileFile)),
-            ))
-            .child(widgets::activity_icon(
-                "activity-open-dir",
-                p,
-                Mark::Inbox,
-                false,
-                Some(open(PickTarget::DecompileDirectory)),
-            ))
-            .child(widgets::activity_icon(
                 "activity-explorer",
                 p,
                 Mark::Panel,
                 sidebar,
                 Some(explorer),
-            ))
-            .child(widgets::activity_icon(
-                "activity-search",
-                p,
-                Mark::Search,
-                false,
-                Some(find),
-            ))
-            .child(widgets::activity_icon(
-                "activity-problems",
-                p,
-                Mark::Bug,
-                selected,
-                Some(problems),
             ))
             .into_any_element()
     }
@@ -2334,19 +2509,48 @@ impl Workbench {
     /// The 22px status rail: `statusBar.background` carrying the rail's own white
     /// ink, exactly as VS Code draws it.
     ///
-    /// Left: the state the engine reports — lifecycle, the in-flight marker, the
-    /// current notice. Right: the readouts a reader needs to trust the pane (the
-    /// visible line range, the find position, the artifact format) plus the two
-    /// platform facts the cross-platform checklist has to make visible, the
-    /// measured scale and the verified font chain (§10.4, §10.5). A segment with no
-    /// data behind it is not drawn rather than drawn as a dash (§9.3).
-    fn render_statusbar(&self) -> AnyElement {
+    /// Left: VS Code's problem counters — the only rail segment here that opens
+    /// something, and what it opens is the 问题 panel — followed by the transient
+    /// state the engine reports, the in-flight marker and the notice that explains why
+    /// a command did nothing. Right: the two readouts that belong to the focused
+    /// editor, the line range the pane can scroll to and the artifact format.
+    ///
+    /// Everything else the rail used to print has moved to the 输出 panel. Lifecycle,
+    /// measured DPI scale and the resolved font chain are facts about the *process*,
+    /// and a VS Code rail carries editor state, not a self-test (§10.4, §10.5). A
+    /// segment with no data behind it is still not drawn rather than drawn as a dash
+    /// (§9.3), which is why the counters are absent before any diagnostic read has run.
+    fn render_statusbar(&self, cx: &Context<Self>) -> AnyElement {
         let p = self.palette();
         let chrome = self.chrome();
-        let lifecycle = self.lifecycle_label();
-        let tone = style::tone_for_status(&lifecycle);
-        let scale = format!("{:.2}x", self.scale);
-        let mut rail = div()
+        let entity = cx.entity();
+        let (left, right): (Vec<StatusSegment>, Vec<StatusSegment>) = self
+            .status_model()
+            .into_iter()
+            .partition(|item| item.side == RailSide::Left);
+        // One paint path for both groups, because a segment's decision is already in the
+        // model — the rail adds nothing to it, which is what keeps a test and a frame
+        // saying the same thing (§9.3).
+        let painted = |items: Vec<StatusSegment>| {
+            items
+                .into_iter()
+                .map(|item| {
+                    // Both counters open the same panel, because in VS Code they are the
+                    // same command: focus the Problems view.
+                    let handler = item.opens_problems.then(|| {
+                        widgets::press(entity.clone(), move |this, _window, app| {
+                            this.run_menu(
+                                menu::Run::Region(menu::Region::Panel(BottomTab::Diagnostics)),
+                                app,
+                            );
+                        })
+                    });
+                    widgets::status_item(item.id, p, item.mark, item.tone, item.text, handler)
+                        .into_any_element()
+                })
+                .collect::<Vec<AnyElement>>()
+        };
+        div()
             .flex_none()
             .h(pt(layout::STATUS))
             .w_full()
@@ -2358,84 +2562,125 @@ impl Workbench {
             .text_color(chrome.status_ink)
             .border_t_1()
             .border_color(chrome.divider)
-            .child(widgets::status_item(
-                "status-lifecycle",
-                p,
-                Mark::Dot,
-                Some(tone),
-                lifecycle.clone(),
-                None,
-            ));
+            .children(painted(left))
+            .child(div().flex_1())
+            .children(painted(right))
+            .into_any_element()
+    }
+
+    /// The rail's segments in painted order, and only where the data speaks (§9.3).
+    ///
+    /// Left, as VS Code orders them: the two problem counters, which are the rail's one
+    /// command; the in-flight marker while the engine works; the notice that explains a
+    /// command that did nothing. Right: the line range the focused pane can scroll to,
+    /// then the format the Artifact Service reports for it.
+    ///
+    /// No segment reports the *process*. Measured DPI scale, the resolved font chain and
+    /// the lifecycle state are 输出 lines — [`Workbench::output_lines`] — because that is
+    /// where VS Code keeps a self-test, and the rail is the editor's (§10.4, §10.5).
+    #[must_use]
+    pub(crate) fn status_model(&self) -> Vec<StatusSegment> {
+        let mut segments = Vec::new();
+        if let Some((errors, warnings)) = self.problem_counts() {
+            for (id, mark, tone, count) in [
+                ("status-errors", Mark::Cross, Tone::Error, errors),
+                ("status-warnings", Mark::Bang, Tone::Warning, warnings),
+            ] {
+                segments.push(StatusSegment {
+                    id,
+                    mark,
+                    tone: Some(tone),
+                    text: count.to_string(),
+                    side: RailSide::Left,
+                    opens_problems: true,
+                });
+            }
+        }
         if self.state.busy {
-            rail = rail.child(widgets::status_item(
-                "status-busy",
-                p,
-                Mark::Ring,
-                Some(Tone::Info),
-                "反编译中",
-                None,
-            ));
+            segments.push(StatusSegment {
+                id: "status-busy",
+                mark: Mark::Ring,
+                tone: Some(Tone::Info),
+                text: "反编译中".to_owned(),
+                side: RailSide::Left,
+                opens_problems: false,
+            });
         }
         if let Some(notice) = &self.notice {
-            rail = rail.child(widgets::status_item(
-                "status-notice",
-                p,
-                Mark::None,
-                None,
-                notice.clone(),
-                None,
-            ));
+            segments.push(StatusSegment {
+                id: "status-notice",
+                mark: Mark::None,
+                tone: None,
+                text: notice.clone(),
+                side: RailSide::Left,
+                opens_problems: false,
+            });
         }
-        rail = rail.child(div().flex_1());
         if let Some(lines) = self.line_readout() {
-            rail = rail.child(widgets::status_item(
-                "status-lines",
-                p,
-                Mark::None,
-                None,
-                lines,
-                None,
-            ));
-        }
-        if let Some(hits) = self.hit_readout() {
-            rail = rail.child(widgets::status_item(
-                "status-hits",
-                p,
-                Mark::Search,
-                None,
-                hits,
-                None,
-            ));
+            segments.push(StatusSegment {
+                id: "status-lines",
+                mark: Mark::None,
+                tone: None,
+                text: lines,
+                side: RailSide::Right,
+                opens_problems: false,
+            });
         }
         if let Some(format) = self.active_format() {
-            rail = rail.child(widgets::status_item(
-                "status-language",
-                p,
-                Mark::Code,
-                None,
-                format,
-                None,
-            ));
+            segments.push(StatusSegment {
+                id: "status-language",
+                mark: Mark::Code,
+                tone: None,
+                text: format,
+                side: RailSide::Right,
+                opens_problems: false,
+            });
         }
-        rail.child(widgets::status_item(
-            "status-scale",
-            p,
-            Mark::None,
-            None,
-            scale,
-            None,
-        ))
-        .children(self.font_report.as_ref().map(|report| {
-            widgets::vsep(p).child(widgets::status_item(
-                "status-fonts",
-                p,
-                Mark::None,
-                None,
-                report.clone(),
-                None,
-            ))
-        }))
-        .into_any_element()
+        segments
+    }
+
+    /// The error and warning totals of the loaded diagnostics, or `None` while no
+    /// read has come back.
+    ///
+    /// A zero is only printed once the query reported it: an unloaded task and a
+    /// clean one both have no rows, and drawing `0 0` for the first would be the
+    /// rail claiming a result the engine never gave (§9.3).
+    #[must_use]
+    pub(crate) fn problem_counts(&self) -> Option<(usize, usize)> {
+        let ViewState::Ready(rows) = &self.diagnostics else {
+            return None;
+        };
+        Some(severity_counts(rows))
+    }
+
+    /// What the 输出 panel prints: the facts the shell holds about the running
+    /// process, one per line, in the order a reader troubleshooting it asks.
+    ///
+    /// These occupied the status rail until now, which is where VS Code puts the
+    /// *editor's* state. A data root, a lifecycle state, a measured DPI factor and a
+    /// resolved font chain belong to the Output channel — and the Output channel is
+    /// then the only place they can be read, which is what keeps the cross-platform
+    /// checklist visible without letting it crowd the rail (§10.4, §10.5).
+    ///
+    /// A fact that was never established gets no line: no font report means the
+    /// fallback chain was never resolved, so the panel says nothing about it rather
+    /// than reporting the attempt (§9.3).
+    #[must_use]
+    pub(crate) fn output_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("数据根：{}", self.data_root()),
+            format!("生命周期：{}", self.lifecycle_label()),
+            format!("界面缩放：{:.2}x", self.scale),
+        ];
+        if let Some(report) = &self.font_report {
+            lines.push(format!("字体链：{report}"));
+        }
+        // The notice is echoed because a notice *is* this workbench's log line: the
+        // reason a press did nothing exists nowhere else once the rail gives it up.
+        if let Some(notice) = &self.notice {
+            lines.push(format!("最近提示：{notice}"));
+        }
+        lines
     }
 }
 
@@ -2487,7 +2732,10 @@ impl Render for Workbench {
         let title_bar = self.render_title_bar(cx);
         let activity = self.render_activity_bar(cx);
         let body = self.render_body(cx);
-        let footer = self.render_statusbar();
+        let footer = self.render_statusbar(cx);
+        // Built after the body so nothing it reads can have moved under it, but added
+        // to the root *last*, which is how gpui raises a layer above the workbench.
+        let menu = self.render_menu_layer(cx);
 
         // A scroll the shell asked for is carried out on the frame that follows
         // the one that requested it, because the handle is only obeyed while its
@@ -2504,11 +2752,18 @@ impl Render for Workbench {
         div()
             .id("workbench")
             .track_focus(&self.focus_handle)
-            .key_context(if self.state.overlay_open {
-                commands::OVERLAY_CONTEXT
-            } else {
-                commands::CONTEXT
-            })
+            .key_context(
+                if self.state.overlay_open || self.state.menu_open.is_some() {
+                    // A dropped menu owns the keyboard for the same reason a native dialog
+                    // does: the shortcut would act on a screen the reader is not looking at
+                    // (§TECH-019 §10.6). Both are explicit state, never read back out of a
+                    // widget tree.
+                    commands::OVERLAY_CONTEXT
+                } else {
+                    commands::CONTEXT
+                },
+            )
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2585,6 +2840,7 @@ impl Render for Workbench {
                     .child(body),
             )
             .child(footer)
+            .children(menu)
     }
 }
 
@@ -3318,7 +3574,7 @@ mod tests {
         // hangs off a selected task — so reading projects has to lead on to reading
         // tasks, or the tree stays blank until the reader opens a jar by hand.
         let (view, _tmp) = workbench(cx);
-        cx.run_until_parked();
+        settled(cx, &view, |this| !matches!(this.tasks, ViewState::Idle));
         assert!(
             !view.read_with(cx, |this, _| matches!(this.tasks, ViewState::Idle)),
             "the launched shell asked for its task list, not only for its projects"
@@ -3328,7 +3584,9 @@ mod tests {
     #[gpui::test]
     fn the_tree_names_the_reason_it_lists_nothing(cx: &mut TestAppContext) {
         let (view, _tmp) = workbench(cx);
-        cx.run_until_parked();
+        // Wait for the launch chain to land rather than for a fixed pump: the sentence
+        // below only exists once the task list has actually come back (§9.3).
+        settled(cx, &view, |this| matches!(this.tasks, ViewState::Empty));
         let line =
             |cx: &mut TestAppContext| view.read_with(cx, |this, _| this.explorer_empty_line());
         // Four states, four sentences — never one line standing in for all of them.
@@ -3452,6 +3710,28 @@ mod tests {
         (view, tmp)
     }
 
+    /// Lets a launched shell finish the reads it starts on its own (§7.2).
+    ///
+    /// A query runs on the real loader thread, while `run_until_parked` only pumps the
+    /// foreground executor — so with the suite running in parallel it can return while
+    /// that thread is still opening SQLite, and the shell has answered nothing yet. The
+    /// loop waits for the fact the caller names instead of for a wall-clock guess, and
+    /// stops after a bounded number of turns, so a genuinely missing answer still fails
+    /// the test rather than hanging it.
+    fn settled(
+        cx: &mut TestAppContext,
+        shell: &Entity<Workbench>,
+        done: impl Fn(&Workbench) -> bool,
+    ) {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if shell.read_with(cx, |this, _| done(this)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Drives the shell into the loaded state the source pane (and therefore the
     /// find field) is only painted in.
     fn load_sources(shell: &Entity<Workbench>, cx: &mut VisualTestContext, lines: usize) {
@@ -3528,6 +3808,39 @@ mod tests {
             window.update(|_win, app| shell.read(app).find_query().to_owned()),
             "Foo",
             "and what the user types must reach the shell without a shell repaint"
+        );
+    }
+
+    #[gpui::test]
+    fn a_dropped_menu_quiets_the_workbench_shortcuts(cx: &mut TestAppContext) {
+        // A layer the reader is looking at owns the keyboard (§10.6). The rows carry their
+        // own accelerators, so a chord pressed under a dropped column would either run
+        // twice or run while the menu is what the reader meant to read; the root's key
+        // context switches to one that binds nothing, and that is the whole mechanism.
+        let (shell, mut window, _tmp) = painted(cx);
+        load_sources(&shell, &mut window, 20);
+        shell.update_in(&mut window, |this, _, cx| {
+            this.state.toggle_menu(Menu::File);
+            // The key context is read off the *rendered* frame, so a state change has to
+            // mark the view dirty before the next chord can be judged against it.
+            cx.notify();
+        });
+        window.refresh().expect("repaint with the column dropped");
+        window.simulate_keystrokes("cmd-f");
+        assert!(
+            !shell.read_with(&window, |this, _| this.state.find_open),
+            "⌘F is unheard while 文件 is dropped"
+        );
+        // Putting the layer away hands the keyboard back, and the same chord then works.
+        shell.update_in(&mut window, |this, _, cx| {
+            this.state.close_menu();
+            cx.notify();
+        });
+        window.refresh().expect("repaint with the layer put away");
+        window.simulate_keystrokes("cmd-f");
+        assert!(
+            shell.read_with(&window, |this, _| this.state.find_open),
+            "with no layer up the shortcut reaches the shell again"
         );
     }
 
@@ -3843,6 +4156,366 @@ mod tests {
             None,
             "an unnamed format is left off the rail rather than rendered blank"
         );
+    }
+
+    #[gpui::test]
+    fn the_status_rail_keeps_the_vs_code_segment_order(cx: &mut TestAppContext) {
+        // The rail is the region a shell can most easily lie with, so its inventory is
+        // asserted as the decision the strip projects (§9.3).
+        let (view, _tmp) = workbench(cx);
+        // A launch reports a notice of its own — it creates the workspace's project — so
+        // the blank-rail claim is tested with that one line of history taken out.
+        view.update(cx, |this, _| this.notice = None);
+        assert!(
+            view.read_with(cx, |this, _| this.status_model()).is_empty(),
+            "a workbench that has read nothing, loaded nothing and been told nothing draws no segment at all"
+        );
+        view.update(cx, |this, _| {
+            this.diagnostics = ViewState::Ready(vec![
+                diagnostic("Error"),
+                diagnostic("Error"),
+                diagnostic("Warning"),
+            ]);
+            this.state.busy = true;
+            this.notice = Some("已读取 3 个诊断".into());
+            this.tab_content
+                .insert("artifact".into(), ViewState::Ready(source_view(400)));
+            this.artifacts = ViewState::Ready(vec![artifact_with_format("artifact", "Java")]);
+            this.state.open_tab("artifact", "Generated.java");
+            this.adopt_source("artifact");
+        });
+        let segments = view.read_with(cx, |this, _| this.status_model());
+        let ids: Vec<&str> = segments.iter().map(|segment| segment.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "status-errors",
+                "status-warnings",
+                "status-busy",
+                "status-notice",
+                "status-lines",
+                "status-language",
+            ],
+            "counters, then the transient state, on the left; the editor's own readouts on the right"
+        );
+        assert_eq!(
+            (
+                segments[0].text.as_str(),
+                segments[1].text.as_str(),
+                segments[0].side,
+                segments[4].side,
+            ),
+            ("2", "1", RailSide::Left, RailSide::Right),
+            "the counters count what the list reported, and the split is the rail's geometry"
+        );
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.opens_problems)
+                .map(|segment| segment.id)
+                .collect::<Vec<_>>(),
+            ["status-errors", "status-warnings"],
+            "VS Code gives the rail one command and it is focus the Problems view; every other segment is a readout"
+        );
+        // The self-test left the rail for the 输出 channel. These ids are what it used to
+        // draw, named so a re-added segment fails rather than slips in (§10.4, §10.5).
+        for gone in [
+            "status-lifecycle",
+            "status-scale",
+            "status-fonts",
+            "status-hits",
+            "status-data-root",
+        ] {
+            assert!(
+                !ids.contains(&gone),
+                "{gone} belongs to the process, so it belongs to 输出"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_output_channel_reports_the_process_facts(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        // Same reason as the rail test: a launch has already left one notice behind, and
+        // this test is about which facts the channel carries.
+        view.update(cx, |this, _| this.notice = None);
+        let lines = view.read_with(cx, |this, _| this.output_lines());
+        assert_eq!(
+            lines,
+            vec![
+                format!("数据根：{}", view.read_with(cx, |this, _| this.data_root())),
+                format!(
+                    "生命周期：{}",
+                    view.read_with(cx, |this, _| this.lifecycle_label())
+                ),
+                format!("界面缩放：{:.2}x", view.read_with(cx, |this, _| this.scale)),
+                "字体链：fonts: test harness installs no font".to_owned(),
+            ],
+            "the rail's old self-test, same facts, in the order a reader troubleshooting them asks"
+        );
+        // A fact that was never established gets no line, so the channel stays honest
+        // about what the process actually observed (§9.3).
+        assert!(
+            lines.iter().all(|line| !line.starts_with("最近提示：")),
+            "a notice that was never given is not printed as an empty one"
+        );
+        view.update(cx, |this, _| {
+            this.notice = Some("已导出 3 个文件".into());
+        });
+        assert!(
+            view.read_with(cx, |this, _| this.output_lines())
+                .last()
+                .is_some_and(|line| line == "最近提示：已导出 3 个文件"),
+            "the notice outlives the rail that gave it up, because it is the reason a press did nothing"
+        );
+        // And the channel is reachable: 输出 is one of the panel's painted tabs.
+        assert!(Workbench::panel_tabs().contains(&BottomTab::Output));
+        assert_eq!(BottomTab::Output.label(), "输出");
+    }
+
+    #[test]
+    fn the_menu_and_the_panel_strip_offer_the_same_views() {
+        // Two controls name the same three panel views, so they are read off one list and
+        // the test guards against the two spellings drifting (§6.2, §9.3).
+        let from_menu: Vec<&str> = menu::entries(Menu::View)
+            .into_iter()
+            .filter_map(|row| match row.run {
+                menu::Run::Region(menu::Region::Panel(tab)) => Some(tab.label()),
+                _ => None,
+            })
+            .collect();
+        let from_strip: Vec<&str> = Workbench::panel_tabs()
+            .iter()
+            .map(|tab| tab.label())
+            .collect();
+        assert_eq!(
+            from_menu, from_strip,
+            "视图 ▸ … and the panel's tab strip are the same three views in the same order"
+        );
+        // The two panel-toolbar icons have menu rows too, which is what makes them
+        // commands a keyboard reader can reach and not pictures (§10.6).
+        let regions: Vec<&str> = menu::entries(Menu::View)
+            .iter()
+            .filter(|row| matches!(row.run, menu::Run::Region(_)))
+            .map(|row| row.label)
+            .collect();
+        assert_eq!(
+            regions,
+            ["切换侧边栏可见性", "问题", "输出", "恢复详情", "面板最大化"],
+            "视图 names every region the shell can actually show or hide"
+        );
+    }
+
+    #[gpui::test]
+    fn the_title_bar_is_a_menu_bar_over_fixed_slots(cx: &mut TestAppContext) {
+        // The bar draws exactly [`Menu::ALL`], one title per [`layout::MENU_ITEM`] slot, so
+        // the dropped column can be placed without measuring its siblings. Clicking a slot
+        // is the only thing this strip does (§6.2).
+        let (shell, mut window, _tmp) = painted(cx);
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.menu_open),
+            None,
+            "no menu is up on the first frame"
+        );
+        let title = |slot: usize| {
+            gpui::point(
+                px(space::SM + layout::MENU_ITEM * (slot as f32 + 0.5)),
+                px(layout::TITLEBAR / 2.),
+            )
+        };
+        window.simulate_click(title(2), gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.menu_open),
+            Some(Menu::View),
+            "the third slot is the third title, 视图"
+        );
+        window.simulate_click(title(2), gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.menu_open),
+            None,
+            "pressing the open title puts its column away"
+        );
+        // Moving along the bar is one press, never a close and then an open: the shield
+        // starts *below* the 30px strip, which is the whole reason for that offset.
+        window.simulate_click(title(0), gpui::Modifiers::default());
+        window.simulate_click(title(4), gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.menu_open),
+            Some(Menu::Run),
+            "文件 → 运行 without an intermediate frame"
+        );
+        // Anywhere else the press lands on the shield, and a shield only dismisses.
+        window.refresh().expect("repaint with the column dropped");
+        window.simulate_click(gpui::point(px(500.), px(300.)), gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.menu_open),
+            None,
+            "a press outside the column closes it and runs nothing else"
+        );
+    }
+
+    #[gpui::test]
+    fn a_menu_row_runs_the_command_it_names(cx: &mut TestAppContext) {
+        // Every test above asserts a plan. This one asserts the wiring of the layer gpui
+        // has no native widget for, because a menu the pointer cannot reach is a picture
+        // of a menu (§12.2).
+        let (shell, mut window, _tmp) = painted(cx);
+        let rows = menu::entries(Menu::View);
+        let index = rows
+            .iter()
+            .position(|row| matches!(row.run, menu::Run::Region(menu::Region::Sidebar)))
+            .expect("视图 offers the sidebar switch");
+        // The row centre below is only right while nothing above it is grouped: a grouped
+        // row carries a separator and its padding, so it is taller than MENU_ROW.
+        assert_eq!(index, 0, "the switch is the column's first row");
+        assert!(!rows[index].group, "and it opens no group");
+        window.simulate_click(
+            gpui::point(
+                px(space::SM + layout::MENU_ITEM * 2.5),
+                px(layout::TITLEBAR / 2.),
+            ),
+            gpui::Modifiers::default(),
+        );
+        window.refresh().expect("repaint with the column dropped");
+        let before = shell.read_with(&window, |this, _| this.state.sidebar_open);
+        window.simulate_click(
+            gpui::point(
+                menu_left(2) + px(layout::MENU_WIDTH / 2.),
+                px(layout::TITLEBAR + space::XS + layout::MENU_ROW / 2.),
+            ),
+            gpui::Modifiers::default(),
+        );
+        shell.read_with(&window, |this, _| {
+            assert_eq!(
+                this.state.sidebar_open, !before,
+                "the row runs the switch it names, through the same path the shortcut would"
+            );
+            assert_eq!(
+                this.state.menu_open, None,
+                "and the layer goes away with the press, so no shield is left over the workbench"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_activity_rail_switches_the_explorer_view_and_nothing_else(cx: &mut TestAppContext) {
+        // A VS Code rail only switches views. One view exists here, so one icon does, and
+        // the press must not reach into any other region while it is answering (§6.2).
+        let (shell, mut window, _tmp) = painted(cx);
+        let before = shell.read_with(&window, |this, _| {
+            (
+                this.state.sidebar_open,
+                this.state.active_page,
+                this.state.bottom_tab,
+                this.state.overlay_open,
+            )
+        });
+        let icon = gpui::point(
+            px(layout::ACTIVITY / 2.),
+            px(layout::TITLEBAR + layout::ACTIVITY_ICON / 2.),
+        );
+        window.simulate_click(icon, gpui::Modifiers::default());
+        let after = shell.read_with(&window, |this, _| {
+            (
+                this.state.sidebar_open,
+                this.state.active_page,
+                this.state.bottom_tab,
+                this.state.overlay_open,
+            )
+        });
+        assert_eq!(after.0, !before.0, "the explorer column shows and hides");
+        assert_eq!(
+            (after.1, after.2, after.3),
+            (before.1, before.2, before.3),
+            "and the press changed nothing but which column is painted — no page turned, no panel raised, no dialog opened"
+        );
+        window.simulate_click(icon, gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(&window, |this, _| this.state.sidebar_open),
+            before.0,
+            "the same icon is the way back"
+        );
+    }
+
+    #[gpui::test]
+    fn the_explorer_column_holds_the_open_entries_and_the_section_tools(cx: &mut TestAppContext) {
+        // The two 打开… actions left the title bar and the activity rail for the two places
+        // VS Code repeats an entry action: this column while it is empty, and the 文件
+        // menu (§6.2). The section header's own state is what its three controls act on.
+        let (view, _tmp) = workbench(cx);
+        assert!(
+            view.read_with(cx, |this, _| this.explorer_is_empty()),
+            "a shell that has read nothing has nothing to list"
+        );
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_root()),
+            "无打开的文件夹",
+            "the section names what is missing instead of borrowing a title from elsewhere"
+        );
+        view.update(cx, |this, _| {
+            this.paths.decompile = r"C:\jars\demo.jar".into();
+            this.artifact_index = ViewState::Ready(vec![
+                (ArtifactId::from("a"), "Alpha.java".into()),
+                (ArtifactId::from("b"), "Beta.java".into()),
+            ]);
+            claims(
+                this,
+                &[("a", declared("com.demo")), ("b", declared("org.demo"))],
+            );
+            this.tab_outlines.insert("a".into(), vec![alpha_outline()]);
+            this.state.toggle_unit("a");
+            this.state.toggle_node(&type_key("a", 3));
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.explorer_root()),
+            "demo.jar",
+            "only the input's last component, because the view title already names the column"
+        );
+        assert!(
+            !view.read_with(cx, |this, _| this.explorer_is_empty()),
+            "the index arrived, so the tree is what shows"
+        );
+        let expanded = view.read_with(cx, |this, _| shape(&this.explorer_rows()));
+        assert!(
+            expanded.iter().any(|row| row.starts_with("file "))
+                && expanded.iter().any(|row| row.starts_with("type ")),
+            "an opened file and an opened type are both on screen before the fold"
+        );
+        view.update(cx, |this, _| this.collapse_explorer_tree());
+        shell_folded(&view, cx);
+        view.update(cx, |this, _| this.collapse_explorer_tree());
+        shell_folded(&view, cx);
+    }
+
+    /// What 全部折叠 leaves behind: nothing expanded anywhere in the tree, and the read
+    /// states untouched, since a control that only moves geometry may not start a query
+    /// (§7.1).
+    fn shell_folded(view: &Entity<Workbench>, cx: &mut TestAppContext) {
+        view.read_with(cx, |this, _| {
+            assert!(
+                !this.state.unit_open("a"),
+                "the file node is shut, so its types are folded away with it"
+            );
+            assert!(
+                !this.state.node_open(&package_key("com.demo"))
+                    && !this.state.node_open(&package_key("org.demo")),
+                "every package the index places is in the collapsed set"
+            );
+            assert!(
+                !this.state.node_open(&type_key("a", 3)),
+                "and so is a type that was expanded under a file nobody closed"
+            );
+            assert!(
+                !shape(&this.explorer_rows())
+                    .iter()
+                    .any(|row| row.starts_with("file ") || row.starts_with("type ")),
+                "the flattened tree now paints its package rows only"
+            );
+            assert!(
+                matches!(this.package_scan, PackageScan::Ready),
+                "folding read nothing, so the scan it never ran stays where it was"
+            );
+        });
     }
 
     #[gpui::test]

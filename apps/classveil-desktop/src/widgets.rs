@@ -190,6 +190,10 @@ pub enum Mark {
     Folder,
     /// A bar chart — overview metrics.
     Chart,
+    /// A ring with a head — `refresh` / reload.
+    Refresh,
+    /// Two chevrons meeting at a centre line — `collapse-all`.
+    Collapse,
     /// No mark — a text-only control.
     None,
 }
@@ -376,6 +380,19 @@ fn mark_prims(mark: Mark, bounds: Bounds<Pixels>) -> Vec<Prim> {
             Prim::Line(vec![at(0.05, 0.7), at(0.05, -0.6)], px(1.6)),
             Prim::Line(vec![at(0.6, 0.7), at(0.6, 0.15)], px(1.6)),
         ],
+        // A closed ring is the only circle these primitives can stroke, so the
+        // arrow of `refresh` is a head laid over its upper right — which is what
+        // reads as a reload at 16px.
+        Mark::Refresh => vec![
+            Prim::Ring(center, r * 0.62, px(1.2)),
+            Prim::Poly(vec![at(0.26, -0.82), at(0.82, -0.52), at(0.26, -0.24)]),
+        ],
+        Mark::Collapse => vec![
+            line((-0.6, -0.78), (0.0, -0.22)),
+            line((0.0, -0.22), (0.6, -0.78)),
+            line((-0.6, 0.78), (0.0, 0.22)),
+            line((0.0, 0.22), (0.6, 0.78)),
+        ],
         Mark::None => Vec::new(),
     }
 }
@@ -501,35 +518,6 @@ pub const MARK_SM: Pixels = px(12.0);
 pub const MARK_MD: Pixels = px(16.0);
 /// The mark sized for a page or metric header (20px).
 pub const MARK_LG: Pixels = px(20.0);
-
-// ---------------------------------------------------------------------------
-// Status affordances
-// ---------------------------------------------------------------------------
-
-/// The 1px vertical rule between two status-rail items. VS Code separates its
-/// rail segments with an inset hairline rather than a typed `|`, so this is a
-/// box and not a glyph — and it stays legible on the blue rail because it is the
-/// rail's own ink at reduced alpha.
-pub fn vsep(p: &Palette) -> Div {
-    div()
-        .w(px(1.0))
-        .h(px(12.0))
-        .flex_none()
-        .bg(theme::alpha(p.status_ink, 0.35))
-}
-
-/// The title-bar identity tile: a 24px `accent` square carrying a mark, square
-/// like everything else in this theme.
-pub fn logomark(p: &Palette, mark: Mark) -> Div {
-    div()
-        .size(px(24.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::fill(p.accent))
-        .child(mark_element(mark, px(16.0), theme::ink(p.status_ink)))
-}
 
 // ---------------------------------------------------------------------------
 // Containers — the workbench floors
@@ -676,31 +664,6 @@ fn with_press(base: Stateful<Div>, handler: Option<Click>) -> Stateful<Div> {
 // ---------------------------------------------------------------------------
 // Workbench skeleton — the VS Code anatomy
 // ---------------------------------------------------------------------------
-
-/// `sideBarSectionHeader` — the 11pt group label and its disclosure chevron.
-///
-/// The label is upper-cased the way VS Code's CSS does it. A Chinese heading has
-/// no case, so `to_uppercase` leaves those glyphs alone rather than making the
-/// caller remember the rule.
-pub fn section_header(p: &Palette, title: &str, collapsed: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::pt(space::XS))
-        .h(theme::pt(layout::ROW))
-        .w_full()
-        .flex_none()
-        .px(theme::pt(space::XS))
-        .text_size(theme::pt(text::LABEL_SM))
-        .font_weight(FontWeight::BOLD)
-        .text_color(theme::ink(p.description))
-        .child(mark_element(
-            if collapsed { Mark::Right } else { Mark::Down },
-            MARK_SM,
-            theme::ink(p.description),
-        ))
-        .child(title.to_uppercase())
-}
 
 /// Which list state a row is drawn in.
 ///
@@ -1091,6 +1054,225 @@ pub fn find_widget(p: &Palette) -> Div {
         .bg(theme::fill(p.panel))
         .border_1()
         .border_color(theme::ink(p.border))
+}
+
+// ---------------------------------------------------------------------------
+// The menu bar — VS Code's own strip, drawn by the app
+// ---------------------------------------------------------------------------
+
+/// One title of the 30px menu bar.
+///
+/// VS Code marks the open title with `menubar.selectionBackground` and nothing
+/// else — no underline, no box, no accent — so the selected state is the list-hover
+/// fill again, which keeps the bar to two tokens.
+///
+/// The slot is [`layout::MENU_ITEM`] wide rather than measured, because the dropped
+/// layer is painted as the window's last child and has to be placed without knowing
+/// where the text ended (see the token's doc).
+pub fn menu_title(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    label: &str,
+    selected: bool,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .w(theme::pt(layout::MENU_ITEM))
+        .h(theme::pt(layout::TITLEBAR))
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(theme::pt(space::XS))
+        .truncate()
+        .text_size(theme::pt(text::BODY_SM))
+        .text_color(theme::ink(p.foreground))
+        .hover(|style| style.bg(theme::fill(p.list_hover)));
+    let base = if selected {
+        base.bg(theme::fill(p.list_hover))
+    } else {
+        base
+    };
+    with_press(base, handler).child(label.to_owned())
+}
+
+/// The dropped menu: an absolutely positioned column on `menu.background` — which
+/// in both shipped variants is the sidebar floor, so the layer reads as one surface
+/// with the explorer rather than as a floating card.
+///
+/// `left`/`top` are already pixels: the caller adds the bar's own padding and the
+/// title's slot, and puts the layer below the 30px strip.
+pub fn menu_layer(p: &Palette, left: Pixels, top: Pixels) -> Div {
+    div()
+        .absolute()
+        .left(left)
+        .top(top)
+        .w(theme::pt(layout::MENU_WIDTH))
+        .flex()
+        .flex_col()
+        .py(theme::pt(space::XS))
+        .bg(theme::fill(p.side_bar))
+        .border_1()
+        .border_color(theme::ink(p.border))
+}
+
+/// One row of a dropped menu: label left, accelerator right in the secondary ink
+/// (`menu.accelerationForeground`), `menu.selectionBackground` under the pointer.
+///
+/// A row is never drawn greyed-out. VS Code disables a menu item when no editor can
+/// receive it; this workbench reports the same thing by *running* the row and
+/// stating why nothing happened (a notice in the status rail), which keeps every
+/// visible row one the reader can act on (§9.3).
+pub fn menu_row(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    label: &str,
+    accel: Option<&str>,
+    group: bool,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .w_full()
+        .flex_none()
+        .h(theme::pt(layout::MENU_ROW))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme::pt(space::MD))
+        .pl(theme::pt(space::SM))
+        .pr(theme::pt(space::XS))
+        .truncate()
+        .text_size(theme::pt(text::BODY_SM))
+        .text_color(theme::ink(p.foreground))
+        .hover(|style| {
+            style
+                .bg(theme::fill(p.list_active))
+                .text_color(theme::ink(p.list_active_ink))
+        });
+    let base = if group {
+        base.mt(theme::pt(space::XS))
+            .border_t_1()
+            .border_color(theme::ink(p.divider))
+            .pt(theme::pt(space::XS))
+    } else {
+        base
+    };
+    with_press(base, handler)
+        .child(label.to_owned())
+        .children(accel.map(|key| {
+            div()
+                .flex_none()
+                .text_size(theme::pt(text::LABEL_SM))
+                .text_color(theme::ink(p.description))
+                .child(key.to_owned())
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar — the icons a section header and the panel reveal
+// ---------------------------------------------------------------------------
+
+/// The sidebar's view-container title (`sideBarTitle`): the name of the rail view
+/// that is showing. It is *not* a section header — VS Code stacks collapsible
+/// sections under this one label, and only the sections carry a chevron.
+pub fn view_title(
+    p: &Palette,
+    label: &str,
+    actions: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .flex_none()
+        .h(theme::pt(layout::ROW))
+        .pl(theme::pt(space::SM))
+        .text_size(theme::pt(text::LABEL_SM))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::ink(p.description))
+        .child(label.to_uppercase())
+        .child(div().flex_1())
+        .children(actions)
+}
+
+/// A `toolbar` icon: the 22px square a section header or the panel strip reveals at
+/// its right end, `toolbar.hoverBackground` behind a 16px glyph. VS Code leaves these
+/// invisible until hover; gpui's `hover` is a style swap on the box, so the slot is
+/// always reserved and only its wash appears — a row cannot reflow under the pointer.
+pub fn icon_action(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    mark: Mark,
+    handler: Option<Click>,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .w(theme::pt(layout::TOOL_ICON))
+        .h(theme::pt(layout::TOOL_ICON))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::ink(p.description))
+        .hover(|style| style.bg(theme::fill(p.list_hover)));
+    with_press(base, handler).child(mark_element(
+        mark,
+        theme::pt(layout::ICON),
+        theme::ink(p.description),
+    ))
+}
+
+/// A collapsible section header that answers: the chevron and the title fold as one
+/// target, and the toolbar actions sit at the row's right end.
+///
+/// The title is part of the fold rather than only its 16px arrow, which is what VS Code
+/// does and what the explorer's package rows already assume — a reader who misses the
+/// arrow should still collapse the section instead of selecting nothing (§12.1).
+///
+/// The fold is therefore a *child* of the row and the actions its **siblings**: gpui's
+/// `ClickEvent` carries no `stop_propagation`, so a press handler on the row itself would
+/// make every toolbar icon also fold the section it is painted in — the same rule
+/// [`editor_tab`] follows for its close box. The row owns no handler, so the two targets
+/// cannot interfere.
+pub fn section_header_row(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    title: &str,
+    collapsed: bool,
+    twisty: Click,
+    actions: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
+    let fold = with_press(
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(theme::pt(space::XS))
+            .min_w_0()
+            .truncate(),
+        Some(twisty),
+    )
+    .child(mark_element(
+        if collapsed { Mark::Right } else { Mark::Down },
+        MARK_SM,
+        theme::ink(p.description),
+    ))
+    .child(title.to_uppercase());
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .flex_none()
+        .h(theme::pt(layout::ROW))
+        .pl(theme::pt(space::XS))
+        .text_size(theme::pt(text::LABEL_SM))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::ink(p.description))
+        .overflow_hidden()
+        .child(fold)
+        .child(div().flex_1().flex_none())
+        .children(actions)
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,7 +1689,17 @@ mod tests {
         // pure function of `(palette, data, handler)` and paints nothing that the
         // token table cannot explain.
         for p in [&LIGHT, &DARK] {
-            let _ = section_header(p, "资源管理器", true);
+            // A header with no toolbar icons still builds; the empty action list needs its
+            // element type spelled out, since nothing in it can be inferred.
+            let no_actions: [Div; 0] = [];
+            let _ = section_header_row(
+                "section",
+                p,
+                "资源管理器",
+                true,
+                on(|_, _, _| {}),
+                no_actions,
+            );
             let _ = list_row("row", p, Mark::Code, "Foo.java", RowState::Rest, None);
             let _ = list_row(
                 "row-active",

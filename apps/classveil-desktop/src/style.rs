@@ -429,6 +429,20 @@ pub mod space {
 pub mod layout {
     /// Title/toolbar strip height (`titleBar`).
     pub const TITLEBAR: f32 = 30.0;
+    /// One menu title's slot in that strip (`menubar` item width).
+    ///
+    /// The width is a token rather than a measurement on purpose: a dropped menu is
+    /// painted as the window's last child so it floats above the sidebar and the
+    /// editor, and the only way to place it under its title is to know where the
+    /// title starts. gpui reports an element's bounds during the paint phase, which
+    /// is too late to decide where to put a sibling drawn after it.
+    pub const MENU_ITEM: f32 = 56.0;
+    /// The dropped menu's width (`menu` column, `menu.width` class).
+    pub const MENU_WIDTH: f32 = 260.0;
+    /// One menu row's height (`menubar.selectionHeight`).
+    pub const MENU_ROW: f32 = 24.0;
+    /// A toolbar icon box — the sidebar section's actions and the panel's.
+    pub const TOOL_ICON: f32 = 22.0;
     /// Icon rail width (`activityBar`).
     pub const ACTIVITY: f32 = 48.0;
     /// One icon slot inside the rail.
@@ -833,6 +847,18 @@ mod tests {
         assert_eq!(layout::ROW, 22.0);
         assert_eq!(layout::SOURCE_ROW, 20.0);
         assert_eq!(layout::INDENT, 8.0);
+        // The menu bar's own geometry. A title gets a fixed slot rather than a measured
+        // box, because the dropped column is painted as the window's last child and has no
+        // way to learn where the title it hangs under ended; `MENU_WIDTH` is VS Code's
+        // `menu.width` class and `MENU_ROW` its item height.
+        assert_eq!(layout::MENU_ITEM, 56.0);
+        assert_eq!(layout::MENU_WIDTH, 260.0);
+        assert_eq!(layout::MENU_ROW, 24.0);
+        assert_eq!(
+            layout::TOOL_ICON,
+            layout::STATUS,
+            "a section's action box is rail-tall, which is VS Code's 22px action bar"
+        );
         assert_eq!(
             layout::TWISTY,
             layout::ICON,

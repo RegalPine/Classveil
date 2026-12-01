@@ -207,26 +207,77 @@ fn member_row(entity: &Entity<Workbench>, p: &Palette, member: Member<'_>) -> An
 // ---------------------------------------------------------------------------
 
 impl Workbench {
-    /// The one and only body: open an input, watch the engine run, then read
-    /// the generated Java source. Project and task are background machinery
-    /// behind [`crate::runtime::TaskRunner`]; none of that surfaces here.
+    /// The one and only body: the explorer column beside the editor column, which is
+    /// the split VS Code makes, with only the editor's *stage* swapped for whatever the
+    /// shell is doing.
+    ///
+    /// Both columns are laid out in every state — that constancy is the skeleton, and
+    /// the activity rail's only job is to switch the left one. What changes as the
+    /// engine runs is what the editor shows: the welcome page with no input, the
+    /// running notice while the engine works, the source once it has produced any. The
+    /// tab strip, the bottom panel and the find overlay belong to the *column* rather
+    /// than to the stage, so 输出 stays readable and a tab stays clickable while a
+    /// decompile runs (§6.2).
     ///
     /// Branching goes through [`Workbench::body_plan`] rather than re-reading the
     /// state, so the headless test and the painted frame can never disagree
     /// about which of the three screens is showing (§9.3).
     pub(crate) fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
-        match self.body_plan() {
+        let (sidebar, _, open) = self.layout_plan();
+        // Built before the editor column because the explorer only borrows the shell
+        // state, while the column has to adopt the focused tab's source cache and
+        // therefore needs `&mut self`.
+        let explorer = sidebar.then(|| self.render_sidebar(cx, p));
+        // Tabs exist independently of the index being ready, so the strip follows the
+        // tab count rather than the plan: activating or closing a file while a task runs
+        // is still something a reader can do.
+        let tabs = (open > 0).then(|| self.render_tab_bar(cx, p));
+        let stage = match self.body_plan() {
             BodyPlan::Running { .. } => self.render_progress(p),
             BodyPlan::Idle { .. } => self.render_open_prompt(cx, p),
-            BodyPlan::Loaded { .. } => self.render_browser(cx, p),
-        }
+            BodyPlan::Loaded { .. } => self.render_stage(cx, p),
+        };
+        let panel = self.render_panel(cx, p);
+        let find = self.state.find_open.then(|| self.render_find(cx, p));
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .overflow_hidden()
+            .children(explorer)
+            .child(
+                widgets::panel_surface(p, Floor::Editor)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(tabs)
+                    // A maximised panel takes the column's whole remaining height, which
+                    // is the one split gpui 0.2.2 can state without measuring: the panel
+                    // has no fixed height any more, so the stage simply yields. The tabs
+                    // above stay live, so 转到下一个编辑器 still lands somewhere visible
+                    // (§12.1).
+                    .when(!self.state.panel_maximized, |column| column.child(stage))
+                    .children(panel)
+                    .children(find),
+            )
+            .into_any_element()
     }
 
     /// The idle screen: a prompt to open an input, set as VS Code's welcome empty
     /// state is — the editor floor, no card border, `description` copy. An
     /// artifact-index error (a finished task with no readable source) is reported
     /// above the prompt, never hidden (§9.1).
+    ///
+    /// The open entries appear here, in the explorer's empty state and in the 文件 menu — three
+    /// places, one meaning, all of them calling the same `Workbench::open_and_decompile`. The
+    /// welcome page is deliberately the *editor's* page rather than the whole window: VS Code
+    /// keeps the rail, the explorer and the status rail up while a window has nothing open.
     fn render_open_prompt(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
         let entity = cx.entity();
         let open = |target: PickTarget| {
@@ -271,7 +322,7 @@ impl Workbench {
                         p,
                         ButtonKind::Secondary,
                         Mark::Inbox,
-                        "打开目录…",
+                        "打开文件夹…",
                         Some(open(PickTarget::DecompileDirectory)),
                     )),
             )
@@ -314,30 +365,40 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The loaded screen: the explorer column beside the editor column, which is
-    /// the split VS Code makes. Which of them show is the shell's decision —
-    /// [`Workbench::layout_plan`] — and this only projects it, so the sidebar the
-    /// rail toggles and the sidebar the body draws cannot fall out of step.
-    fn render_browser(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
-        let (sidebar, _, _) = self.layout_plan();
-        // Built before the editor column because the explorer only borrows the
-        // shell state, while the column has to adopt the focused tab's source
-        // cache and therefore needs `&mut self`.
-        let explorer = sidebar.then(|| self.render_sidebar(cx, p));
-        let editor = self.render_editor(cx, p);
+    /// The editor stage: the breadcrumb trail over the source rows.
+    ///
+    /// The tab strip sits above it in the column rather than inside it, so a maximised
+    /// panel costs the source and never the tabs (§6.2).
+    fn render_stage(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+        let hops = self.breadcrumb();
+        let crumbs = widgets::breadcrumb(p, &hops);
+        let pane = self.render_source_pane(cx, p);
         div()
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
+            .w_full()
             .flex()
-            .overflow_hidden()
-            .children(explorer)
-            .child(editor)
+            .flex_col()
+            .child(crumbs)
+            .child(pane)
             .into_any_element()
     }
 
-    /// The 268px explorer column: an Eclipse-style package tree — package, source
-    /// file, declared type, member — on `sideBar.background` behind a 1px divider.
+    /// The 268px explorer column: VS Code's 资源管理器 view — a view title, then one
+    /// collapsible section holding an Eclipse-style package tree (package, source file,
+    /// declared type, member) — on `sideBar.background` behind a 1px divider.
+    ///
+    /// Two things live here that used to live in the strips above the body. The view is
+    /// named at the top, because VS Code names a column after its view and the section
+    /// under it after the folder that is open ([`Workbench::explorer_root`]). And, while
+    /// nothing is open, the two 打开… buttons: an empty VS Code explorer is exactly where
+    /// 打开文件夹 lives, so the entry action sits in the column that would show its result
+    /// instead of in the window's title bar (§6.2).
+    ///
+    /// The section header carries the fold and the two icons VS Code gives a file tree,
+    /// 刷新 and 全部折叠, and both do what they say: the first runs the very action F5
+    /// runs, the second folds every node the tree is showing. No third icon appears,
+    /// because a new view or a collapse-explorer variant has no backend here (§12.2).
     ///
     /// The frame's cost, stated rather than claimed (`M6-WF-02` render budget):
     /// [`Workbench::explorer_rows`] copies the index into `(id, name, package)`
@@ -355,26 +416,50 @@ impl Workbench {
             _ => &[],
         };
         let (badge, badge_ink) = theme::count_badge(p);
+        let collapsed = !self.state.explorer_section_open;
+        let empty = self.explorer_is_empty();
 
         let column = widgets::panel_surface(p, Floor::SideBar)
             .w(pt(layout::SIDEBAR))
             .flex_none()
             .h_full()
+            .flex()
+            .flex_col()
             .border_r_1()
             .border_color(chrome.divider)
             .overflow_hidden()
-            .child(widgets::section_header(p, "资源管理器", false));
+            // The view title holds no icons on purpose: 刷新 and 全部折叠 act on the file
+            // section, so they sit in that section's header the way VS Code puts them
+            // (§6.2). An empty action list is a decision, not an omission (§12.2).
+            .child(widgets::view_title(
+                p,
+                "资源管理器",
+                Vec::<AnyElement>::new(),
+            ));
 
         // --- 源文件 ---
-        let rows = self.explorer_rows();
-        let header = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .flex_none()
-            .child(widgets::section_header(p, "源文件", false))
-            .child(div().flex_1())
-            .child(
+        let rows = if collapsed {
+            Vec::new()
+        } else {
+            self.explorer_rows()
+        };
+        let refresh = widgets::press(entity.clone(), move |this, _window, app| {
+            // The toolbar icon and the shortcut are one path, so the tree can never
+            // reload differently from what F5 advertises (§10.6).
+            this.run_menu(crate::menu::Run::Key(crate::commands::Action::Refresh), app);
+        });
+        let fold = widgets::press(entity.clone(), |this, _window, _app| {
+            this.collapse_explorer_tree();
+        });
+        let header = widgets::section_header_row(
+            "explorer-section",
+            p,
+            &self.explorer_root(),
+            collapsed,
+            widgets::press(entity.clone(), move |this, _window, _app| {
+                this.state.toggle_explorer_section();
+            }),
+            [
                 div()
                     .flex()
                     .items_center()
@@ -386,269 +471,317 @@ impl Workbench {
                     .bg(badge)
                     .text_color(badge_ink)
                     .text_size(pt(text::LABEL_SM))
-                    .child(files.len().to_string()),
-            );
-        let column = column.child(header).child(
-            div()
-                .id("explorer-files")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&self.class_scroll)
-                // The grouping is missing because the files' own headers have not
-                // been read, not because the jar has no packages — said rather than
-                // left to be inferred. It goes *above* the rows on purpose: a flat
-                // list of a hundred files would otherwise push the sentence below the
-                // fold, where it explains nothing to the reader who needs it (§9.3).
-                .children(
-                    self.explorer_note()
-                        .map(|note| widgets::caption(p, note).px(pt(space::SM))),
-                )
-                .children(rows.into_iter().map(|row| {
-                    match row {
-                        // A package folds on its arrow, and pressing anywhere else on the
-                        // row folds it too — there is nothing else for the row to do.
-                        ExplorerRow::Package {
-                            depth,
-                            path,
-                            open,
-                            files: hidden,
-                        } => {
-                            let named = path.clone();
-                            let row_entity = entity.clone();
-                            let fold_entity = entity.clone();
-                            let folded = named.clone();
-                            let twisty = widgets::press(fold_entity, move |this, _, _| {
-                                this.toggle_explorer_package(&folded);
-                            });
-                            let row = widgets::tree_row(
-                                (ElementId::from("explorer-package"), path),
-                                p,
-                                Mark::Folder,
-                                widgets::fit_text(&named, 30),
-                                Depth::Node {
-                                    depth,
-                                    open,
-                                    twisty,
-                                },
-                                RowState::Rest,
-                                Some(widgets::press(row_entity, move |this, _, _| {
-                                    this.toggle_explorer_package(&named);
-                                })),
-                            )
-                            .flex_none();
-                            if open || hidden == 0 {
-                                row.into_any_element()
-                            } else {
-                                row.children(hiding(&chrome, hidden)).into_any_element()
-                            }
-                        }
-                        // The arrow opens the file's types, which costs a source read;
-                        // the rest of the row opens the file, which costs the same read a
-                        // tab would. Neither press does the other's job.
-                        ExplorerRow::File {
-                            depth,
-                            artifact_id,
-                            name,
-                            active: is_active,
-                            open,
-                            types,
-                        } => {
-                            let picked = artifact_id.clone();
-                            let named = name.clone();
-                            let row_entity = entity.clone();
-                            let fold_entity = entity.clone();
-                            let folded = picked.clone();
-                            let twisty = widgets::press(fold_entity, move |this, _, _| {
-                                this.toggle_explorer_unit(&folded);
-                            });
-                            let row = widgets::tree_row(
-                                (ElementId::from("explorer-file"), artifact_id),
-                                p,
-                                Mark::Code,
-                                widgets::fit_text(&name, 30),
-                                Depth::Node {
-                                    depth,
-                                    open,
-                                    twisty,
-                                },
-                                if is_active {
-                                    RowState::Active
-                                } else {
-                                    RowState::Rest
-                                },
-                                Some(widgets::press(row_entity, move |this, _window, app| {
-                                    if this.state.active_tab.as_deref() != Some(picked.as_str()) {
-                                        this.open_source_tab(&picked, &named, app);
-                                    }
-                                })),
-                            )
-                            .flex_none();
-                            // A file that has never been read shows no figure rather than
-                            // the zero it would imply (§9.3).
-                            if open || types == 0 {
-                                row.into_any_element()
-                            } else {
-                                row.children(hiding(&chrome, types)).into_any_element()
-                            }
-                        }
-                        ExplorerRow::Type {
-                            depth,
-                            artifact_id,
-                            kind,
-                            name,
-                            line,
-                            open,
-                            members,
-                        } => {
-                            let landing = artifact_id.clone();
-                            let named = name.clone();
-                            let row_entity = entity.clone();
-                            let fold_entity = entity.clone();
-                            let folded = landing.clone();
-                            let twisty = widgets::press(fold_entity, move |this, _, _| {
-                                this.toggle_explorer_type(&folded, line);
-                            });
-                            // Only a type that declares something grows an arrow; a twisty
-                            // that folds nothing is a false affordance (§12.2).
-                            let at = if members > 0 {
-                                Depth::Node {
-                                    depth,
-                                    open,
-                                    twisty,
-                                }
-                            } else {
-                                Depth::Leaf { depth }
-                            };
-                            let label = format!("{kind} {name}");
-                            let row = widgets::tree_row(
-                                (
-                                    ElementId::from("explorer-type"),
-                                    format!("{artifact_id}:{line}"),
-                                ),
-                                p,
-                                Mark::Cube,
-                                widgets::fit_text(&label, 30),
-                                at,
-                                RowState::Rest,
-                                Some(widgets::press(row_entity, move |this, _window, app| {
-                                    this.reveal_line(&landing, &named, line, app);
-                                })),
-                            )
-                            .flex_none();
-                            if open || members == 0 {
-                                row.into_any_element()
-                            } else {
-                                row.children(hiding(&chrome, members)).into_any_element()
-                            }
-                        }
-                        ExplorerRow::Field {
-                            depth,
-                            artifact_id,
-                            name,
-                            signature,
-                            line,
-                        } => member_row(
-                            &entity,
-                            p,
-                            Member {
-                                mark: Mark::Dot,
-                                depth,
-                                artifact_id: &artifact_id,
-                                name: &name,
-                                signature: &signature,
-                                line,
-                            },
-                        ),
-                        ExplorerRow::Method {
-                            depth,
-                            artifact_id,
-                            name,
-                            signature,
-                            line,
-                        } => member_row(
-                            &entity,
-                            p,
-                            Member {
-                                mark: Mark::Play,
-                                depth,
-                                artifact_id: &artifact_id,
-                                name: &name,
-                                signature: &signature,
-                                line,
-                            },
-                        ),
-                        // A file the reader opened but whose source is still on a worker.
-                        // Shown as a row of its own so the count above cannot read as a
-                        // file with no types (§9.3).
-                        ExplorerRow::Reading { depth } => div()
-                            .flex_none()
-                            .pl(pt(space::SM + layout::INDENT * depth as f32))
-                            .text_color(chrome.description)
-                            .child("正在读取源文件…")
-                            .into_any_element(),
-                        ExplorerRow::Failed { depth, message } => div()
-                            .flex_none()
-                            .pl(pt(space::SM + layout::INDENT * depth as f32))
-                            .pr(pt(space::SM))
-                            .text_color(chrome.description)
-                            .child(message)
-                            .into_any_element(),
-                    }
-                }))
-                .children(
-                    files
-                        .is_empty()
-                        .then(|| self.explorer_empty_line())
-                        .flatten()
-                        .map(|line| widgets::caption(p, &line).px(pt(space::SM))),
-                ),
+                    .child(files.len().to_string())
+                    .into_any_element(),
+                widgets::icon_action("explorer-refresh", p, Mark::Refresh, Some(refresh))
+                    .into_any_element(),
+                widgets::icon_action("explorer-collapse", p, Mark::Collapse, Some(fold))
+                    .into_any_element(),
+            ],
         );
+        let column = column
+            .child(header)
+            .when(!empty, |column| {
+                column.child(
+                    div()
+                        .id("explorer-files")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.class_scroll)
+                        // The grouping is missing because the files' own headers have not
+                        // been read, not because the jar has no packages — said rather than
+                        // left to be inferred. It goes *above* the rows on purpose: a flat
+                        // list of a hundred files would otherwise push the sentence below the
+                        // fold, where it explains nothing to the reader who needs it (§9.3).
+                        .children(
+                            (!collapsed)
+                                .then(|| self.explorer_note())
+                                .flatten()
+                                .map(|note| widgets::caption(p, note).px(pt(space::SM))),
+                        )
+                        .children(rows.into_iter().map(|row| {
+                            match row {
+                                // A package folds on its arrow, and pressing anywhere else on the
+                                // row folds it too — there is nothing else for the row to do.
+                                ExplorerRow::Package {
+                                    depth,
+                                    path,
+                                    open,
+                                    files: hidden,
+                                } => {
+                                    let named = path.clone();
+                                    let row_entity = entity.clone();
+                                    let fold_entity = entity.clone();
+                                    let folded = named.clone();
+                                    let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                        this.toggle_explorer_package(&folded);
+                                    });
+                                    let row = widgets::tree_row(
+                                        (ElementId::from("explorer-package"), path),
+                                        p,
+                                        Mark::Folder,
+                                        widgets::fit_text(&named, 30),
+                                        Depth::Node {
+                                            depth,
+                                            open,
+                                            twisty,
+                                        },
+                                        RowState::Rest,
+                                        Some(widgets::press(row_entity, move |this, _, _| {
+                                            this.toggle_explorer_package(&named);
+                                        })),
+                                    )
+                                    .flex_none();
+                                    if open || hidden == 0 {
+                                        row.into_any_element()
+                                    } else {
+                                        row.children(hiding(&chrome, hidden)).into_any_element()
+                                    }
+                                }
+                                // The arrow opens the file's types, which costs a source read;
+                                // the rest of the row opens the file, which costs the same read a
+                                // tab would. Neither press does the other's job.
+                                ExplorerRow::File {
+                                    depth,
+                                    artifact_id,
+                                    name,
+                                    active: is_active,
+                                    open,
+                                    types,
+                                } => {
+                                    let picked = artifact_id.clone();
+                                    let named = name.clone();
+                                    let row_entity = entity.clone();
+                                    let fold_entity = entity.clone();
+                                    let folded = picked.clone();
+                                    let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                        this.toggle_explorer_unit(&folded);
+                                    });
+                                    let row = widgets::tree_row(
+                                        (ElementId::from("explorer-file"), artifact_id),
+                                        p,
+                                        Mark::Code,
+                                        widgets::fit_text(&name, 30),
+                                        Depth::Node {
+                                            depth,
+                                            open,
+                                            twisty,
+                                        },
+                                        if is_active {
+                                            RowState::Active
+                                        } else {
+                                            RowState::Rest
+                                        },
+                                        Some(widgets::press(
+                                            row_entity,
+                                            move |this, _window, app| {
+                                                if this.state.active_tab.as_deref()
+                                                    != Some(picked.as_str())
+                                                {
+                                                    this.open_source_tab(&picked, &named, app);
+                                                }
+                                            },
+                                        )),
+                                    )
+                                    .flex_none();
+                                    // A file that has never been read shows no figure rather than
+                                    // the zero it would imply (§9.3).
+                                    if open || types == 0 {
+                                        row.into_any_element()
+                                    } else {
+                                        row.children(hiding(&chrome, types)).into_any_element()
+                                    }
+                                }
+                                ExplorerRow::Type {
+                                    depth,
+                                    artifact_id,
+                                    kind,
+                                    name,
+                                    line,
+                                    open,
+                                    members,
+                                } => {
+                                    let landing = artifact_id.clone();
+                                    let named = name.clone();
+                                    let row_entity = entity.clone();
+                                    let fold_entity = entity.clone();
+                                    let folded = landing.clone();
+                                    let twisty = widgets::press(fold_entity, move |this, _, _| {
+                                        this.toggle_explorer_type(&folded, line);
+                                    });
+                                    // Only a type that declares something grows an arrow; a twisty
+                                    // that folds nothing is a false affordance (§12.2).
+                                    let at = if members > 0 {
+                                        Depth::Node {
+                                            depth,
+                                            open,
+                                            twisty,
+                                        }
+                                    } else {
+                                        Depth::Leaf { depth }
+                                    };
+                                    let label = format!("{kind} {name}");
+                                    let row = widgets::tree_row(
+                                        (
+                                            ElementId::from("explorer-type"),
+                                            format!("{artifact_id}:{line}"),
+                                        ),
+                                        p,
+                                        Mark::Cube,
+                                        widgets::fit_text(&label, 30),
+                                        at,
+                                        RowState::Rest,
+                                        Some(widgets::press(
+                                            row_entity,
+                                            move |this, _window, app| {
+                                                this.reveal_line(&landing, &named, line, app);
+                                            },
+                                        )),
+                                    )
+                                    .flex_none();
+                                    if open || members == 0 {
+                                        row.into_any_element()
+                                    } else {
+                                        row.children(hiding(&chrome, members)).into_any_element()
+                                    }
+                                }
+                                ExplorerRow::Field {
+                                    depth,
+                                    artifact_id,
+                                    name,
+                                    signature,
+                                    line,
+                                } => member_row(
+                                    &entity,
+                                    p,
+                                    Member {
+                                        mark: Mark::Dot,
+                                        depth,
+                                        artifact_id: &artifact_id,
+                                        name: &name,
+                                        signature: &signature,
+                                        line,
+                                    },
+                                ),
+                                ExplorerRow::Method {
+                                    depth,
+                                    artifact_id,
+                                    name,
+                                    signature,
+                                    line,
+                                } => member_row(
+                                    &entity,
+                                    p,
+                                    Member {
+                                        mark: Mark::Play,
+                                        depth,
+                                        artifact_id: &artifact_id,
+                                        name: &name,
+                                        signature: &signature,
+                                        line,
+                                    },
+                                ),
+                                // A file the reader opened but whose source is still on a worker.
+                                // Shown as a row of its own so the count above cannot read as a
+                                // file with no types (§9.3).
+                                ExplorerRow::Reading { depth } => div()
+                                    .flex_none()
+                                    .pl(pt(space::SM + layout::INDENT * depth as f32))
+                                    .text_color(chrome.description)
+                                    .child("正在读取源文件…")
+                                    .into_any_element(),
+                                ExplorerRow::Failed { depth, message } => div()
+                                    .flex_none()
+                                    .pl(pt(space::SM + layout::INDENT * depth as f32))
+                                    .pr(pt(space::SM))
+                                    .text_color(chrome.description)
+                                    .child(message)
+                                    .into_any_element(),
+                            }
+                        }))
+                        .children(
+                            files
+                                .is_empty()
+                                .then(|| self.explorer_empty_line())
+                                .flatten()
+                                .map(|line| widgets::caption(p, &line).px(pt(space::SM))),
+                        ),
+                )
+            })
+            // VS Code's empty explorer is a view rather than a sentence: while no input
+            // has been opened, the column itself carries the action that would fill it.
+            // The editor's welcome page repeats the offer because VS Code repeats it
+            // there too, and 文件 › 打开文件夹… is where a keyboard user looks (§6.2).
+            .when(empty, |column| {
+                column.child(self.render_sidebar_empty(cx, p))
+            });
 
         column.into_any_element()
     }
 
-    /// The editor column: tab strip, breadcrumb, the source rows, the bottom panel
-    /// and — drawn last, which is how gpui raises it — the find overlay.
-    fn render_editor(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
-        let tab_bar = self.render_tab_bar(cx, p);
-        let hops = self.breadcrumb();
-        let crumbs = widgets::breadcrumb(p, &hops);
-        let pane = self.render_source_pane(cx, p);
-        let panel = self.render_panel(cx, p);
-        let find = self.state.find_open.then(|| self.render_find(cx, p));
-        widgets::panel_surface(p, Floor::Editor)
+    /// The explorer's own empty view: why nothing is listed, plus the picker that would
+    /// change that.
+    ///
+    /// The sentence is [`Workbench::explorer_empty_line`], the same decision the column
+    /// made before — four states, four sentences, never one standing in for all of them
+    /// (§9.3). Only the *buttons* are new here, and only while the read is not already
+    /// running: offering 打开文件夹… under "正在读取源文件清单…" would be a control that
+    /// contradicts the state printed above it.
+    fn render_sidebar_empty(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
+        let entity = cx.entity();
+        let open = |target: PickTarget| {
+            widgets::press(entity.clone(), move |this, _window, app| {
+                this.open_and_decompile(target, app);
+            })
+        };
+        let reading = matches!(&self.artifact_index, ViewState::Loading);
+        widgets::panel_padded(p, Floor::SideBar, pt(space::MD))
             .flex_1()
-            .min_w_0()
-            .h_full()
-            .relative()
-            .overflow_hidden()
-            .child(tab_bar)
-            .child(crumbs)
-            .child(pane)
-            .children(panel)
-            .children(find)
+            .min_h_0()
+            .w_full()
+            .items_start()
+            .gap(pt(space::SM))
+            .child(widgets::muted(
+                p,
+                self.explorer_empty_line()
+                    .unwrap_or_else(|| "还没有打开任何输入".to_owned()),
+            ))
+            .when(!reading, |view| {
+                view.child(widgets::button_mark(
+                    "explorer-open-dir",
+                    p,
+                    ButtonKind::Primary,
+                    Mark::Inbox,
+                    "打开文件夹…",
+                    Some(open(PickTarget::DecompileDirectory)),
+                ))
+                .child(widgets::button_mark(
+                    "explorer-open-file",
+                    p,
+                    ButtonKind::Text(Tone::Primary),
+                    Mark::Folder,
+                    "打开文件…",
+                    Some(open(PickTarget::DecompileFile)),
+                ))
+            })
             .into_any_element()
     }
 
-    /// The 35px tab strip: one [`widgets::editor_tab`] per open tab and, at its
-    /// right end, the two actions that belong to the file rather than to the
-    /// shell. The 打开… buttons are not repeated here — the title bar and the
-    /// activity rail already run them, and a third copy is chrome, not a control.
-    fn render_tab_bar(&mut self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {
+    /// The 35px tab strip: one [`widgets::editor_tab`] per open tab, and nothing else.
+    ///
+    /// VS Code's strip holds tabs and the editor-group controls (split, lock). This one
+    /// carries only tabs, because the two actions it used to sit at the right end —
+    /// 导出当前 .java / 按包导出整任务 — are `文件` menu rows here, exactly as they are
+    /// VS Code's command palette entries rather than strip buttons, and a button bolted
+    /// to the tab bar is chrome rather than a control (§6.2).
+    fn render_tab_bar(&self, cx: &Context<Self>, p: &Palette) -> AnyElement {
         let entity = cx.entity();
         let chrome = self.chrome();
         let tabs = self.tab_bar_model();
-        let export_dir = self.paths.export_dir.trim().to_string();
-        let shown = if export_dir.is_empty() {
-            "导出目录：未设置".to_owned()
-        } else {
-            format!("导出目录：{}", widgets::fit_text(&export_dir, 24))
-        };
-        let export_entity = entity.clone();
         div()
             .flex_none()
             .w_full()
@@ -703,48 +836,12 @@ impl Workbench {
                             }),
                     ),
             )
-            .child(widgets::mono_muted(p, shown).flex_none().px(pt(space::XS)))
-            .child(widgets::button(
-                "browser-pick-export",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                "选择导出目录…",
-                Some(widgets::press(entity.clone(), move |this, _window, app| {
-                    this.browse(PickTarget::ExportDirectory, app);
-                })),
-            ))
-            .child(widgets::button_mark(
-                "browser-export",
-                p,
-                ButtonKind::Primary,
-                Mark::Clipboard,
-                "导出当前 .java",
-                Some(widgets::press(
-                    export_entity.clone(),
-                    move |this, _window, _app| {
-                        this.export_active_source(&export_dir);
-                    },
-                )),
-            ))
-            // The task-level export writes `io/github/…/Foo.java` where the file
-            // above writes one flat name: a decompiler's output is only useful if it
-            // can be compiled again, and the folder layout is part of that (§5.8).
-            .child(widgets::button_mark(
-                "browser-export-task",
-                p,
-                ButtonKind::Text(Tone::Primary),
-                Mark::Folder,
-                "按包导出整任务",
-                Some(widgets::press(export_entity, move |this, _window, _app| {
-                    this.export_task();
-                })),
-            ))
             .into_any_element()
     }
 
     /// The find overlay, floating at the top-right of the editor column.
     ///
-    /// ⌘F (or the rail's search icon) raises it and the cross puts it away. The
+    /// ⌘F (or 编辑 › 在源码中查找) raises it and the cross puts it away. The
     /// query survives a hide on purpose: clearing it silently would make the next
     /// ⌘F a different search from the one the user left, which is exactly the kind
     /// of state a reader cannot see (§9.3).
@@ -796,13 +893,20 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The bottom panel: a 24px tab strip over a 160px list, on the panel floor
-    /// behind a 1px top border.
+    /// The bottom panel: a 24px tab strip over a 160px list, on the panel floor behind
+    /// a 1px top border.
     ///
-    /// Two tabs, because two have a source of truth on this screen. `SourceMap`
-    /// stays off the strip: its rows come from a per-class source-map query the
-    /// single-screen flow never runs, so a tab for it would open an empty panel
-    /// about data nobody loaded (§12.2).
+    /// The strip is [`Workbench::panel_tabs`] — three tabs, because three have a source
+    /// of truth on this screen: 问题 reads the diagnostic list, 输出 reads what the shell
+    /// knows about its own process, 恢复详情 reads the focused file's markers.
+    /// `Source Map` stays off the strip even though the tab enum has it: its rows come
+    /// from a per-class source-map query the single-screen flow never runs, so a tab for
+    /// it would open an empty panel about data nobody loaded (§12.2).
+    ///
+    /// The strip's right end carries the two panel-toolbar icons VS Code draws there, and
+    /// both are real: 最大化 flips [`crate::state::DesktopState::panel_maximized`], which
+    /// is the whole mechanism because no sash can be dragged in this shell yet, and the
+    /// cross puts the panel away however it got open (§6.2, §12.2).
     fn render_panel(&self, cx: &Context<Self>, p: &Palette) -> Option<AnyElement> {
         let open = self.state.bottom_tab?;
         let entity = cx.entity();
@@ -818,7 +922,7 @@ impl Workbench {
             .bg(chrome.panel)
             .border_t_1()
             .border_color(chrome.border);
-        let strip = [BottomTab::Diagnostics, BottomTab::Recovery]
+        let strip = Workbench::panel_tabs()
             .into_iter()
             .fold(strip, |strip, tab| {
                 let selected = open == tab;
@@ -850,22 +954,82 @@ impl Workbench {
                     press,
                 ))
             });
+        let strip = strip
+            .child(div().flex_1())
+            .child(widgets::icon_action(
+                "panel-maximize",
+                p,
+                Mark::Panel,
+                Some(widgets::press(entity.clone(), |this, _window, _app| {
+                    this.state.toggle_panel_maximize();
+                })),
+            ))
+            .child(widgets::icon_action(
+                "panel-close",
+                p,
+                Mark::Cross,
+                Some(widgets::press(entity.clone(), |this, _window, _app| {
+                    this.state.close_bottom();
+                })),
+            ));
         let body = match open {
             BottomTab::Recovery => self.render_recovery_rows(p, &entity),
+            BottomTab::Output => self.render_output_rows(),
+            // The only tab left is `Diagnostics`; `SourceMap` shares the arm because no
+            // control selects it, and were it ever selected the honest content is the
+            // same list rather than an invented mapping view.
             _ => self.render_diagnostic_rows(p, &entity),
         };
         Some(
             div()
-                .flex_none()
                 .w_full()
-                .h(pt(layout::PANEL + layout::PANEL_BAR))
                 .flex()
                 .flex_col()
                 .bg(chrome.panel)
+                // Restored, the panel is the height the layout token states; maximised,
+                // it grows into whatever the editor column has left, which is the only
+                // split this shell can assert without measuring (§12.1).
+                .when(self.state.panel_maximized, |panel| panel.flex_1().min_h_0())
+                .when(!self.state.panel_maximized, |panel| {
+                    panel.flex_none().h(pt(layout::PANEL + layout::PANEL_BAR))
+                })
                 .child(strip)
                 .child(body)
                 .into_any_element(),
         )
+    }
+
+    /// The panel's output list: [`Workbench::output_lines`], one mono row per fact, on
+    /// VS Code's Output channel.
+    ///
+    /// Nothing here is pressable. The channel reports what the process observed — a data
+    /// root, a lifecycle state, a measured scale, the resolved font chain, the last
+    /// notice — and a line that looked like a link would promise a target that no service
+    /// backs (§12.2). It is the rail's old self-test moved to where VS Code puts such
+    /// facts, so the rail can stay about the editor (§10.4, §10.5).
+    fn render_output_rows(&self) -> AnyElement {
+        let chrome = self.chrome();
+        div()
+            .id("panel-output")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .px(pt(space::SM))
+            .py(pt(space::XS))
+            .text_color(chrome.description)
+            .text_size(pt(text::MONO_SM))
+            .children(self.output_lines().into_iter().map(|line| {
+                div()
+                    .w_full()
+                    .flex_none()
+                    .truncate()
+                    .child(line)
+                    .into_any_element()
+            }))
+            .into_any_element()
     }
 
     /// The panel's diagnostics list, driven by [`Workbench::panel_plan`] so the
@@ -981,7 +1145,10 @@ impl Workbench {
 
     /// Writes the focused class's published source bytes to the export dir. A
     /// missing dir or focus is reported, never guessed at (§9.3).
-    fn export_active_source(&mut self, export_dir: &str) {
+    ///
+    /// Reachable from the shell as well as from this module: 文件 ▸ 导出当前文件 is the
+    /// entry point now that the tab strip carries no export buttons (§6.2).
+    pub(crate) fn export_active_source(&mut self, export_dir: &str) {
         let Some(id) = self.state.active_tab.clone() else {
             self.notice = Some("没有可导出的源码".into());
             return;

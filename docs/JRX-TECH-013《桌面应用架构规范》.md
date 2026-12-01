@@ -174,13 +174,14 @@ gpui 适合构建：
 - 调试与诊断工具。
 - 自定义可视化界面。
 
-Classveil 的界面主要由工具栏、树形导航、代码编辑/浏览区域、分析面板、诊断面板和任务面板构成。
+Classveil 的界面主要由菜单栏、树形导航、代码编辑/浏览区域、分析面板、诊断面板和任务面板构成。
 
 选型约束（迁移后新增，均为 0.2.2 实测结论）：
 
 - **依赖形态**：只取 crates.io 官方发布的 `gpui = "=0.2.2"`（Apache-2.0）。不用 `gpui-ce`（其 MSRV 1.95 高于 workspace 的 1.89），不用 git 依赖（`deny.toml` 的 `unknown-git = "deny"`），不用第三方组件库（gpui-component / gpui-kit），避免第二套主题令牌体系。
 - **不提供输入控件**：0.2.2 的 `gpui` crate 内没有文本框（Zed 的 `ui_input` 在上层 crate），故 `src/input.rs` 自实现 `TextInput`，走 `EntityInputHandler` 接住 IME 与选区；表格同理由 `src/widgets.rs` 的 `uniform_list` 组合承担。
 - **不提供图标/形状库**：形状类绘制用官方 `canvas()`，图标形状集中在 `widgets::Mark`，色值真值仍锁在 `style.rs` 令牌层。
+- **不提供原生 menubar 与 Popup**：0.2.2 没有菜单条和浮层容器，菜单栏与下拉层均由 `src/app.rs` 在窗口内自绘（见 §6.2）；等价于 VS Code 的 `titleBarStyle: custom`。
 - **平台前置**：Linux 需 FreeType 与 FontConfig 开发包（gpui 的文本后端经 zed-font-kit 链接系统库）；macOS 需 Metal 工具链编译内嵌着色器，或使用 `runtime-shaders` 特性改为运行期编译；Windows 需资源编译器（`embed-resource`）。
 - **不引入 `unsafe`**：本 crate 保持 `#![forbid(unsafe_code)]`，gpui 自身的 FFI 不在本 crate 边界内。
 
@@ -370,41 +371,54 @@ stateDiagram-v2
 
 ### 6.1 主窗口
 
-Classveil Desktop 采用单主窗口工作台模式。
+Classveil Desktop 采用单主窗口工作台模式，界面骨架与 VS Code 严格一致，由六个区块组成。区块职责是排他的：一个控件只属于职责相符的那个区块，不属于它的控件必须移到它在 VS Code 中所在的位置，而不是两处并存。
 
-主窗口由以下区域组成：
+| 区块 | 实现入口 | 承载内容 | 明确不承载 |
+|---|---|---|---|
+| 标题栏（菜单栏） | `app::render_title_bar` | 五个菜单标题：文件、编辑、视图、转到、运行 | 品牌标识、输入路径框、任何直接动作按钮 |
+| 活动栏 | `app::render_activity_bar` | 视图切换图标（当前仅资源管理器） | 打开入口、任务动作、状态指示 |
+| 侧栏（资源管理器） | `pages::render_sidebar` | 视图标题、可折叠节及其节工具栏、输入文件树；空状态下的打开入口 | 面板开关、主题与设置命令 |
+| 编辑器组 | `pages::render_body` | 标签条、面包屑、源码区、底部面板、查找浮层 | 导出按钮、打开入口 |
+| 底部面板 | `pages::render_panel` | 问题、输出、恢复详情三个 tab；最大化与关闭图标 | 无数据支撑的第四个 tab |
+| 状态栏 | `app::render_statusbar` | 左：错误与警告计数、忙碌、提示；右：行区间、语言 | 运行时自诊断段 |
 
-| 区域 | 功能 |
-|---|---|
-| Main Toolbar | 全局操作 |
-| Navigation Sidebar | 项目与功能导航 |
-| Workspace | 当前工作内容 |
-| Inspector | 属性与结构信息 |
-| Bottom Panel | 任务、诊断和日志 |
-| Status Bar | 应用状态和资源信息 |
+区块职责的三条约束：
+
+1. **入口只有一处语义**。打开文件 / 打开目录出现在「文件」菜单、侧栏空状态与欢迎页三处，三者都汇入同一个 `Workbench::open_and_decompile`；标题栏与活动栏不再另设图标。
+2. **状态栏只报被数据支撑的事实**。计数段是否出现由 `Workbench::problem_counts()` 决定；生命周期、界面缩放、字体链、数据根、命中数属于进程而不属于文档，一律下沉到「输出」通道（`Workbench::output_lines()`）。
+3. **面板 tab 与菜单同源**。tab 清单由 `Workbench::panel_tabs()` 单点定义，「视图」菜单的对应行从同一份数据生成，两侧拼写与顺序不可能漂移（由 `the_menu_and_the_panel_strip_offer_the_same_views` 守卫）。`BottomTab::SourceMap` 保留在状态模型里但不进面板：本流程从不加载映射列表，空面板即虚假控件。
 
 ### 6.2 布局结构
 
 ```mermaid
 flowchart TB
-    TOOLBAR["Main Toolbar"]
-    BODY["Workspace Body"]
-    STATUS["Status Bar"]
+    TITLE["标题栏 / 菜单栏（文件·编辑·视图·转到·运行）"]
+    MENU["下拉层（根的兄弟，窗口内绝对定位）"]
 
-    subgraph BODY
-        NAV["Navigation Sidebar"]
-        CENTER["Main Workspace"]
-        INSPECTOR["Inspector Panel"]
+    subgraph BODY["工作区"]
+        ACT["活动栏"]
+        SIDE["侧栏 / 资源管理器"]
+        subgraph GROUP["编辑器组"]
+            TABS["标签条"]
+            STAGE["面包屑 + 源码（uniform_list）"]
+            PANEL["底部面板（问题·输出·恢复详情）"]
+        end
     end
 
-    subgraph CENTER
-        EDITOR["Content View"]
-        BOTTOM["Bottom Panel"]
-    end
+    STATUS["状态栏"]
 
-    TOOLBAR --> BODY
+    TITLE --> BODY
     BODY --> STATUS
+    TITLE -.弹出.-> MENU
 ```
+
+布局规则：
+
+- **六区块常驻**。两侧列在每个状态都参与布局，活动栏的唯一作用是切换侧栏显示；随引擎推进而替换的只是编辑器组的 stage：无输入为欢迎页，运行中为进度，出源码后为阅读区。
+- **标签条跟标签数量走**，不跟加载状态走；运行中同样可以激活与关闭某个文件。
+- **面板最大化只抢高度**：最大化时 stage 不绘制而标签条保留，面板关闭时 `panel_maximized` 同步复位，不会出现「面板已关、编辑区仍空」。
+- **下拉层是根的兄弟元素而非嵌套层**：遮罩从标题栏下沿起算，因此点击相邻菜单标题是一次切换，不是「先关闭再打开」；列位置由 `layout::MENU_ITEM` 固定槽位算术得出，因为 gpui 无法在此测量兄弟宽度。
+- **菜单展开期间键位静默**：键位上下文切到 overlay，与 VS Code 下拉持有焦点时的行为一致，避免快捷键穿透到浮层之下。
 
 ### 6.3 工作区模式
 
@@ -418,6 +432,8 @@ V1 采用以下工作区：
 6. Diagnostics Workspace。
 7. Task Center。
 8. Settings。
+
+上述工作区在实现中是 `state::Page` 的取值，作用是决定哪个查询该跑（`Workbench::on_enter`），而不是一个占据独立区块的页面：渲染面始终只有 §6.1 的六区块单屏，活动栏也不以图标切换它们（§6.2）。
 
 ### 6.4 工作区状态
 
@@ -1059,6 +1075,8 @@ UI 不得直接处理 Engine 内部异常细节。
 
 具体快捷键必须根据操作系统习惯进行平台适配。
 
+上表是规划清单。当前实现的键位契约以 `src/commands.rs` 的 `BINDINGS` 为唯一真值（10 个 Action，含各自的平台修饰符展示），且每一个已绑定动作均对应一行菜单项，由 `the_menu_bar_covers_the_whole_keyboard_contract` 守卫；本轮未新增键位（§6.2）。
+
 ### 17.3 命令面板
 
 V1 可建设轻量级 Command Palette，用于快速访问：
@@ -1164,6 +1182,7 @@ UI 测试主要验证：
 | JRX-TECH-013-ADR-011 | UI 偏好持久化 | Desktop |
 | JRX-TECH-013-ADR-012 | 主题与国际化 | 统一管理 |
 | JRX-TECH-013-ADR-013 | 渲染后端迁移 | eframe/egui → gpui `=0.2.2` |
+| JRX-TECH-013-ADR-014 | 界面骨架 | 六区块职责与 VS Code 严格对齐 |
 
 ### ADR-013：桌面渲染后端由 egui/eframe 迁移至 gpui
 
@@ -1171,6 +1190,13 @@ UI 测试主要验证：
 - **理由**：立即模式每帧重建全部 UI，空闲状态仍需轮询重绘（实测约 240 次/小时），源码浏览的逐帧 lexer 与列表重建成本随体量线性增长；gpui 的保留模式 + 脏标记使空闲渲染次数为 0，`uniform_list` 提供虚拟化，字体/DPI/剪贴板/键位由框架统一承担，且依赖是 crates.io 官方发布的 Apache-2.0 单 crate，与 `deny.toml` 的 `unknown-git = "deny"` 相容。
 - **被否选项**：`gpui-ce`（MSRV 1.95 打断 `msrv` job）；`gpui-component`/`gpui-kit`（再拉一棵大依赖树且带来第二套主题令牌）；git 依赖 `zed-industries/zed`（违反来源白名单且 API 漂移）；保留 egui 双后端逐页搬迁（用户明确否决，且本 crate 只有单屏三态，无可分阶段搬迁的边界）；自绘 `Vec<Prim>` 中间表示层（等于在保留模式上重做立即模式）。
 - **代价与边界**：文本输入控件与表格需在 crate 内自实现；渲染层不做像素级自动回归（无头 runner 无法真实渲染），改以 `body_plan()` 决策断言 + `#[gpui::test]` 冒烟 + 三平台手测清单覆盖，见 `docs/engineering/m6-crossplatform-checklist.md`。决策层不动是本次迁移的硬边界，实测只有三处必要偏差：`state.rs` 新增 `overlay_open: bool`（gpui 无可查询的 popup 注册表，「浮层持键时工作台区绑定不生效」必须成为显式状态，而不是从 widget 树推断）、`runtime.rs` 的消息发送端换成 `futures` channel（6 处类型，无逻辑改动）、`highlight.rs` 新增 `block_comment_tail()` 纯函数（把跨行状态推进与完整着色解耦，使 3 万行文件末页的单帧 lexing 从 29 999 行降到 150 行）。`view.rs` / `outline.rs` / `filedialog.rs` / `bootstrap.rs` 的 diff 为零。性能假设的实测结果与原目标不一致：单帧 UI pass P95 为基线的 74%（而非 ≤ 40%）、峰值 RSS 为基线的 98%（而非 ≤ 80%）、冷启动 1.09×（达标），成因是本应用单页上限 100 行、单帧成本由固定外壳主导；经评审本迁移的验收判据修订为绝对值 + 不回退，取数方法与决策过程见 `docs/engineering/m7-performance-baseline.md` §10。
+
+### ADR-014：功能布局与操作模式对齐 VS Code
+
+- **决策**：渲染面的六个区块按 VS Code 的职责划分严格化：标题栏只作菜单栏（文件 / 编辑 / 视图 / 转到 / 运行），活动栏只作视图切换，打开入口归位到「文件」菜单、侧栏空状态与欢迎页，状态栏只留 VS Code 标准段，运行时自诊断事实下沉到「输出」面板。本轮不做命令面板、快速打开、右键菜单、多编辑器组分屏、sash 拖拽与新增键位。
+- **理由**：本应用的使用者把源文件读出来就走了，它的肌肉记忆来自 VS Code；同一个动作在两个区块各出现一次、或把进程自诊断摆在状态栏上，都会让读者多花一次确认。菜单行与快捷键同源于 `commands::BINDINGS`，布局决策仍由 `body_plan()` / `layout_plan()` / `panel_plan()` / `status_model()` 等纯函数给出，所以测试与画面不可能两套说法。
+- **被否选项**：保留标题栏上的打开按钮与活动栏打开图标（两套入口并存，与 VS Code 相反）；把缩放 / 字体链 / 数据根留在状态栏（VS Code 的状态栏描述文档，不描述进程）；为下拉菜单引入第三方浮层 crate（与 ADR-013 的令牌单一来源相左）；把 `BottomTab::SourceMap` 画成第四个 tab（无查询支撑的空面板即虚假控件）。
+- **代价与边界**：菜单必须自绘，因此没有原生键盘菜单导航（Alt 唤起、方括号跳菜单均不可用），下拉展开时工作区键位靠 `overlay` 上下文整体静默；`layout::MENU_ITEM` 是固定槽位宽度，菜单标题文案不能再长；`section_header_row` 的折叠目标必须是工具栏的兄弟而非父元素，因为 gpui 的 `ClickEvent` 不带 `stop_propagation`。
 
 ---
 
@@ -1184,6 +1210,7 @@ UI 测试主要验证：
 - [ ] 所有业务操作通过 Application Services。
 - [ ] 具备统一 Presentation State。
 - [ ] 具备统一 View Router。
+- [ ] 六个区块的职责与 §6.1 一致：标题栏只作菜单栏，活动栏只作视图切换，状态栏只报文档级事实，运行时自诊断走「输出」通道。
 - [ ] 具备统一 Application Adapter。
 - [ ] 具备事件通信机制。
 - [ ] 长时间任务不会阻塞 UI。
