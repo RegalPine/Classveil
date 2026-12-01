@@ -3,6 +3,11 @@
 由 `bash scripts/test/coverage.sh` 生成（`cargo-llvm-cov` 一次性分模块测量，产物落
 `target/coverage/`）。本报告是 M7-WF-01 的收口证据：**§21.2 的 14 个受阈模块全部 PASS**。
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本报告的分模块百分比取自当时的仓，其中
+> `infrastructure/database`（含已删除的 `tests/database_migration.rs`）与 SQLite/磁盘 Artifact 存储
+> 相关的模块已不存在，相关行与缺口条目不再适用；`artifact.rs`、`artifact/mod.rs` 的分母也随持久
+> 代码删除而改变。数值保留作为当时快照，当前基线需重新测量。
+
 ## 1. 测量环境
 
 | 项目 | 值 |

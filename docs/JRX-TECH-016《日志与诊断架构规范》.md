@@ -9,6 +9,12 @@
 - **技术语言**：Rust
 - **适用组件**：Desktop、CLI、Application Services、Task Runtime、Pipeline Runtime、Core Engine、Infrastructure
 
+> **顶注（2026-12-01，JRX-TECH-010 ADR-012）**：日志与诊断的**模型、级别、编码、关联与展示**部
+> 分仍有效并已接线；但本文一切依赖落盘的能力均已**未接线**（实现代码已删除）：日志只输出到控制
+> 台，不写 JSON Lines 文件、不轮转、不归档、不创建日志目录；诊断只保存在会话级内存仓库，不写入
+> SQLite，进程退出即消失。CLI 与 Desktop 共用同一个 `ApplicationContext`，两者行为一致。下文相
+> 应章节与验收项已逐项标注。
+
 ---
 
 ## 1. 建设目标
@@ -32,7 +38,7 @@ Classveil 是一个执行复杂 Java 静态分析和源码恢复任务的本地�
 - AST 构建。
 - Java 源码生成。
 - 质量评估。
-- Artifact 持久化。
+- Artifact 持久化。（未接线：产物字节仅存在于会话内存，见顶注）
 
 当某个阶段发生异常时，需要能够定位：
 
@@ -187,9 +193,9 @@ flowchart TB
 | Diagnostic Service | 统一诊断管理 |
 | Error Mapping | 错误分类和映射 |
 | Correlation Context | 关联上下文管理 |
-| Log Storage | 本地日志文件管理 |
-| Diagnostic Persistence | 诊断元数据持久化 |
-| Logging Configuration | 日志级别和输出策略 |
+| Log Storage | 本地日志文件管理（未接线：日志仅控制台输出） |
+| Diagnostic Persistence | 诊断元数据持久化（未接线：诊断存于内存仓库，进程退出即消失） |
+| Logging Configuration | 日志级别和输出策略（`file_enabled` 等落盘参数已惰性化，不再读取） |
 
 ### 3.3 依赖约束
 
@@ -197,7 +203,7 @@ flowchart TB
 - Core Engine 不依赖 Desktop 或 CLI。
 - Core Engine 可以生成诊断数据。
 - Application 负责组织诊断生命周期。
-- Infrastructure 提供日志存储实现。
+- Infrastructure 提供日志存储实现。（未接线：只提供控制台 subscriber，无文件 sink）
 - Presentation 负责展示和筛选。
 - 日志实现不得成为 Engine 的业务依赖。
 
@@ -282,7 +288,7 @@ Classveil 内部统一使用结构化日志事件。
 
 建议采用 Rust `tracing` 生态构建日志采集和 Span 关联能力。
 
-日志文件采用 JSON Lines 格式。
+日志文件采用 JSON Lines 格式。（未接线：日志仅以结构化事件输出到 stderr，不落盘）
 
 ### 5.2 标准日志字段
 
@@ -735,9 +741,16 @@ Pipeline 完成时应支持诊断聚合：
 
 ## 12. 本地日志存储
 
+> 本章 §12.2–§12.5 描述的文件目录、轮转、归档与清理能力均未接线（JRX-TECH-010 ADR-012）：
+> 启动不创建任何目录，无 `LoggingGuard`、无文件 sink、无归档。保留本文内容作为重新启用时的
+> 目标基线。
+
 ### 12.1 存储原则
 
 日志和业务数据分离。
+
+下表的存储位置为目标形态；自 JRX-TECH-010 ADR-012 起，标记为 SQLite / 文件系统的行均未接线，
+实际仅存在于会话内存。
 
 | 数据 | 存储位置 |
 |---|---|
@@ -751,7 +764,7 @@ Pipeline 完成时应支持诊断聚合：
 
 ### 12.2 日志目录
 
-建议：
+建议：（未接线：不创建下列任何目录或文件）
 
 ```text
 classveil-data/
@@ -768,11 +781,11 @@ classveil-data/
 └── artifacts/
 ```
 
-实际根目录由平台存储规范确定。
+实际根目录由平台存储规范确定。目前只用于上报（`config path` / `doctor` 的 `logs` 字段），不对应磁盘对象。
 
 ### 12.3 日志轮转
 
-必须支持：
+必须支持：（未接线：无日志文件可轮转）
 
 - 按文件大小轮转。
 - 按时间轮转。
@@ -797,7 +810,7 @@ classveil-data/
 
 ### 12.5 日志清理
 
-日志清理必须：
+日志清理必须：（未接线：无日志产生，因此无需清理）
 
 - 不影响当前写入文件。
 - 不删除用户正式 Artifact。
@@ -809,9 +822,13 @@ classveil-data/
 
 ## 13. Diagnostic 持久化
 
+> 本章目标形态（SQLite 表、索引、事务边界）均未接线（JRX-TECH-010 ADR-012）：诊断只进入内存
+> 仓库，任务完成后仅在同一进程内可查，CLI 与 Desktop 退出即消失。下文 §14、§17 的展示与查询
+> 能力仍然有效，但数据源已改为内存仓库。
+
 ### 13.1 持久化目标
 
-诊断属于分析结果的一部分，需要支持：
+诊断属于分析结果的一部分，需要支持：（未接线：下表仅“Desktop 展示”与“CLI 查询”在同一会话内成立）
 
 - 任务完成后查询。
 - Desktop 展示。
@@ -822,7 +839,7 @@ classveil-data/
 
 ### 13.2 SQLite 模型
 
-建议建立：
+建议建立：（未接线：无表、无迁移、无数据库文件）
 
 `diagnostics`
 
@@ -864,7 +881,7 @@ ON diagnostics(pipeline_run_id);
 
 ### 13.4 数据一致性
 
-Diagnostic 的持久化必须遵循事务边界。
+Diagnostic 的持久化必须遵循事务边界。（未接线：无跨过持久层的提交需要协调）
 
 不得出现：
 
@@ -873,7 +890,7 @@ Diagnostic 的持久化必须遵循事务边界。
 - Diagnostic 指向不存在的 Task。
 - Diagnostic 关联错误的 Pipeline Run。
 
-对于需要跨文件系统与 SQLite 提交的结果，应遵循 JRX-TECH-012 定义的提交协调机制。
+对于需要跨文件系统与 SQLite 提交的结果，应遵循 JRX-TECH-012 定义的提交协调机制。（未接线）
 
 ---
 
@@ -1039,7 +1056,7 @@ flowchart TD
 |---|---|
 | tracing | 结构化事件与 Span |
 | tracing-subscriber | Subscriber 和 Layer 管理 |
-| tracing-appender | 文件输出与轮转 |
+| tracing-appender | 文件输出与轮转（已移除：不在依赖树中，见 JRX-TECH-010 ADR-012） |
 | thiserror | 错误类型定义 |
 | serde | 结构化数据序列化 |
 
@@ -1104,8 +1121,8 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 - CLI JSON 输出。
 - CLI JSONL 输出。
 - stdout/stderr 隔离。
-- 日志轮转。
-- 诊断持久化。
+- 日志轮转。（未接线：对应实现已删除）
+- 诊断持久化。（未接线：改为内存仓库内的会话级汇总与查询）
 - Task 与 Diagnostic 关联。
 - Pipeline Stage 诊断聚合。
 - Artifact 与 Diagnostic 关联。
@@ -1114,8 +1131,8 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 
 至少模拟：
 
-- 日志目录不可写。
-- SQLite 写入失败。
+- 日志目录不可写。（不适用：无目录创建）
+- SQLite 写入失败。（不适用：无数据库）
 - 磁盘空间不足。
 - 日志缓冲区满。
 - Pipeline Stage 异常。
@@ -1127,7 +1144,7 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 
 日志系统故障不能导致核心分析结果损坏。
 
-诊断持久化失败必须被明确处理，不能静默丢失。
+诊断持久化失败必须被明确处理，不能静默丢失。（未接线：无持久化失败可处理；内存仓库写入失败仍必须显式上报）
 
 ---
 
@@ -1137,10 +1154,10 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 - [ ] 建立统一 Diagnostic 模型。
 - [ ] 建立统一 Error Mapping。
 - [ ] 建立关联上下文。
-- [ ] 日志采用结构化格式。
-- [ ] 支持 JSON Lines 日志存储。
-- [ ] 支持日志轮转和保留策略。
-- [ ] 支持 Diagnostic SQLite 持久化。
+- [ ] 日志采用结构化格式（已接线：输出到控制台，不落盘）。
+- [ ] ~~支持 JSON Lines 日志存储~~（撤销：JRX-TECH-010 ADR-012，日志不落盘）。
+- [ ] ~~支持日志轮转和保留策略~~（撤销：JRX-TECH-010 ADR-012）。
+- [ ] ~~支持 Diagnostic SQLite 持久化~~（撤销：JRX-TECH-010 ADR-012，诊断存于内存仓库）。
 - [ ] 支持 Pipeline Stage 级诊断。
 - [ ] 支持 Task 和 Artifact 关联。
 - [ ] CLI 保持 stdout/stderr 隔离。
@@ -1160,14 +1177,15 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 |---|---|---|
 | JRX-TECH-016-ADR-001 | 日志技术 | Rust tracing 生态 |
 | JRX-TECH-016-ADR-002 | 日志格式 | Structured JSON |
-| JRX-TECH-016-ADR-003 | 日志存储 | 本地文件系统 |
-| JRX-TECH-016-ADR-004 | 诊断存储 | SQLite Metadata |
+| JRX-TECH-016-ADR-003 | 日志存储 | ~~本地文件系统~~ 改判：仅控制台输出，不落盘（JRX-TECH-010 ADR-012） |
+| JRX-TECH-016-ADR-004 | 诊断存储 | ~~SQLite Metadata~~ 改判：会话级内存仓库（JRX-TECH-010 ADR-012） |
 | JRX-TECH-016-ADR-005 | 日志级别 | ERROR/WARN/INFO/DEBUG/TRACE |
 | JRX-TECH-016-ADR-006 | 诊断编码 | JRX Domain Code |
 | JRX-TECH-016-ADR-007 | 关联机制 | Correlation Context + tracing Span |
 | JRX-TECH-016-ADR-008 | CLI 输出 | stdout 数据、stderr 日志 |
 | JRX-TECH-016-ADR-009 | 运行模式 | Local-first |
 | JRX-TECH-016-ADR-010 | 远程采集 | V1 不支持 |
+| JRX-TECH-016-ADR-011 | 日志与诊断落盘 | 撤销 ADR-003 / ADR-004：日志仅控制台、诊断仅内存（改判顶据为 JRX-TECH-010 ADR-012） |
 
 ---
 
@@ -1184,7 +1202,7 @@ CLI 和 Desktop 可以使用不同的输出 Layer，但共享统一日志事件�
 | JRX-TECH-008 | Pipeline 执行事件 |
 | JRX-TECH-009 | 资源和取消诊断 |
 | JRX-TECH-010 | Cache 相关诊断 |
-| JRX-TECH-011 | SQLite 持久化 |
+| JRX-TECH-011 | SQLite 持久化（未接线：实现已删除） |
 | JRX-TECH-012 | Artifact 提交与诊断关联 |
 | JRX-TECH-013 | Desktop 诊断展示 |
 | JRX-TECH-014 | CLI 输出与退出码 |
@@ -1202,7 +1220,7 @@ Classveil 建立统一的本地可观测性体系。
 - Diagnostic：描述分析过程中的问题和限制。
 - Error：描述操作失败。
 - Correlation：关联不同层次的运行事件。
-- Persistence：保存可追溯诊断。
+- Persistence：保存可追溯诊断。（未接线：持久层已删除，诊断仅在同一会话内可追溯）
 - Presentation：向用户和 Agent 提供可理解的信息。
 
 本规范强调三个重要原则：

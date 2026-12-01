@@ -4,7 +4,7 @@
 - **规范名称**：Artifact Storage Architecture Specification
 - **所属系列**：JRX-TECH
 - **版本**：1.0
-- **状态**：设计基线
+- **状态**：部分接线（生命周期/发布模型仍生效）；**存储层未接线**，见 JRX-TECH-010 ADR-012
 - **适用产品**：Classveil / Classveil Desktop / classveil CLI
 - **技术基线**：Rust + SQLite + Local Filesystem
 - **前置规范**：
@@ -12,6 +12,12 @@
   - JRX-TECH-011《SQLite 数据架构规范》
 - **后续规范**：
   - JRX-TECH-013《Desktop Architecture》
+
+> **顶注（2026-12-01，JRX-TECH-010 ADR-012）**：产物元数据行与对象文件的持久化实现已删除。
+> 当前：产物字节住在 `MemoryArtifactStorage` （进程内存），无 staging/objects 目录、无原子
+> rename、无 `CV-INF-ART-*` 错误码；发布/引用校验/生命周期转换仍是可执行代码（内存适配器），
+> 但一行产物的寿命等于进程寿命。用户仍可把源码**手动导出**到自己选定的目录，那是唯一会写
+> 磁盘的路径，由用户显式发起。本文的对象存储与库表章节保留为待启用时的设计基线。
 
 ---
 

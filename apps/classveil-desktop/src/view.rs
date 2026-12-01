@@ -6,7 +6,7 @@
 //! and every service call are unit- and integration-testable without a display
 //! (§13.1 "Presenter Test", DT-020 CLI/Desktop consistency).
 //!
-//! The desktop never opens SQLite, never computes an Artifact's physical path
+//! The desktop never opens a database, never computes an Artifact's physical path
 //! and never re-implements a business rule: it reads DTOs the Application
 //! Services already produce (§2.3, §13.3).
 
@@ -666,7 +666,7 @@ pub fn class_stem(name: &str) -> String {
 }
 
 /// `class_parsing` → `Class Parsing`. Used for the diagnostic category, whose
-/// persisted label is a snake-case identifier (§5.9).
+/// stored label is a snake-case identifier (§5.9).
 #[must_use]
 pub fn pretty_label(raw: &str) -> String {
     raw.split(['_', ' '])
@@ -1191,9 +1191,10 @@ fn read_artifact_source(
 /// `entry-7` fallback for an unreadable class) states that it has none, so it
 /// belongs at the tree's root rather than under a folder no one reported (§9.3).
 ///
-/// It exists because the persisted `package_name` column was written as `NULL` for
-/// every class result until the pipeline carried the field, so a view built from an
-/// older database would otherwise list every file flat.
+/// It exists because a class result may carry no `package_name` at all — the pipeline
+/// leaves it unset for a default-package class and for the synthetic name it invents for
+/// an unreadable entry — so deriving it from the binary name is what keeps the explorer
+/// from listing every file flat.
 #[must_use]
 pub fn package_of_binary_name(binary: &str) -> Option<String> {
     // The last separator is what delimits the type's own name, and a `$` introduces
@@ -1592,10 +1593,10 @@ mod tests {
 
     #[test]
     fn a_class_result_without_a_package_still_reports_one() {
-        // The database this workbench reads was persisted while the pipeline wrote
-        // `package_name: NULL` for every class, so the projection is the only thing
-        // standing between the explorer and 233 files listed flat. The fixture above
-        // carries `class_id: "com.example.Foo"` with no package — exactly that shape.
+        // A class result can reach the view with `package_name` unset — the fixture
+        // above carries `class_id: "com.example.Foo"` with no package — and the
+        // projection is then the only thing standing between the explorer and every
+        // file listed flat.
         let dto = class(classveil_application::result::ClassResultStatus::Partial, 1);
         let view = summarize_result(&dto);
         assert_eq!(view.classes[0].package.as_deref(), Some("com.example"));

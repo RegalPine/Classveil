@@ -1,5 +1,9 @@
 # JRX-M5-WF-103：Input Management 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案的输入持久化模型（§11、INPUT-018、“重启后可查询”）
+> 已改判：Input Repository 为内存适配器，输入元数据只活在本会话，不落 SQLite；CLI 侧也不再
+> 需要先注册输入，一次命令直接携带路径。扫描、哈希、分类与校验规则不变。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-103

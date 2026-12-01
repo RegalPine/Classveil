@@ -1,5 +1,10 @@
 # JRX-M5-WF-101：Application Bootstrap 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案的持久化部分已改判：`build()` 不再创建数据
+> 目录、不再打开 SQLite、不再初始化磁盘 Artifact Storage、日志仅控制台；`BootstrapError` 的
+> `Database`/`ArtifactStorage`/`Recovery` 三变体已撤销，`ApplicationContext` 不再持有 database /
+> artifacts 字段。其余装配顺序（config → logging → runtime → services）与错误契约仍有效。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-101

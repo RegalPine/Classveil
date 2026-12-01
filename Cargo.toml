@@ -32,16 +32,17 @@ classveil-platform = { path = "crates/classveil-platform", version = "1.0.0-rc.1
 # Error handling (WF-005).
 thiserror = "2"
 
-# Logging and diagnostics (WF-006).
+# Logging and diagnostics (WF-006). Console output only: no file appender, since
+# a log file is a directory plus a residue and no run leaves either.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-tracing-appender = "0.2"
 
 # Platform directories (WF-008).
 directories = "6"
 
-# Persistence and configuration (WF-101 / M5).
-rusqlite = { version = "0.41", features = ["bundled"] }
+# Configuration (WF-101 / M5). There is no persistence dependency: the SQLite
+# driver this section used to declare was removed together with the persistence
+# layer, because nothing is written to disk any more.
 toml = "0.8"
 
 # Input management (WF-103 / M5): ZIP/JAR container reading and content hashing.

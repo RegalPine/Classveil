@@ -1,16 +1,18 @@
-//! Task domain model and state machine (JRX-M5-WF-105 §3, §4, §5, §13, §15,
-//! §16, §17).
+//! Task domain model and state machine (JRX-M5-WF-105 §3, §4, §5, §13, §16).
 //!
 //! This module is the *domain* half of task management: the task type, the
-//! legal status transitions, the configuration snapshot, retry policy, progress
-//! phases, history events and crash-recovery decisions. It is pure and
-//! dependency-free (time is the application [`Timestamp`], not chrono), so the
-//! rules are unit-testable in isolation and shared by CLI and Desktop (§2.1).
+//! legal status transitions, the configuration snapshot, retry policy and
+//! progress phases. It is pure and dependency-free (time is the application
+//! [`Timestamp`], not chrono), so the rules are unit-testable in isolation and
+//! shared by CLI and Desktop (§2.1).
 //!
-//! Persistence (SQLite `tasks`/`task_events`/`task_dispatches`), scheduling,
-//! dispatch and the cancellation registry live in Infrastructure; they consult
-//! these rules but never redefine them (§4.4: transitions go through one domain
-//! method, services may not overwrite status arbitrarily).
+//! The history-event vocabulary (§17) and the crash-recovery decision table
+//! (§15) went with the store they served: a task lives in this process's memory,
+//! so there is no append-only history to write and no non-terminal row to
+//! reconcile at startup. Scheduling, dispatch and the cancellation registry live
+//! elsewhere; they consult these rules but never redefine them (§4.4:
+//! transitions go through one domain method, services may not overwrite status
+//! arbitrarily).
 
 use std::time::Duration;
 
@@ -48,7 +50,7 @@ pub enum TaskPriority {
 /// Whether an error may be retried (§16.2, §16.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskErrorClass {
-    /// Transient (filesystem, SQLite lock, runtime unavailable, publish race).
+    /// Transient (filesystem, runtime unavailable, publish race).
     Retryable,
     /// Permanent (invalid input, unsupported, engine hard error, user cancel).
     Permanent,
@@ -307,124 +309,6 @@ pub struct TaskProgressEvent {
     pub occurred_at: Timestamp,
 }
 
-// ---------------------------------------------------------------------------
-// History events (§17)
-// ---------------------------------------------------------------------------
-
-/// Lifecycle event kinds (§17.3); append-only (§17.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TaskEventType {
-    /// Task created.
-    TaskCreated,
-    /// Task queued.
-    TaskQueued,
-    /// Task dispatching.
-    TaskDispatching,
-    /// Task started running.
-    TaskStarted,
-    /// Progress updated.
-    TaskProgressUpdated,
-    /// Cancellation requested.
-    TaskCancellationRequested,
-    /// Task cancelled.
-    TaskCancelled,
-    /// Task completed.
-    TaskCompleted,
-    /// Task failed.
-    TaskFailed,
-    /// Task partially completed.
-    TaskPartial,
-    /// Task hit a resource limit.
-    TaskResourceLimited,
-    /// Task was interrupted by a crash/restart.
-    TaskInterrupted,
-    /// A retry was scheduled.
-    TaskRetryScheduled,
-    /// Task recovered after restart.
-    TaskRecovered,
-}
-
-/// One append-only history event (§17.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskEvent {
-    /// Task the event belongs to.
-    pub task_id: TaskId,
-    /// Monotonic per-task sequence (§17.4).
-    pub sequence: u64,
-    /// Event kind.
-    pub event_type: TaskEventType,
-    /// When it occurred.
-    pub occurred_at: Timestamp,
-}
-
-// ---------------------------------------------------------------------------
-// Recovery (§15)
-// ---------------------------------------------------------------------------
-
-/// Why a non-terminal task was found at startup (§15.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InterruptionReason {
-    /// The process restarted.
-    ProcessRestart,
-    /// The runtime failed.
-    RuntimeFailure,
-    /// The OS/app shut down unexpectedly.
-    UnexpectedShutdown,
-    /// Cause could not be determined.
-    Unknown,
-}
-
-/// What startup recovery does with a non-terminal task (§15.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RecoveryAction {
-    /// Rebuild the queue entry (Queued).
-    RebuildQueue,
-    /// Reconcile the dispatch record (Dispatching).
-    ReconcileDispatch,
-    /// Mark the task interrupted (Running).
-    MarkInterrupted,
-    /// Complete a pending cancellation (Cancelling).
-    CompleteCancellation,
-    /// No recovery needed (terminal or Created).
-    None,
-}
-
-/// Maps a persisted status onto its startup recovery action (§15.2). A Running
-/// task is never resumed as Completed; it is marked interrupted (§15.3).
-pub fn recovery_action_for(status: TaskStatus) -> RecoveryAction {
-    match status {
-        TaskStatus::Queued => RecoveryAction::RebuildQueue,
-        TaskStatus::Dispatching => RecoveryAction::ReconcileDispatch,
-        TaskStatus::Running => RecoveryAction::MarkInterrupted,
-        TaskStatus::Cancelling => RecoveryAction::CompleteCancellation,
-        TaskStatus::Created => RecoveryAction::RebuildQueue,
-        TaskStatus::Completed
-        | TaskStatus::CompletedWithWarnings
-        | TaskStatus::Partial
-        | TaskStatus::Failed
-        | TaskStatus::Cancelled
-        | TaskStatus::ResourceLimited => RecoveryAction::None,
-    }
-}
-
-/// Maps a task status onto the lifecycle event that records it (§17.1, §17.3).
-/// Persistence writes this event in the same database transaction as the status
-/// change (§17.4), so a status transition and its history event never diverge.
-pub fn event_type_for_status(status: TaskStatus) -> TaskEventType {
-    match status {
-        TaskStatus::Created => TaskEventType::TaskCreated,
-        TaskStatus::Queued => TaskEventType::TaskQueued,
-        TaskStatus::Dispatching => TaskEventType::TaskDispatching,
-        TaskStatus::Running => TaskEventType::TaskStarted,
-        TaskStatus::Cancelling => TaskEventType::TaskCancellationRequested,
-        TaskStatus::Completed | TaskStatus::CompletedWithWarnings => TaskEventType::TaskCompleted,
-        TaskStatus::Partial => TaskEventType::TaskPartial,
-        TaskStatus::Failed => TaskEventType::TaskFailed,
-        TaskStatus::Cancelled => TaskEventType::TaskCancelled,
-        TaskStatus::ResourceLimited => TaskEventType::TaskResourceLimited,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,30 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn recovery_action_never_resumes_running_as_completed() {
-        assert_eq!(
-            recovery_action_for(TaskStatus::Running),
-            RecoveryAction::MarkInterrupted
-        );
-        assert_eq!(
-            recovery_action_for(TaskStatus::Queued),
-            RecoveryAction::RebuildQueue
-        );
-        assert_eq!(
-            recovery_action_for(TaskStatus::Dispatching),
-            RecoveryAction::ReconcileDispatch
-        );
-        assert_eq!(
-            recovery_action_for(TaskStatus::Cancelling),
-            RecoveryAction::CompleteCancellation
-        );
-        assert_eq!(
-            recovery_action_for(TaskStatus::Completed),
-            RecoveryAction::None
-        );
-    }
-
-    #[test]
     fn priority_orders_high_before_low() {
         // Ord derives High > Normal > Low for descending scheduling use.
         assert!(TaskPriority::High > TaskPriority::Normal);
@@ -582,21 +442,5 @@ mod tests {
         assert_eq!(config.execution_policy.priority, TaskPriority::Normal);
         assert_eq!(config.execution_policy.retry_policy.max_attempts, 3);
         assert!(config.options.generate_source);
-    }
-
-    #[test]
-    fn status_maps_to_lifecycle_event() {
-        assert_eq!(
-            event_type_for_status(TaskStatus::Running),
-            TaskEventType::TaskStarted
-        );
-        assert_eq!(
-            event_type_for_status(TaskStatus::Cancelled),
-            TaskEventType::TaskCancelled
-        );
-        assert_eq!(
-            event_type_for_status(TaskStatus::CompletedWithWarnings),
-            TaskEventType::TaskCompleted
-        );
     }
 }

@@ -1176,10 +1176,10 @@ mod tests {
     }
 
     #[test]
-    fn the_package_a_class_carries_is_persisted_with_the_class() {
-        // The desktop's package tree groups on this column. Until the pipeline carried
-        // the field the mapper wrote `None` for every class — 176 of 176 rows in a real
-        // database — so nothing downstream could group a class by package at all.
+    fn the_package_a_class_carries_is_recorded_with_the_class() {
+        // The desktop's package tree groups on this field. The mapper used to write
+        // `None` for every class — 176 of 176 class results in a real run — so nothing
+        // downstream could group a class by package at all.
         let mapper = DefaultResultMapper::new();
         let mut reported = class(
             "com.demo.Alpha",
@@ -1226,10 +1226,9 @@ mod tests {
     #[test]
     fn two_tasks_naming_the_same_class_do_not_claim_one_class_result_id() {
         // Both ids used to be content-derived, so a second run over the same jar
-        // inserted a primary key a first run already owned and SQLite aborted the
-        // whole publication transaction. In a real database that is how 56 of 61
-        // tasks ended up with artifacts and no result rows: only the first run of
-        // any input could keep a result at all.
+        // produced a primary key the first run already owned and the whole
+        // publication was rejected as a conflict: only the first run of any input
+        // could keep a result at all.
         let mapper = DefaultResultMapper::new();
         let classes = || {
             vec![class(

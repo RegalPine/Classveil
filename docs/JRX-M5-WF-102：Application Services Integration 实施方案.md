@@ -1,5 +1,10 @@
 # JRX-M5-WF-102：Application Services Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：八大 Application Services 的仓库端口已全部改接
+> `classveil-application` 内的内存适配器（`Memory*`），不再存在 SQLite / 文件实现；端口划分、
+> 服务职责与 `ServiceDependencies` 装配契约不变。因此本方案中“服务写入共享存储 / 重启后仍可查”
+> 的描述不再成立。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-102

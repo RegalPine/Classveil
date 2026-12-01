@@ -1,5 +1,10 @@
 # JRX-TECH-003 Crate 边界与依赖治理规范
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本文的 crate 边界与依赖方向约束全部仍有效，但
+> Persistence 类已无成员：`rusqlite` / `libsqlite3-sys` / `tracing-appender` 已退出锁文件，
+> Infrastructure 不实现 SQLite 与文件日志适配，仅保留内存仓库装配与控制台日志。下文
+> “SQLite …” 能力描述均指目标形态，均未接线。
+
 | 文档属性 | 内容 |
 |---|---|
 | 文档编号 | JRX-TECH-003 |
@@ -111,7 +116,7 @@ V1 不预设更多核心 Crate。
 | classveil-domain | 项目、任务、产物、分析配置等领域概念 |
 | classveil-engine | Class 解析、字节码、IR、分析、源码恢复 |
 | classveil-application | 用例、应用服务、任务协调 |
-| classveil-infrastructure | SQLite、Artifact、Cache、日志等适配实现 |
+| classveil-infrastructure | SQLite、Artifact、Cache、日志等适配实现（自 JRX-TECH-010 ADR-012 起：SQLite 与文件日志实现已删除，仅保留控制台日志与内存仓库装配） |
 | classveil-platform | 操作系统和本地环境适配 |
 | classveil-cli | 命令行交互和输出 |
 | classveil-desktop | 桌面交互和展示 |
@@ -643,7 +648,7 @@ pub use api::{
 | Core Utility | serde、thiserror | 控制版本和使用范围 |
 | GUI | gpui、futures | 限定 Desktop |
 | CLI | clap | 限定 CLI |
-| Persistence | rusqlite | 限定 Infrastructure |
+| Persistence | ~~rusqlite~~（已移除） | 限定 Infrastructure；当前无成员，重新引入需先满足 JRX-TECH-010 ADR-012 的重新启用路径 |
 | Diagnostics | tracing | 统一日志接口 |
 | Async Runtime | Tokio | 限定实际需要的执行边界 |
 | Platform | 平台 API 封装 | 限定 Platform |

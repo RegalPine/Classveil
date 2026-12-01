@@ -1,5 +1,10 @@
 # JRX-M5-WF-111：Agent Skill Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：“Skill 不管理 SQLite / 不访问 Artifact Storage 内部
+> 目录”的约束不变，但理由已变：这些存储层本身已不存在。本文的 Artifact 命令行（`classveil
+> artifact`）与“诊断/结果的跨会话读取流程”已失效；当前 Skill 文档以一次性信封为唯一证据源，
+> `doctor` 上报 `store: "memory"`/`persistent: false`。
+
 | 文档属性 | 内容 |
 |---|---|
 | 文档编号 | JRX-M5-WF-111 |

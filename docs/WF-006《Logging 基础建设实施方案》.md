@@ -1,5 +1,10 @@
 # WF-006《Logging 基础建设实施方案》
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案的文件部分已删除：`tracing-appender` 不在依赖树
+> 中，无 File Appender、无轮转与归档、无日志目录创建，`init_logging` 不再返回 `LoggingGuard`；
+> 日志只输出到控制台（stderr）。“日志保存在应用数据目录”、§9.2 轮转策略与相应验收项均已
+> 未接线；级别过滤、Span 关联、stderr/stdout 隔离仍有效（当前基线见 `docs/engineering/logging.md`）。
+
 | 属性 | 内容 |
 |---|---|
 | 产品 | Classveil |

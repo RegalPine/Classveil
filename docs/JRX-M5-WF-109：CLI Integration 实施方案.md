@@ -1,5 +1,11 @@
 # JRX-M5-WF-109：CLI Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案的命令树与启动时序已部分失效：初始化步骤中的
+> “Initialize SQLite / Artifact Storage / 数据目录”已删除（启动不留磁盘痕迹），`artifact` / `task` /
+> `result` 等命令族也已不存在；`doctor` 不再上报 `schema_version`，改为 `store: "memory"` 与
+> `persistent: false`，`config path` 只报 `data_root`/`config_dir`/`logs`。退出码、输出信封、
+> stdout/stderr 隔离与一次性命令语义不变（当前契约见 `docs/engineering/contracts/cli-contract-v1.md`）。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-109

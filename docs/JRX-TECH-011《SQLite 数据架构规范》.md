@@ -4,13 +4,20 @@
 - **规范名称**：SQLite Data Architecture Specification
 - **所属系列**：JRX-TECH
 - **版本**：1.0
-- **状态**：设计基线
+- **状态**：未接线的设计基线（实现已删除，见 JRX-TECH-010 ADR-012）
 - **适用产品**：Classveil / Classveil Desktop / classveil CLI
 - **技术基线**：Rust + SQLite
 - **前置规范**：
   - JRX-TECH-010《缓存与持久化架构规范》
 - **后续规范**：
   - JRX-TECH-012《Artifact Storage Architecture》
+
+> **顶注（2026-12-01，JRX-TECH-010 ADR-012）**：本文描述的数据库、表结构与迁移在
+> 当前代码中**不存在**：`classveil-infrastructure` 的 `database/`、`project.rs`、`task/`、
+> `result/`、`diagnostics.rs`、`artifact/` 已删除，`rusqlite`（含 `libsqlite3-sys`/`hashlink`）
+> 已退出 `Cargo.lock`，`CV-INF-DB-*` 与 `Sqlite*Error` 系列错误码已撤销（保留登记，不再分配）。
+> 运行时不打开也不创建任何 `.sqlite` 文件。本文保留作为日后启用时的完整设计基线；启用前
+> 不得以本文描述的行为对外许诺能力。
 
 ---
 

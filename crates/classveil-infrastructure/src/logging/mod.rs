@@ -4,10 +4,13 @@
 //! boundaries (CLI/Desktop main) through [`init_logging`]. Business crates
 //! use the `tracing` API only and never configure output targets.
 //!
+//! Console only. There is no file sink: a rotating log file meant creating a
+//! logs directory and leaving a run's trace on disk, which the composition
+//! root no longer does. `config.logging.file_enabled` is parsed for
+//! compatibility and ignored (JRX-TECH-016 §3).
+//!
 //! Privacy rules (see `docs/engineering/logging.md`): never log source
 //! code, class file bytes, credentials, tokens or full environment dumps.
-
-use std::path::PathBuf;
 
 use thiserror::Error;
 use tracing_subscriber::layer::SubscriberExt;
@@ -22,11 +25,6 @@ pub struct LoggingConfig {
     /// Write human-readable logs to stderr (stdout stays reserved for
     /// machine-readable results).
     pub console_enabled: bool,
-    /// Write daily-rotating log files; requires `directory`.
-    pub file_enabled: bool,
-    /// Log directory; resolved via Platform directories at the composition
-    /// root. Required when `file_enabled` is true.
-    pub directory: Option<PathBuf>,
 }
 
 impl Default for LoggingConfig {
@@ -34,8 +32,6 @@ impl Default for LoggingConfig {
         Self {
             level: "info".into(),
             console_enabled: true,
-            file_enabled: false,
-            directory: None,
         }
     }
 }
@@ -54,10 +50,6 @@ pub enum LoggingInitError {
     /// A global subscriber was already initialized in this process.
     #[error("Logging is already initialized")]
     AlreadyInitialized,
-
-    /// File output was requested without a directory.
-    #[error("File logging requires a log directory")]
-    DirectoryMissing,
 }
 
 impl LoggingInitError {
@@ -66,29 +58,21 @@ impl LoggingInitError {
         match self {
             Self::InvalidFilter { .. } => "CV-INF-LOG-001",
             Self::AlreadyInitialized => "CV-INF-LOG-002",
-            Self::DirectoryMissing => "CV-INF-LOG-003",
         }
     }
 }
 
-/// Keeps the non-blocking file writer alive. Drop flushes pending logs.
-#[derive(Debug)]
-#[must_use = "dropping the guard immediately flushes and stops file logging"]
-pub struct LoggingGuard {
-    _file_worker: Option<tracing_appender::non_blocking::WorkerGuard>,
-}
-
 /// Initialize the global tracing subscriber.
 ///
-/// Called exactly once from the application entry point. When the log
-/// directory cannot be prepared, file output degrades to a short stderr
-/// diagnostic instead of failing the application (WF-006 section 9.3).
-pub fn init_logging(config: &LoggingConfig) -> Result<LoggingGuard, LoggingInitError> {
+/// Called exactly once from the application entry point. Nothing is returned
+/// to keep alive: the console writer emits straight to stderr, so there is no
+/// buffered worker whose flush depends on a guard's lifetime.
+pub fn init_logging(config: &LoggingConfig) -> Result<(), LoggingInitError> {
     let filter = EnvFilter::try_new(&config.level)
         .map_err(|source| LoggingInitError::InvalidFilter { source })?;
 
-    // Boxed layers erase the concrete writer type so optional console and
-    // file outputs compose uniformly over the registry subscriber.
+    // Boxed layers erase the concrete writer type so the optional console
+    // output composes over the registry subscriber.
     let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
 
     if config.console_enabled {
@@ -100,57 +84,13 @@ pub fn init_logging(config: &LoggingConfig) -> Result<LoggingGuard, LoggingInitE
         );
     }
 
-    let mut file_worker = None;
-    if config.file_enabled {
-        let directory = config
-            .directory
-            .as_ref()
-            .ok_or(LoggingInitError::DirectoryMissing)?;
-        match prepare_file_layer(directory) {
-            Ok((layer, guard)) => {
-                file_worker = Some(guard);
-                layers.push(layer);
-            }
-            Err(reason) => {
-                // Degradation: never terminate the application because the
-                // log directory is unavailable; report once on stderr.
-                eprintln!("classveil: file logging disabled ({reason}); continuing with console");
-            }
-        }
-    }
-
     // Layers are boxed over `Registry`, so they must be applied directly
     // to the registry; the generic filter layer is stacked afterwards.
     tracing_subscriber::registry()
         .with(layers)
         .with(filter)
         .try_init()
-        .map_err(|_| LoggingInitError::AlreadyInitialized)?;
-
-    Ok(LoggingGuard {
-        _file_worker: file_worker,
-    })
-}
-
-fn prepare_file_layer(
-    directory: &std::path::Path,
-) -> Result<
-    (
-        Box<dyn Layer<Registry> + Send + Sync>,
-        tracing_appender::non_blocking::WorkerGuard,
-    ),
-    String,
-> {
-    std::fs::create_dir_all(directory)
-        .map_err(|error| format!("directory not writable: {error}"))?;
-    let appender = tracing_appender::rolling::daily(directory, "classveil.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let layer = fmt::layer()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_target(true)
-        .boxed();
-    Ok((layer, guard))
+        .map_err(|_| LoggingInitError::AlreadyInitialized)
 }
 
 #[cfg(test)]
@@ -162,8 +102,6 @@ mod tests {
         let config = LoggingConfig::default();
         assert_eq!(config.level, "info");
         assert!(config.console_enabled);
-        assert!(!config.file_enabled);
-        assert!(config.directory.is_none());
     }
 
     #[test]
@@ -180,70 +118,20 @@ mod tests {
         assert!(std::error::Error::source(&error).is_some());
     }
 
-    #[test]
-    fn file_logging_requires_directory() {
-        let config = LoggingConfig {
-            file_enabled: true,
-            directory: None,
-            ..LoggingConfig::default()
-        };
-        let error = init_logging(&config).expect_err("directory must be required");
-        assert!(matches!(error, LoggingInitError::DirectoryMissing));
-        assert_eq!(error.code(), "CV-INF-LOG-003");
-    }
-
     // The global subscriber can only be initialized once per process, so
-    // successful init, duplicate init and file output are verified in a
-    // single ordered test.
+    // successful init and duplicate init are verified in a single ordered
+    // test.
     #[test]
-    fn init_once_write_file_and_reject_duplicate() {
-        let temp = tempfile::tempdir().expect("temp dir");
+    fn init_is_once_per_process_and_writes_nothing_to_disk() {
         let config = LoggingConfig {
             level: "info".into(),
             console_enabled: false,
-            file_enabled: true,
-            directory: Some(temp.path().to_path_buf()),
         };
-        let guard = init_logging(&config).expect("first init must succeed");
-
-        tracing::info!(
-            task_id = "task-test-001",
-            error_code = "CV-ENG-PAR-001",
-            stage = "bytecode_parsing",
-            "class analysis started"
-        );
+        init_logging(&config).expect("first init must succeed");
 
         let duplicate =
             init_logging(&LoggingConfig::default()).expect_err("second init must be rejected");
         assert!(matches!(duplicate, LoggingInitError::AlreadyInitialized));
         assert_eq!(duplicate.code(), "CV-INF-LOG-002");
-
-        // Flush the non-blocking writer, then verify structured fields.
-        drop(guard);
-        let entries: Vec<_> = std::fs::read_dir(temp.path())
-            .expect("log dir readable")
-            .filter_map(Result::ok)
-            .collect();
-        assert!(!entries.is_empty(), "a rolling log file must exist");
-        let mut content = String::new();
-        for entry in entries {
-            content.push_str(&std::fs::read_to_string(entry.path()).expect("log readable"));
-        }
-        assert!(content.contains("task-test-001"));
-        assert!(content.contains("CV-ENG-PAR-001"));
-        assert!(content.contains("bytecode_parsing"));
-        assert!(content.contains("class analysis started"));
-    }
-
-    #[test]
-    fn unwritable_directory_degrades_without_failing() {
-        // Runs after the ordered init test only if the subscriber is not
-        // yet set; degradation happens before try_init, so the check is
-        // independent of global state.
-        let temp = tempfile::tempdir().expect("temp dir");
-        let blocker = temp.path().join("blocker");
-        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
-        let result = prepare_file_layer(&blocker);
-        assert!(result.is_err(), "a regular file is not a log directory");
     }
 }

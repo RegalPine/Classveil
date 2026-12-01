@@ -99,7 +99,8 @@ pub enum Action {
     Refresh,
     /// Request cancellation of the running task.
     CancelTask,
-    /// Copy the active page's path field to the clipboard (`⌘C` / Ctrl+C).
+    /// Copies what the reader has selected: the source pane's selection when there
+    /// is one, otherwise the active page's path field (`⌘C` / Ctrl+C).
     CopyPath,
     /// Paste the clipboard into the active page's path field (`⌘V` / Ctrl+V).
     PastePath,

@@ -19,6 +19,12 @@
   - JRX-TECH-011《SQLite 数据架构规范》
   - JRX-TECH-012《分析产物存储架构规范》
 
+> **顶注（2026-12-01，JRX-TECH-010 ADR-012）**：本文的界面/交互/渲染基线仍有效，但其中一切
+> 假定桌面端持有或读写持久化状态的内容（启动流程中的目录/数据库/迁移/Artifact Storage 初始化、
+> 关闭时的数据库释放、“允许持久化”的工作区状态）均已**未接线**：桌面使用与 CLI 同一个
+> `ApplicationContext`，其仓库全为内存适配器，启动不创建任何目录或文件，关闭无东西可刷新。
+> 冷启动不读回上一轮的任务、结果或产物：历史任务不展示。下文相应章节已逐项标注。
+
 ---
 
 ## 1. 建设目标
@@ -313,25 +319,25 @@ View 通过 Application Adapter 使用 Application Services。
 flowchart TD
     A["Process Start"] --> B["Load Configuration"]
     B --> C["Initialize Logging"]
-    C --> D["Initialize Data Directory"]
-    D --> E["Initialize SQLite"]
-    E --> F["Run Migrations"]
-    F --> G["Initialize Artifact Storage"]
-    G --> H["Initialize Application Services"]
+    C --> D["Resolve Application Paths"]
+    D --> H["Initialize Application Services"]
     H --> I["Build Dependency Container"]
     I --> J["Initialize gpui Application"]
     J --> K["Render Main Window"]
 ```
+
+已随 ADR-012 从启动流程中移除的步骤：创建数据目录、打开 SQLite、执行迁移、初始化产物文件库。
+路径仅被推导用于上报（`data_root`/`config_dir`/`logs`），不存在对应的磁盘对象。
 
 ### 5.2 Bootstrap 职责
 
 Bootstrap 负责：
 
 - 读取配置。
-- 初始化日志。
-- 初始化数据目录。
-- 初始化数据库。
-- 初始化 Artifact Storage。
+- 初始化日志（仅控制台）。
+- 初始化数据目录。（未接线：不创建目录，仅推导上报路径）
+- 初始化数据库。（未接线：无数据库）
+- 初始化 Artifact Storage。（未接线：产物字节在内存适配器中）
 - 初始化 Application Services。
 - 创建依赖容器。
 - 创建 Desktop App。
@@ -358,9 +364,9 @@ stateDiagram-v2
 3. 根据用户选择取消或等待任务。
 4. 发出协作式取消请求。
 5. 等待有限时间的资源释放。
-6. 保存允许持久化的 UI 状态。
+6. 保存允许持久化的 UI 状态。（未接线：当前无任何 UI 状态写盘）
 7. 关闭后台任务接收通道。
-8. 关闭数据库和存储服务。
+8. 关闭数据库和存储服务。（未接线：无库句柄可关，内存仓库随 `Arc` 释放）
 9. 释放 gpui 资源（`Application::on_window_closed` 中窗口清空后显式 `quit`；0.2.2 关闭最后一个窗口不保证进程退出）。
 
 不得在窗口关闭回调中无限等待任务完成。
@@ -437,7 +443,7 @@ V1 采用以下工作区：
 
 ### 6.4 工作区状态
 
-允许持久化：
+允许持久化（目标形态；自 JRX-TECH-010 ADR-012 起均未接线，桌面不写任何状态文件）：
 
 - 最近打开的 Project。
 - 当前工作区。
@@ -930,7 +936,8 @@ Tab 必须使用稳定业务 ID，而不是展示标题作为唯一身份。
 
 ### 13.4 导航状态
 
-标签页与布局可以持久化。
+标签页与布局可以持久化（未接线：会话级内存存储不跨启动，因此也不存在“重新打开后恢复”的
+标签页）。
 
 重新打开应用时，应校验相关业务对象仍然存在。
 
@@ -1178,7 +1185,7 @@ UI 测试主要验证：
 | JRX-TECH-013-ADR-007 | 长任务执行 | 统一 Task Runtime |
 | JRX-TECH-013-ADR-008 | 数据展示 | 渐进式加载 |
 | JRX-TECH-013-ADR-009 | 主窗口模式 | 单主窗口工作台 |
-| JRX-TECH-013-ADR-010 | 业务状态持久化 | Application/Infrastructure |
+| JRX-TECH-013-ADR-010 | 业务状态持久化 | Application/Infrastructure（未接线，见 JRX-TECH-010 ADR-012） |
 | JRX-TECH-013-ADR-011 | UI 偏好持久化 | Desktop |
 | JRX-TECH-013-ADR-012 | 主题与国际化 | 统一管理 |
 | JRX-TECH-013-ADR-013 | 渲染后端迁移 | eframe/egui → gpui `=0.2.2` |

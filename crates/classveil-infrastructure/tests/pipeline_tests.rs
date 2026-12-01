@@ -3,9 +3,13 @@
 //! These drive the real `EnginePipeline` (M1–M4 engine adapter) over genuine
 //! corpus `.class` files, asserting the key M5 acceptance condition (§21): a
 //! real class flows through the whole pipeline and produces a traceable Java
-//! source artifact plus diagnostics. Cancellation, failure isolation and
-//! artifact-publication failure are exercised without mocks so a false pass
-//! cannot slip through (JRX-M4-012 §3.7).
+//! source artifact plus diagnostics. Cancellation and failure isolation are
+//! exercised without mocks so a false pass cannot slip through (JRX-M4-012
+//! §3.7).
+//!
+//! PIPE-012 (an unwritable artifact root fails the run) went with the filesystem
+//! store: generated source is published into process memory now, so the scenario
+//! has no fixture any more and inventing one would assert nothing.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +20,7 @@ use classveil_application::artifact::{
     ArtifactApplicationService, ArtifactLifecycleRepository, ArtifactPublicationRepository,
     ArtifactReferenceCheck, ArtifactStatus, DefaultArtifactApplicationService,
     MemoryArtifactLifecycleRepository, MemoryArtifactPublicationRepository,
-    MemoryArtifactReferenceCheck,
+    MemoryArtifactReferenceCheck, MemoryArtifactStorage,
 };
 use classveil_application::cancellation::CancellationRegistry;
 use classveil_application::common::{IdGenerator, TaskId, TaskStatus, Timestamp};
@@ -24,7 +28,6 @@ use classveil_application::dto::DecompileOptions;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
 use classveil_application::pipeline_engine::{CancellationToken, EnginePipeline};
 use classveil_application::ports::{ClockPort, FixedClock, PipelineExecutionPort, PipelineJob};
-use classveil_infrastructure::artifact::FileArtifactStorage;
 use classveil_infrastructure::input::LocalInputAdapter;
 
 fn corpus_root() -> PathBuf {
@@ -35,16 +38,16 @@ fn corpus_class(name: &str) -> PathBuf {
     corpus_root().join(format!("{name}.class"))
 }
 
-/// Builds a real pipeline over a temp artifact root; returns it with the
-/// artifact service so tests can read back what the engine published.
-fn pipeline(artifact_root: PathBuf) -> (EnginePipeline, Arc<dyn ArtifactApplicationService>) {
+/// Builds a real pipeline; returns it with the artifact service so tests can
+/// read back what the engine published.
+fn pipeline() -> (EnginePipeline, Arc<dyn ArtifactApplicationService>) {
     let adapter = Arc::new(LocalInputAdapter::new());
     let scanner: Arc<dyn InputScannerPort> = adapter.clone();
     let content: Arc<dyn InputContentProviderPort> = adapter;
-    // A real filesystem store so an unwritable root fails publication (PIPE-012);
-    // the lifecycle/publication/reference rows stay in memory for the adapter.
+    // The store the composition root wires: generated source lands in memory and
+    // is read back from the very same object map.
     let storage: Arc<dyn ArtifactStorage> =
-        Arc::new(FileArtifactStorage::new(artifact_root)) as Arc<dyn ArtifactStorage>;
+        Arc::new(MemoryArtifactStorage::default()) as Arc<dyn ArtifactStorage>;
     let lifecycle: Arc<dyn ArtifactLifecycleRepository> =
         Arc::new(MemoryArtifactLifecycleRepository::default());
     let publications: Arc<dyn ArtifactPublicationRepository> =
@@ -85,8 +88,7 @@ fn job(task: &str, input_path: PathBuf) -> PipelineJob {
 // published as an artifact, with a non-failed status (§21 acceptance).
 #[test]
 fn pipe_001_single_class_end_to_end_produces_source_artifact() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let (pipeline, service) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, service) = pipeline();
 
     let outcome = pipeline
         .execute(job("task-1", corpus_class("LoopFor")))
@@ -148,7 +150,7 @@ fn pipe_002_multi_class_batch_isolates_results() {
         std::fs::copy(corpus_class(name), dir.join(format!("{name}.class"))).expect("copy");
     }
 
-    let (pipeline, _storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, _storage) = pipeline();
     let outcome = pipeline
         .execute(job("task-batch", dir))
         .expect("batch runs");
@@ -173,8 +175,7 @@ fn pipe_002_multi_class_batch_isolates_results() {
 // never Failed (§10.4, §12.2).
 #[test]
 fn pipe_010_cancellation_is_not_failure() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let (pipeline, _storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, _storage) = pipeline();
 
     let token = CancellationToken::new();
     token.cancel();
@@ -189,23 +190,6 @@ fn pipe_010_cancellation_is_not_failure() {
     );
 }
 
-// PIPE-012: when artifact publication fails, the pipeline surfaces an error
-// rather than reporting a false success (§3.7 No False Pass).
-#[test]
-fn pipe_012_artifact_publication_failure_is_surfaced() {
-    let tmp = tempfile::tempdir().expect("temp");
-    // A regular file where the artifact root must go: any write under it fails.
-    let blocker = tmp.path().join("blocker");
-    std::fs::write(&blocker, b"not a directory").expect("write blocker");
-
-    let (pipeline, _storage) = pipeline(blocker.join("artifacts"));
-    let result = pipeline.execute(job("task-pub", corpus_class("LoopFor")));
-    assert!(
-        result.is_err(),
-        "an unwritable artifact store must fail the run, not fake success"
-    );
-}
-
 // PIPE-004/§11.2: a non-class file mixed into a directory does not fail the
 // whole batch; the valid class still recovers (failure isolation).
 #[test]
@@ -217,7 +201,7 @@ fn pipe_004_invalid_entry_does_not_fail_the_batch() {
     // A garbage `.class` that is not CAFEBABE; the scanner rejects it (§WF-103).
     std::fs::write(dir.join("Garbage.class"), b"not a class file").expect("write garbage");
 
-    let (pipeline, _storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, _storage) = pipeline();
     let outcome = pipeline
         .execute(job("task-mixed", dir))
         .expect("mixed batch runs");
@@ -240,8 +224,7 @@ fn pipe_004_invalid_entry_does_not_fail_the_batch() {
 // the result stays traceable to what the engine observed.
 #[test]
 fn pipe_013_metrics_are_collected() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let (pipeline, _storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, _storage) = pipeline();
     let outcome = pipeline
         .execute(job("task-metrics", corpus_class("LoopFor")))
         .expect("runs");
@@ -258,8 +241,7 @@ fn pipe_013_metrics_are_collected() {
 // The scanner must reject a path that does not exist as a structured error.
 #[test]
 fn missing_input_is_a_structured_error() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let (pipeline, _storage) = pipeline(tmp.path().join("artifacts"));
+    let (pipeline, _storage) = pipeline();
     let missing = Path::new("/definitely/not/here.class").to_path_buf();
     let result = pipeline.execute(job("task-missing", missing));
     assert!(result.is_err(), "a missing input must not silently succeed");

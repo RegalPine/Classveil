@@ -2,26 +2,33 @@
 
 依据：WF-006《Logging 基础建设实施方案》、JRX-TECH-016。
 
+> 顶注（2026-12-01）：本规范的**控制台部分仍有效**；文件日志部分（`tracing-appender`、
+> 按日轮转、`LoggingGuard`）已随 JRX-TECH-010 ADR-012 下线：组合根不再创建 `logs/`
+> 目录，运行痕迹不落盘。下文将文件日志标为未接线，保留作为日后启用时的设计基线。
+
 ## 架构约束
 
-- 技术体系：`tracing`（API）+ `tracing-subscriber`（过滤/输出）+ `tracing-appender`（文件轮转）。
+- 技术体系：`tracing`（API）+ `tracing-subscriber`（过滤/输出）。`tracing-appender`（文件轮转）已移除。
 - Subscriber 只在应用启动边界（CLI/Desktop main）经 `classveil_infrastructure::init_logging` 初始化一次；重复初始化返回 `AlreadyInitialized`。
 - 业务 Crate 只使用 `tracing` 宏与 Span，不依赖 Subscriber/Appender，不配置输出位置。
 - Engine 不承担日志初始化职责；日志失败不得导致分析任务失败。
-- CLI：业务结果写 stdout；日志写 stderr 或日志文件；JSON 结果不混入日志。
+- CLI：业务结果写 stdout；日志只写 stderr；JSON 结果不混入日志。
 
 ## 初始化接口
 
 ```rust
-let guard = classveil_infrastructure::init_logging(
+classveil_infrastructure::init_logging(
     &classveil_infrastructure::LoggingConfig::default(),
 )?;
-// guard 必须存活至进程结束；drop 时刷新文件缓冲。
+// 无 guard 需要存活：唯一的输出汇直写 stderr，没有需要 drop 时刷新的缓冲 worker。
 ```
 
-`LoggingConfig`：`level`（EnvFilter 指令，默认 `info`）、`console_enabled`（默认 true，stderr）、`file_enabled`（默认 false）、`directory`（启用文件输出时必填，由组合根经 Platform 目录解析提供）。
+`LoggingConfig`：`level`（EnvFilter 指令，默认 `info`）、`console_enabled`（默认 true，stderr）。
+配置文件里的 `logging.file_enabled` 仍能被解析（仅为向后兼容），但不产生任何效果，也没有
+`directory` 字段可填。
 
-降级策略：日志目录不可写时向 stderr 输出一次简短诊断并继续（仅控制台），不终止应用、不无限重试、不覆盖已有日志。
+降级策略：过滤指令非法时 `init_logging` 返回 `InvalidFilter`（CV-INF-LOG-001），由启动边界作为
+配置错误上报；重复初始化返回 `AlreadyInitialized`，组合根将其视为无害。日志失败不得终止应用。
 
 ## 日志级别
 
@@ -50,11 +57,14 @@ let guard = classveil_infrastructure::init_logging(
 
 持续操作用 Span 表达：`info_span!("decompile_task", task_id = %id)`；异步任务必须 `.instrument(span)` 传播，同步用 `span.in_scope(...)`。`class_name`/`method_name` 仅在有诊断价值时记录，避免高基数。
 
-## 文件日志
+## 文件日志（未接线）
+
+以下条目属于未接线的设计基线（ADR-012）：实现代码与 `tracing-appender` 依赖已删除，
+运行时不创建 `logs/` 目录、不写日志文件。日后启用时本节仍是目标形态。
 
 - 目录：应用数据目录下 `logs/`（经 Platform 目录解析，不硬编码用户主目录）。
 - 轮转：按日（`classveil.log.YYYY-MM-DD`）；保留策略初始 7 天起步，后续按负载评估。
-- 文件输出使用 non-blocking writer；`LoggingGuard` 管理句柄生命周期。
+- 文件输出使用 non-blocking writer；句柄生命周期由一个 `LoggingGuard` 类型的返回值管理（已删除）。
 - 保留策略不得清理用户显式保存的诊断包。
 
 ## 隐私与安全（默认禁止记录）

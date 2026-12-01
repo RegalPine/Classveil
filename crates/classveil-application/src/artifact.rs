@@ -1628,6 +1628,35 @@ impl ArtifactStorage for MemoryArtifactStorage {
     }
 }
 
+/// The read port the artifact service reads generated source through, served
+/// from the same object map [`ArtifactStorage`] publishes into, so the
+/// `storage_key` an artifact row carries resolves to the bytes the pipeline
+/// wrote. An absolute or `..`-escaping key is refused before any lookup: the
+/// filesystem adapter this replaces rejected it as a traversal, and the rule is
+/// about the key rather than about the medium, so it carries over.
+///
+/// A missing object answers `NotFound`, the same response [`MemoryArtifactStorage::open`]
+/// gives for the same reference — there is no device here that can fail.
+impl crate::repo::ArtifactStorageReader for MemoryArtifactStorage {
+    fn read(&self, storage_key: &str) -> Result<Vec<u8>, ApplicationError> {
+        if std::path::Path::new(storage_key).is_absolute()
+            || storage_key.split('/').any(|part| part == "..")
+        {
+            return Err(ApplicationError::Validation {
+                reason: "artifact storage key escapes the artifact root".into(),
+            });
+        }
+        let guard = self.objects.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(storage_key)
+            .cloned()
+            .ok_or_else(|| ApplicationError::NotFound {
+                entity: "artifact",
+                id: storage_key.to_string(),
+            })
+    }
+}
+
 struct MemoryWriter {
     staging: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     handle: String,

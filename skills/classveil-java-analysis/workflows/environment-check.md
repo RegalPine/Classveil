@@ -4,9 +4,10 @@ Mode: **Environment**. Goal: verify the local Classveil installation is usable
 and its data environment resolves, and report the resolved environment honestly.
 (M6-WF-05, JRX-TECH-014 §4.2)
 
-This is the only workflow that concerns the persisted environment. Decompilation
-runs one-shot: `inspect`, `decompile` and `analyze` never open or create the data
-root. For a plain "give me the Java for this class" request, step 1 is enough.
+This is the only workflow that inspects the environment itself. Nothing here
+creates state: the CLI keeps every repository in process memory (JRX-TECH-010
+ADR-012), so a run leaves no database, no artifact file and no log file behind.
+For a plain "give me the Java for this class" request, step 1 is enough.
 
 ## Steps
 
@@ -33,17 +34,19 @@ root. For a plain "give me the Java for this class" request, step 1 is enough.
    ```
 
    `data.healthy == true` plus `data.platform { os, architecture, target }`,
-   `data.schema_version` and `data.paths`. `doctor` — like every `config`
-   subcommand — boots the full application and **performs first-run setup on
-   demand**: it creates the data root, migrates the schema and opens
-   `classveil.sqlite`. There is no `classveil init` any more, so re-running this
-   step *is* the idempotent re-confirmation the old command claimed to provide.
+   `data.store`, `data.persistent` and `data.paths`. `doctor` boots the full
+   application to answer, but the boot creates nothing on disk: no data root,
+   no database, no artifact directory, no log file. There is no `classveil init`
+   and nothing to initialise — re-running this step only re-reads the same
+   environment.
 
-   `data.schema_version` is the **storage migration level** (an integer); the
-   output contract version is the envelope's own top-level `schema_version`
-   (`"1"`). Never treat the two as the same number. A non-zero exit or
-   `status: "error"` here means the installation is broken — report the
-   `error.code` and stop.
+   `data.store == "memory"` with `data.persistent == false` is this build's
+   health statement: every task, result and diagnostic lives in the process and
+   disappears when it exits. That is **not** an installation fault — report it as
+   the behaviour, not as a defect. The envelope's own top-level `schema_version`
+   (`"1"`) is the output contract version; there is no storage schema version to
+   compare it against any more. A non-zero exit or `status: "error"` here means
+   the installation is broken — report the `error.code` and stop.
 
 3. Verify configuration resolves and is valid:
 
@@ -57,13 +60,16 @@ root. For a plain "give me the Java for this class" request, step 1 is enough.
    Arguments:  config  path  --output  json
    ```
 
-   `config path` reports `data_root`, `config_dir`, `database`, `artifacts`,
-   `logs`. If the user asked for a non-default data root, every step above must
-   have carried `--home <DIR>` — re-run with it rather than mixing roots.
+   `config path` reports `data_root`, `config_dir`, `logs`. These names are
+   reported so an older installation's residue can be located; the CLI neither
+   creates nor reads them. If the user asked for a non-default data root, every
+   step above must have carried `--home <DIR>` — re-run with it rather than
+   mixing roots.
 
-4. Summarise for the user: CLI version + build identifier + target, storage
-   schema level, data root, health, and any mismatch between `--home` and the
-   paths actually resolved.
+4. Summarise for the user: CLI version + build identifier + target, that the
+   store is session-only memory (`store: memory`, `persistent: false`), the
+   resolved paths, health, and any mismatch between `--home` and the paths
+   actually resolved.
 
 ## Decision
 
@@ -74,7 +80,8 @@ root. For a plain "give me the Java for this class" request, step 1 is enough.
 - Exit code 4 (`CONFIGURATION_ERROR`) ⇒ report the config problem; do not
   proceed. Exit code 12 (`INTERNAL_ERROR`) ⇒ stop and surface `error.code`
   verbatim; never retry in a loop.
-- Never bypass this check by touching the SQLite file, the artifact directory
-  or Rust APIs directly — the CLI is the only contract (§13.1).
+- Never bypass this check by reaching for Rust APIs, an older installation's
+  SQLite file or its artifact directory directly — the CLI is the only contract
+  (§13.1), and any such file predates this build and is not read by it.
 - After a successful check, continue with the goal-matched workflow
   (`inspect-input`, `decompile-class`, `decompile-archive`, …).

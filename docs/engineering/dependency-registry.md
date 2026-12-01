@@ -9,17 +9,26 @@
 | thiserror | 2 | Core Runtime | domain/engine/application/infrastructure/platform | 分层结构化错误类型（WF-005） | MIT OR Apache-2.0 | 1.61 | cargo audit 通过 | M0 计划批准 |
 | tracing | 0.1 | Core Runtime | engine/application/infrastructure/platform | 结构化日志 API（WF-006） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
 | tracing-subscriber | 0.3（env-filter,fmt） | Infrastructure | infrastructure | Subscriber 与过滤（WF-006，仅启动边界使用） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
-| tracing-appender | 0.2 | Infrastructure | infrastructure | 按日轮转文件日志（WF-006） | MIT | 1.63 | cargo audit 通过 | M0 计划批准 |
 | directories | 6 | Infrastructure | platform | 平台标准应用目录解析（WF-008） | MIT OR Apache-2.0 | 1.74 | cargo audit 通过 | M0 计划批准 |
 | serde | 1（derive） | Core Runtime | infrastructure/engine | BuildInfo 序列化 （WF-009）；engine Class Model/Diagnostic Golden JSON 导出（M1 计划决策 5，仅 derive(Serialize)）；M2 语义模型/验证报告 Golden JSON（M2 计划决策 9，仅扩展现有消费方用途） | MIT OR Apache-2.0 | 1.31 | cargo audit 通过 | M0 计划批准；M1 新增 engine 消费方；M2 沿用 |
 | serde_json | 1 | Core Runtime | infrastructure | BuildInfo JSON 输出（WF-009，M0-ACCEPT §7.6） | MIT OR Apache-2.0 | 1.56 | cargo audit 通过 | M0 计划批准 |
-| rusqlite | 0.41（bundled） | Infrastructure | infrastructure | SQLite 持久化：任务/结果/Artifact 元数据（WF-101/105/107）；bundled 编译自带 SQLite C 源，避免系统库差异 | MIT | 1.77 | cargo audit 通过（选 0.41 使 libsqlite3-sys ≥ 0.39.1，规避 RUSTSEC-2026-0459） | M5 计划批准（WF-101） |
 | toml | 0.8 | Application Support | application | application.toml 配置解析（WF-101 §5，serde 反序列化） | MIT OR Apache-2.0 | 1.70 | cargo audit 通过 | M5 计划批准（WF-101） |
 | zip | 9（default-features=false, deflate） | Infrastructure | infrastructure | JAR/ZIP 容器读取（WF-103 §6）；仅启用 deflate，不引入 bzip2/zstd/aes 等重型后端；仅流式读取 entry，不解压到磁盘 | MIT | 1.85 | cargo audit 通过（选 9.7.3 规避 RUSTSEC-2026-0367/0368/0369/0429/0545/0548） | M5 计划批准（WF-103） |
 | sha2 | 0.10 | Infrastructure | infrastructure | 输入内容 SHA-256 完整性 Hash（WF-103 §9） | MIT OR Apache-2.0 | 1.57 | cargo audit 通过 | M5 计划批准（WF-103） |
 | gpui | =0.2.2（crates.io 官方发布，Zed 出品，非 git 依赖） | Presentation | desktop | 桌面工作台 GUI 框架（WF-110，TECH-013 ADR-001/002）：承担渲染面（Metal/Blade/CoreGraphics）、事件循环、键位表、剪贴板与字体加载，整体取代原 eframe/egui/egui-winit/arboard/winit 依赖链；文本输入控件由本 crate 自持实现（gpui 不提供） | Apache-2.0 | 未声明（0.2.2 无 `rust-version` 字段，无法静态证实其 MSRV；见审计记录 2026-11-28 两条取证与抬线决策） | cargo deny licenses/bans/sources ok；为 gpui 依赖链新增 4 项许可证例外（cbindgen/dwrote 的 MPL-2.0、ar_archive_writer 的 Apache-2.0 WITH LLVM-exception、libfuzzer-sys 的 NCSA）与 CC0-1.0 全局放行，同时撤销 epaint_default_fonts 例外；锁文件 470 → 771 包；egui/eframe/epaint/egui-winit/winit/arboard/clipboard-win/error-code/accesskit 已全部退出锁文件与依赖树；gpui-component / gpui-kit / tauri / slint / 自定义 wgpu 后端均未采用；**caret 收敛**（计划 R5）：gpui 自身对平台绑定采用 caret 需求（`ashpd "0.11"`、`core-text "21"`，cocoa / core-graphics 同理），锁文件实测将 ashpd 落在 0.11.1 + 0.12.3 双版本、core-text 21.0.0、zed-font-kit 随 gpui 自带，因此我方对 gpui 采用 `=` 精确钉版并在全部门禁与 CI 使用 `--locked`；任何 `cargo update` 若扰动这些版本，必须重跑 `m6-crossplatform-checklist.md` §6.6 的渲染面手测项 | M6 桌面渲染层迁移决策（egui → gpui 计划 S0/S1） |
 | futures | 0.3（锁定 0.3.34） | Presentation | desktop | 桌面主循环的事件泵（WF-110，TECH-013 §5.2）：`futures::channel::mpsc::unbounded` 承载后台→UI 的 `Loaded` 消息，在 foreground executor 上以 `Stream` 被 `await`，生产者一发送即唤醒主循环，取代原先每 250 ms `request_repaint_after` 的空闲轮询 | MIT OR Apache-2.0 | 1.71（0.3.34 声明的 rust-version，远低于 workspace MSRV 1.89） | 仅取 `futures` 门面 crate 的 channel + Stream 能力，未引入 async-runtime（gpui 自带 executor）；deny check licenses/bans/sources ok，无新增许可证例外 | M6 桌面渲染层迁移评审（gpui 计划 S6） |
 | rfd | 0.17（锁定 0.17.2；default-features=false + xdg-portal） | Presentation | desktop | 原生文件/目录选择对话框：Inputs、Decompile、Projects 工作目录、Artifacts 导出目录的路径由系统面板选择，替代手打绝对路径（WF-110 §12，M6 桌面 UX；拖拽落入复用 gpui 自身的 `FileDropEvent`，不引入依赖） | MIT | 未声明（0.17.2 无 rust-version；已用 `cargo +1.88.0 check -p rfd --locked` 验证 MSRV 1.88 可编译；rfd 0.18 要求 rustc 1.92，超出 workspace MSRV（现 1.89）故不升级） | cargo deny licenses/bans/sources ok；cargo audit 零漏洞；feature 裁剪关闭 `wayland`（其 wayland-backend `client_system` 会要求 Linux 链接系统 libwayland），保留纯 Rust XDG portal（D-Bus）路径；新增传递依赖仅 block2 0.6 + pollster，objc2/dispatch2 系列现随 gpui 存在于锁文件 | M6 桌面 UX 实施评审 |
+
+## 已移除的运行时依赖
+
+| Dependency | 原版本 | 原用途 | 移除原因 | 决定 |
+|---|---|---|---|---|
+| rusqlite | 0.41（bundled） | SQLite 状态层：项目/任务/结果/Artifact/Diagnostic 行（WF-101/105/107） | 状态层改为会话级内存存储，实现代码（`database/`、`artifact/`、`project.rs`、`task/`、`result/`、`diagnostics.rs`）已删除 | JRX-TECH-010 ADR-012 |
+| libsqlite3-sys / hashlink | rusqlite 传递依赖 | SQLite C 源与哈希索引 | 随 rusqlite 退出锁文件 | JRX-TECH-010 ADR-012 |
+| tracing-appender | 0.2 | 按日轮转文件日志（WF-006） | 日志改为 console-only，不写文件 | JRX-TECH-010 ADR-012 |
+
+移除后 `Cargo.lock` 不再包含上述包；磁盘上已存在的历史数据库与产物对象不受影响（既不读也
+不删）。`toml`/`directories` 保留：配置文件仍要读，目录仍要解析以便导出路径与诊断上报有名字可用。
 
 ## 开发依赖
 
@@ -50,7 +59,7 @@
 | Apache-2.0 WITH LLVM-exception | ar_archive_writer（gpui → stacksafe → stacker → psm 的构建期依赖） | LLVM-exception 只是把「链接该库生成的目标文件」从 copyleft 义务中豁免，相比纯 Apache-2.0 不增加任何义务；按整条 SPDX 表达式限定到该 crate，未放宽全局 Apache-2.0 条目 | M6 桌面渲染层迁移评审（gpui 计划 S1） |
 | NCSA | libfuzzer-sys（gpui → image → ravif → rav1e 传递依赖） | NCSA（UIUC）为 BSD 风格宽松许可，义务仅为保留声明。须留意：该 crate 原本只出现在 `fuzz/`（workspace exclude，不入产品树），现经 gpui 的图像解码链进入产品依赖图，故 deny.toml 需要按 crate 例外；评审时已确认 rav1e 仅用于 `image` 的 AVIF 解码路径，桌面端不解码 AVIF，链接与否不改变许可义务 | M6 桌面渲染层迁移评审（gpui 计划 S1） |
 | CC0-1.0 | hexf-parse（gpui → naga → blade-graphics）、imgref（cosmic-text）、constant_time_eq 与 dunce（image/ravif 链）、tiny-keccak（Linux 上 const-random-macro → ahash） | CC0 是无条件公有领域 dedication，对再分发者不设任何义务，义务等级低于已在白名单内的 MIT/BSD/ISC，故全局放行（非按 crate 例外） | M6 桌面渲染层迁移评审（gpui 计划 S1） |
-| Zlib | foldhash（hashbrown 传递依赖；rusqlite → hashlink → hashbrown 与 toml → toml_edit → indexmap → hashbrown 引入） | Zlib 为 OSI 认证、FSF 自由的宽松许可，与既有白名单（MIT/ISC/BSD）义务同级，无 copyleft 传染；仅以未修改库形式传递引入 | M5 实施评审（WF-101，deny.toml 全局放行并记录） |
+| Zlib | foldhash（hashbrown 与 serde_json 传递依赖） | Zlib 为 OSI 认证、FSF 自由的宽松许可，与既有白名单（MIT/ISC/BSD）义务同级，无 copyleft 传染；仅以未修改库形式传递引入 | M5 实施评审（WF-101，deny.toml 全局放行并记录）；2026-12-01 持久化代码移除后重新归因（原记录含 rusqlite → hashlink 链） |
 | BSL-1.0 | ryu（serde_json 传递依赖） | BSL-1.0（Boost）为 OSI 认证、FSF 自由的宽松许可，唯一分发义务是在再分发该库源码时保留声明，与既有白名单义务同级，无 copyleft 传染；仅以未修改库形式传递引入 | M6-WF-01 实施评审首次登记（当时覆盖 error-code）；M6 桌面渲染层迁移复核并重新归因：error-code（clipboard-win → arboard → egui-winit/eframe）随 egui 退出依赖图，三平台实测 BSL-1.0 只剩 ryu 一个持有者，全局条目因此仍需保留 |
 | ~~OFL-1.1 + Ubuntu-font-1.0~~ | ~~epaint_default_fonts（egui 内置字体内容）~~ | 已撤销：egui/epaint 退出依赖图后该许可证表达式不再出现，deny.toml 的按 crate 例外同步删除（中文字体改由 `fonts.rs` 从系统面板加载 + gpui 内置拉丁字体兜底，见 TECH-013 §字体） | M6 桌面渲染层迁移评审（gpui 计划 S1）撤销 |
 

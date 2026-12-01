@@ -278,7 +278,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-APP-VAL-001 | ApplicationError::Validation | 请求校验失败 |
 | CV-APP-NOT-001 | ApplicationError::NotFound | 实体不存在 |
 | CV-APP-CNF-001 | ApplicationError::Conflict | 状态冲突 |
-| CV-APP-REPO-001 | ApplicationError::Repository | 持久化 Port 失败 |
+| CV-APP-REPO-001 | ApplicationError::Repository | 仓储 Port 失败（会话内内存存储，无落盘路径） |
 | CV-APP-STO-001 | ApplicationError::Storage | Artifact 存储失败 |
 | CV-APP-RUN-001 | ApplicationError::Runtime | 运行时不可用/队列满 |
 | CV-APP-RES-001 | ApplicationError::ResourceLimited | 资源限制触发 |
@@ -301,32 +301,36 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 
 ## Infrastructure（classveil-infrastructure）
 
+下表 `撤销` 行是已删除的持久化实现留下的编码（ADR-012：状态层改为会话级内存存储，
+SQLite / 产物文件库 / 文件日志的实现代码已从 `classveil-infrastructure` 移除）。
+按本目录首节的分配规则，编码保留登记、不再重新分配，也不会被任何代码返回。
+
 | 编码 | 变体 | 含义 |
 |---|---|---|
 | CV-INF-STO-001 | InfrastructureError::StorageFailed | 存储操作失败 |
-| CV-INF-STO-002 | InfrastructureError::PersistenceFailed | 持久化操作失败 |
+| ~~CV-INF-STO-002~~ | ~~InfrastructureError::PersistenceFailed~~ | 撤销：无持久化实现（ADR-012） |
 | CV-INF-RES-001 | InfrastructureError::ResourceUnavailable | 外部资源不可用 |
 | CV-INF-LOG-001 | LoggingInitError::InvalidFilter | 日志过滤指令非法 |
 | CV-INF-LOG-002 | LoggingInitError::AlreadyInitialized | 日志重复初始化 |
-| CV-INF-LOG-003 | LoggingInitError::DirectoryMissing | 文件日志缺少目录配置 |
-| CV-INF-DB-001 | DatabaseError::Open | SQLite 打开/初始化失败 |
-| CV-INF-DB-002 | DatabaseError::Migrate | 数据库迁移失败 |
-| CV-INF-ART-001 | ArtifactError::Prepare | Artifact 存储布局创建失败 |
-| CV-INF-ART-002 | ArtifactError::Io | Artifact staging/objects 文件 I/O 失败（write/flush/open/rename） |
-| CV-INF-ART-003 | ArtifactError::StagingMissing | Publish 时 staging 文件不存在（提前崩溃或 abort） |
-| CV-INF-ART-004 | ArtifactError::Rename | Artifact atomic rename 失败或 storage_ref 越界 |
-| CV-INF-ART-005 | SqliteArtifactError::VersionConflict | Artifact 乐观锁失败（version 已被向前推进） |
-| CV-INF-ART-006 | SqliteArtifactError::Decode | Artifact 枚举/JSON 列解码失败 |
-| CV-INF-ART-007 | SqliteArtifactError::Missing | Artifact 行在 update 时已丢失 |
-| CV-INF-DIA-002 | SqliteDiagnosticError::VersionConflict | Diagnostic 状态更新乐观锁失败（§12.1，version 已被向前推进） |
-| CV-INF-DIA-003 | SqliteDiagnosticError::Decode | Diagnostic 枚举/JSON 列（severity/category/status/source/location/evidence）解码失败 |
+| ~~CV-INF-LOG-003~~ | ~~LoggingInitError::DirectoryMissing~~ | 撤销：无文件日志汇（ADR-012） |
+| ~~CV-INF-DB-001~~ | ~~DatabaseError::Open~~ | 撤销：不打开数据库（ADR-012） |
+| ~~CV-INF-DB-002~~ | ~~DatabaseError::Migrate~~ | 撤销：无数据库迁移（ADR-012） |
+| ~~CV-INF-ART-001~~ | ~~ArtifactError::Prepare~~ | 撤销：无 staging/objects 目录布局（ADR-012） |
+| ~~CV-INF-ART-002~~ | ~~ArtifactError::Io~~ | 撤销：产物字节只在进程内存中（ADR-012） |
+| ~~CV-INF-ART-003~~ | ~~ArtifactError::StagingMissing~~ | 撤销：无 staging 文件（ADR-012） |
+| ~~CV-INF-ART-004~~ | ~~ArtifactError::Rename~~ | 撤销：无原子 rename（ADR-012） |
+| ~~CV-INF-ART-005~~ | ~~SqliteArtifactError::VersionConflict~~ | 撤销：无 Artifact 行与乐观锁（ADR-012） |
+| ~~CV-INF-ART-006~~ | ~~SqliteArtifactError::Decode~~ | 撤销：无 Artifact 列解码（ADR-012） |
+| ~~CV-INF-ART-007~~ | ~~SqliteArtifactError::Missing~~ | 撤销：无 Artifact 行（ADR-012） |
+| ~~CV-INF-DIA-002~~ | ~~SqliteDiagnosticError::VersionConflict~~ | 撤销：无 Diagnostic 行与乐观锁（ADR-012） |
+| ~~CV-INF-DIA-003~~ | ~~SqliteDiagnosticError::Decode~~ | 撤销：无 Diagnostic 列解码（ADR-012） |
 | CV-INF-RUN-001 | RuntimeError::NotRunning | 任务运行时未启动/已关闭 |
-| CV-INF-TASK-001 | TaskError::Encode | 任务字段 JSON 编码失败（写持久化） |
-| CV-INF-TASK-002 | TaskError::Decode | 任务字段 JSON/枚举解码失败（读持久化） |
-| CV-INF-TASK-003 | 启动恢复中断标记 | Running/Dispatching 任务被意外关闭中断，标记为 Failed（绝不视为 Completed） |
-| CV-INF-RSLT-001 | ResultError::Encode | 结果字段 JSON 编码失败（写 SQLite task_results/class_results/method_results 及关联表） |
-| CV-INF-RSLT-002 | ResultError::Decode | 结果字段 JSON/枚举解码失败（读 SQLite 结果表） |
-| CV-INF-RSLT-003 | ResultError::Association | Artifact/Diagnostic/Provenance 关联引用写入失败（引用完整性拒绝） |
+| ~~CV-INF-TASK-001~~ | ~~TaskError::Encode~~ | 撤销：任务字段不再编码入库（ADR-012） |
+| ~~CV-INF-TASK-002~~ | ~~TaskError::Decode~~ | 撤销：任务字段不再从库解码（ADR-012） |
+| ~~CV-INF-TASK-003~~ | ~~启动恢复中断标记~~ | 撤销：无跨进程陈旧状态可恢复（ADR-012） |
+| ~~CV-INF-RSLT-001~~ | ~~ResultError::Encode~~ | 撤销：结果表不存在（ADR-012） |
+| ~~CV-INF-RSLT-002~~ | ~~ResultError::Decode~~ | 撤销：结果表不存在（ADR-012） |
+| ~~CV-INF-RSLT-003~~ | ~~ResultError::Association~~ | 撤销：结果关联写入即内存引用（ADR-012） |
 | CV-INF-BOOT-001 | BootstrapError::ServiceAssembly | 应用服务装配失败（未达 Ready） |
 | CV-INF-INP-DETECT | InputDiagnostic（输入类型识别） | 内容与扩展名不符/无法识别（警告） |
 | CV-INF-INP-MAGIC | InputDiagnostic（Class 魔数） | 目录扫描中非 CAFEBABE 文件（警告，拒收） |
@@ -334,7 +338,7 @@ RecoveryError 变体与诊断码同表映射（InputNotReady→ADAPT-008、Resou
 | CV-INF-INP-DUP | InputDiagnostic（重复 Entry） | 归档内重复名称，保留独立身份（警告） |
 | CV-INF-INP-DIR | InputDiagnostic（目录扫描） | 目录/条目读取错误，单文件错误不中断扫描（警告） |
 | CV-INF-INP-SIZE | InputDiagnostic（文件大小） | 单个 Class 超过上限（警告，拒收） |
-| （委托） | BootstrapError::{Configuration,PathResolution,Platform,Logging,Database,ArtifactStorage,Runtime,Recovery} | 保留各阶段底层编码 |
+| （委托） | BootstrapError::{Configuration,PathResolution,Platform,Logging,Runtime} | 保留各阶段底层编码（`Database`/`ArtifactStorage`/`Recovery` 三变体随 ADR-012 撤销） |
 | （委托） | InfrastructureError::Platform | 保留 Platform 原始编码 |
 
 ## Platform（classveil-platform）

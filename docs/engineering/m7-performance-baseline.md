@@ -6,6 +6,11 @@
 > 阶段级测量：`crates/classveil-engine/examples/stage_timing.rs`，由
 > `scripts/test/perf-report.sh` 聚合并生成本文件的表格。
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本基线中含持久层的数值已失效：ST-007（并发写同一
+> SQLite 文件）、进程墙钟中的“数据根初始化与 SQLite 打开/迁移”开销、常驻内存构成里的 SQLite
+> 部分——这些路径的实现代码已删除，装配换为内存仓库。数值保留作为当时快照，不可用作当前回归
+> 基线；纯引擎阶段与导出场景的数值不受影响。
+
 ## 1. 复现命令
 
 ```sh

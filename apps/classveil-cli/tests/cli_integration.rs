@@ -109,7 +109,7 @@ fn classveil(home: &Path, args: &[&str]) -> Run {
     }
 }
 
-// CLI-001: CLI Bootstrap — the stored composition root initialises and answers a
+// CLI-001: CLI Bootstrap — the composition root initialises and answers a
 // context-dependent command against a fresh data root (§4.2).
 #[test]
 fn cli_001_bootstrap_initialises_context() {
@@ -117,11 +117,12 @@ fn cli_001_bootstrap_initialises_context() {
     let r = classveil(tmp.path(), &["--output", "json", "config", "path"]);
     assert_eq!(r.status, 0, "{}\n{}", r.stdout, r.stderr);
     let doc = r.assert_envelope("config.path");
-    // The resolved database path lives under the supplied home (§5.1).
-    let db = doc["data"]["database"].as_str().expect("database path");
+    // The reported data root is the home that was supplied (§5.1); it is named for
+    // diagnostics only, since no command stores anything under it.
+    let root = doc["data"]["data_root"].as_str().expect("data root");
     assert!(
-        db.starts_with(&tmp.path().display().to_string()),
-        "database {db} must be under home {}",
+        root.starts_with(&tmp.path().display().to_string()),
+        "data root {root} must be the supplied home {}",
         tmp.path().display()
     );
 }
@@ -165,7 +166,8 @@ fn cli_003_version_command_returns_metadata() {
 // CLI-004: (was: project CRUD) — the retired object layer stays retired (§6).
 //
 // The project/input/task/result/artifact/diagnostic commands were removed when the
-// CLI stopped persisting decompilations. They must be *rejected*, not silently
+// CLI's decompile path became one-shot, and they stay gone now that nothing
+// outlives a run at all. They must be *rejected*, not silently
 // ignored, and no surviving command may still take `--project`.
 #[test]
 fn cli_004_retired_object_layer_is_rejected() {
@@ -233,11 +235,9 @@ fn cli_005_inspect_reports_structure() {
     assert_eq!(entry["binary_name"], Value::String("Constants".into()));
     assert!(entry["size"].as_u64().unwrap() > 0, "entry size: {entry}");
     assert!(entry["locator"].is_object(), "entry locator: {entry}");
-    // Inspect is read-only: the data root it was pointed at stays absent.
-    assert!(
-        !home.join("classveil.sqlite").exists(),
-        "inspect wrote a db"
-    );
+    // Inspect reads the input and reports it; the home it was pointed at stays empty.
+    let left = std::fs::read_dir(home).map_or(0, Iterator::count);
+    assert_eq!(left, 0, "inspect wrote into the data root: {left} entries");
 }
 
 // CLI-006: Decompile Class — a single class yields its recovered unit in-process.
@@ -814,30 +814,25 @@ fn cli_017_progress_is_not_fabricated() {
     );
 }
 
-// CLI-018: (was: recovery across processes) — the two composition roots stay
-// separate across processes: a stored command persists, a one-shot never does.
+// CLI-018: (was: recovery across processes) — there is now one composition root
+// and it owns no store, so the honest statement across processes is the opposite
+// of the old one: no command may leave anything in the data root.
 #[test]
-fn cli_018_stored_and_one_shot_roots_are_separate() {
+fn cli_018_no_command_leaves_a_store_behind() {
     let tmp = tempfile::tempdir().expect("temp");
     let home = tmp.path().join("root");
     std::fs::create_dir_all(&home).expect("home");
     let class = corpus_class("Constants").to_str().unwrap().to_string();
 
-    // A stored command (its whole subject is the persisted environment) creates it.
+    // The command whose subject is the environment states what it does not keep.
     let first = classveil(&home, &["--output", "json", "doctor"]);
     assert_eq!(first.status, 0, "{}\n{}", first.stdout, first.stderr);
-    assert!(
-        home.join("classveil.sqlite").exists(),
-        "doctor must see the schema: {}",
-        flat_listing(&home)
-    );
-    let db_mtime = std::fs::metadata(home.join("classveil.sqlite"))
-        .expect("db")
-        .modified()
-        .expect("mtime");
+    assert_eq!(first.data()["store"], Value::String("memory".into()));
+    assert_eq!(first.data()["persistent"], Value::Bool(false));
 
-    // Two more one-shot runs in fresh processes must not touch it again.
+    // Environment and business commands, each in a fresh process.
     for args in [
+        vec!["--output", "json", "config", "show"],
         vec!["--output", "json", "inspect", &class],
         vec!["--output", "json", "decompile", "class", &class],
         vec!["--output", "json", "analyze", "class", &class],
@@ -845,11 +840,20 @@ fn cli_018_stored_and_one_shot_roots_are_separate() {
         let r = classveil(&home, &args);
         assert_eq!(r.status, 0, "{args:?}: {}\n{}", r.stdout, r.stderr);
     }
-    let after = std::fs::metadata(home.join("classveil.sqlite"))
-        .expect("db")
-        .modified()
-        .expect("mtime");
-    assert_eq!(db_mtime, after, "a one-shot run opened the database");
+    assert!(
+        !home.join("classveil.sqlite").exists(),
+        "a command opened a database: {}",
+        flat_listing(&home)
+    );
+    let names = std::fs::read_dir(&home)
+        .expect("home")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        names.is_empty(),
+        "commands wrote {names:?} into a pristine data root"
+    );
 }
 
 // CLI-019: Agent Skill contract — the envelope is stable and self-describing.

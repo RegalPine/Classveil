@@ -2,16 +2,16 @@
 //!
 //! The desktop and CLI normally drive the pipeline through the Task Runtime, which
 //! needs an owning project, a registered input, a task row, a published structured
-//! result and artifact lifecycle rows — five persisted concepts a user must understand
-//! before seeing one decompiled file. For the ordinary "decompile this jar into that
-//! directory" job none of them is the point, so this module runs the *same*
-//! [`EnginePipeline`] against in-memory artifact ports and returns the recovered
-//! sources directly.
+//! result and artifact lifecycle rows — five service-level concepts a user must
+//! understand before seeing one decompiled file. For the ordinary "decompile this
+//! jar into that directory" job none of them is the point, so this module runs the
+//! *same* [`EnginePipeline`] against in-memory artifact ports and returns the
+//! recovered sources directly.
 //!
 //! What this deliberately does not do:
-//! - it does not weaken the persisted path. `DecompileService::submit_decompile` and
-//!   every service behind it are untouched, so a run that must be resumable,
-//!   cancellable or queryable later still goes through them;
+//! - it does not weaken the service path. `DecompileService::submit_decompile` and
+//!   every service behind it are untouched, so a run that must stay cancellable or
+//!   queryable for the rest of the session still goes through them;
 //! - it does not skip any engine work. The recovery orchestrator, member-class
 //!   grouping, roll-up rules and honesty invariants (JRX-M4-012 §3.7) are the ones the
 //!   pipeline adapter already enforces;

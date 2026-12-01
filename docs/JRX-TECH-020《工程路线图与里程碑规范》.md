@@ -7,8 +7,14 @@
 - **状态**：设计基线
 - **适用产品**：Classveil
 - **产品定位**：Java Reverse Engineering & Decompilation Workbench
-- **技术栈**：Rust、gpui、clap、SQLite
+- **技术栈**：Rust、gpui、clap（~~SQLite~~：持久化实现已于 2026-12-01 删除，见顶注）
 - **架构基础**：JRX-ARCH、JRX-CORE、JRX-TECH
+
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本路线图关于“SQLite Persistence / Artifact Storage /
+> 启动恢复 / 日志轮转”的里程碑条目与验收项（含 WF-507、R-007、各阶段清单中的“SQLite 持久化
+> 完成/正常”）已完成又于 2026-12-01 整体撤销：状态层现为会话级内存仓库，不写磁盘。已达成里程
+> 碑的历史事实保留，但上述条目不得作为当前或未来验收依据；如需重新启用，走 JRX-TECH-010
+> ADR-012 的“重新启用路径”。
 
 ---
 

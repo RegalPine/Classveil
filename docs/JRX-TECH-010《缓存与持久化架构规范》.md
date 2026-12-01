@@ -4,7 +4,7 @@
 - **规范名称**：Cache & Persistence Architecture Specification
 - **所属系列**：JRX-TECH
 - **版本**：1.0
-- **状态**：设计基线
+- **状态**：设计基线（本规范定义的持久化与缓存在当前实现中**未接线**，见 ADR-012）
 - **适用产品**：Classveil / Classveil Desktop / classveil CLI
 - **技术基线**：Rust
 - **前置规范**：
@@ -14,6 +14,14 @@
 - **后续规范**：
   - JRX-TECH-011《SQLite 数据架构规范》
   - JRX-TECH-012《Artifact Storage Architecture》
+
+> **顶注（2026-12-01，ADR-012）**：本规范关于 **L1 内存缓存**、缓存身份/有效性/淘汰、资源治理
+> 的设计仍作为目标基线保留；但关于 **L2 磁盘缓存、元数据持久化（SQLite）、产物对象存储与
+> 启动恢复** 的内容均未接线：实现代码与 `rusqlite`/`tracing-appender` 依赖已从仓库删除，
+> 组合根装配的全部仓库都是 `classveil-application` 自带的内存适配器。一次运行的项目/任务/
+> 结果/产物/诊断随进程结束消失，不创建目录、不打开数据库、不写日志文件。因此本规范正文中
+> 关于持久化的章节（§持久化、§启动恢复、§一致性）应读作「待启用时的设计基线」，不代表当前
+> 行为。完整决策见本文 §20 ADR-012。
 
 ---
 
@@ -1262,6 +1270,41 @@ crates/
 | JRX-TECH-010-ADR-009 | 持久化一致性 | 显式提交状态 |
 | JRX-TECH-010-ADR-010 | 崩溃恢复 | 启动恢复协调 |
 | JRX-TECH-010-ADR-011 | 资源治理 | 集成 Resource Runtime |
+| JRX-TECH-010-ADR-012 | 状态层形态 | 会话级内存存储取代持久化（改判 ADR-002/003/009/010） |
+
+### ADR-012：会话级内存存储取代持久化状态层
+
+**背景**：实现曾在 `classveil-infrastructure` 内提供完整的 SQLite 状态层（项目/任务/结果/
+Artifact/Diagnostic 行）、staging+objects 产物文件库与按日轮转的文件日志。它带来两类用户
+可见的偏差：桌面端冷启动会读回上一轮的反编译结果并当成当前状态展示；任意一条 CLI 命令
+都会在数据目录留下 `classveil.sqlite`、产物目录与日志目录。
+
+**结论**：产品不对外承诺跨会话历史，因此删除该层的实现代码，而不是仅断开调用。当前基线：
+
+1. 组合根 `ApplicationBootstrap::build` 只装配内存适配器（`Memory*` 系列），
+   CLI 与 Desktop 共用同一个 `ApplicationContext`，它不持有 store 句柄。
+2. 启动过程序零磁盘足迹：不创建目录、不打开数据库、不写日志文件；日志仅控制台（stderr）。
+3. 启动恢复步骤取消：无跨进程陈旧状态（Running/Dispatching/Cancelling）可调和，因此不再有
+   中断任务标记与恢复决策表。
+4. 配置向后兼容：`DatabaseSettings`、`StorageSettings`、`LoggingSettings.file_enabled` 等字段
+   仍可被解析（`deny_unknown_fields` 不报错）但不产生效果；`ApplicationPaths.database`/`artifacts`
+   仍作为推导路径上报，仅用于诊断与手动导出定位。
+5. 不删用户数据：磁盘上已有的 `classveil.sqlite` 与产物对象既不读也不删。
+6. 对外契约同步收紧：`doctor` 上报 `store=memory`、`persistent=false`；`config path` 只报
+   `data_root`/`config_dir`/`logs`。
+
+**代价**：重启即失忆，无法分页翻历史、无法跨进程引用 artifact_id、无法做增量缓存。ADR-002
+（L1+L2 分层）、ADR-003（Adapter 接入持久化后端）、ADR-009（显式提交一致性）、ADR-010（启动
+恢复协调）在接线前不再生效。
+
+**重新启用路径**：本规范与 JRX-TECH-011/012 保留为完整设计基线；恢复时按原 Adapter 边界接回，
+并必须先解决“界面上哪些数据属于历史、哪些属于本次会话”的展示约束（JRX-TECH-013 §无数据不
+画段）与各入口的契约回归测试（`cross_entry_consistency.rs` CE-002 族）。
+
+**证据**：`crates/classveil-infrastructure/tests/bootstrap_tests.rs` BOOT-001（启动不产生任何
+文件/目录）、`apps/classveil-cli/tests/cross_entry_consistency.rs` CE-002（重启不携带任务也不
+声称携带）、`apps/classveil-cli/tests/cli_integration.rs` CLI-018（任何命令都不留下 store）、
+`apps/classveil-desktop/src/bootstrap.rs`（startup 不写数据目录）。
 
 ---
 
@@ -1276,7 +1319,7 @@ JRX-TECH-010 建立 Classveil 的缓存与持久化总体架构。
 3. Artifact Storage 负责管理正式分析产物。
 4. Resource Runtime 负责约束缓存和持久化操作的资源消耗。
 5. Pipeline Runtime 负责根据缓存有效性决定执行范围。
-6. SQLite Adapter 负责实现元数据持久化。
+6. SQLite Adapter 负责实现元数据持久化（未接线：见 ADR-012，当前无数据库后端）。
 
 Classveil 采用 **内容指纹 + 版本校验 + 分层缓存 + 显式持久化提交 + 启动恢复** 的总体策略。
 

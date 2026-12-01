@@ -8,18 +8,18 @@
 //! a single product:
 //!
 //! * §15.2 — the same business case driven through the in-process Application
-//!   Services harness (the exact path the Desktop uses, with its persisted task)
-//!   and through the shipped CLI binary (the exact path the Agent Skill uses,
-//!   which persists nothing) yields *identical* business semantics: same terminal
-//!   run status, same class aggregation, and the same recovered Java text —
-//!   proven by hashing the file the CLI exported against the content hash of the
-//!   artifact the Services path published.
+//!   Services harness (the exact path the Desktop uses, with its session task)
+//!   and through the shipped CLI binary (the exact path the Agent Skill uses)
+//!   yields *identical* business semantics: same terminal run status, same class
+//!   aggregation, and the same recovered Java text — proven by hashing the file
+//!   the CLI exported against the content hash of the artifact the Services path
+//!   published.
 //! * §15.3 — no entry re-implements business logic: the frozen dependency
-//!   matrix keeps CLI/Desktop off the engine, the SQLite driver and the
-//!   platform layer, and the Skill only drives the CLI, never the database.
-//! * §16.2/§16.3 — an accepted task is never silently lost across a restart:
-//!   a task left `Running` by an unclean shutdown is reconciled to a definite,
-//!   inspectable terminal state and is never fabricated as `Completed`.
+//!   matrix keeps CLI/Desktop off the engine, the storage drivers and the
+//!   platform layer, and the Skill only drives the CLI, never a data file.
+//! * §16.2/§16.3 — a restart carries nothing. The application holds its whole
+//!   state in the process, so no task can be resurrected, misreported or lost
+//!   across a process boundary: the next run starts from an empty store.
 //! * M6-WF-07 / JRX-PLAN-001 §10.4 — the two entry forms agree on the *stream*
 //!   as well as the final state: the JSONL events the CLI publishes carry the
 //!   same terminal status and the same findings the Services record holds for
@@ -27,9 +27,9 @@
 //!   seven Skill workflow documents runs against the real binary and reproduces
 //!   that same business outcome (CE-006).
 //!
-//! Nothing is mocked for the product path: real SQLite, real artifact storage,
-//! real task/pipeline runtimes and the real Core Engine. The CLI side is driven
-//! as a child process, exactly as an Agent would drive it.
+//! Nothing is mocked for the product path: the real session store, the real
+//! artifact storage, real task/pipeline runtimes and the real Core Engine. The
+//! CLI side is driven as a child process, exactly as an Agent would drive it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,18 +38,13 @@ use std::time::{Duration, Instant};
 
 use classveil_application::artifact::{ArtifactQuery, ArtifactStatus, ArtifactType};
 use classveil_application::bootstrap::{BootstrapOptions, ShutdownPolicy};
-use classveil_application::common::{
-    InputId, PartialGenerationPolicy, ProjectId, TaskId, TaskStatus, Timestamp,
-};
+use classveil_application::common::{PageRequest, PartialGenerationPolicy, TaskId};
 use classveil_application::diagnostics::{DiagnosticFilter, DiagnosticQuery};
 use classveil_application::dto::{
     CreateProjectRequest, DecompileOptions, DecompileRequest, InputOptions, InputSource,
     RegisterInputRequest,
 };
-use classveil_application::repo::{TaskEventRepository, TaskRecord, TaskRepository};
-use classveil_application::task::{TaskType, event_type_for_status};
 use classveil_infrastructure::ApplicationBootstrap;
-use classveil_infrastructure::task::{SqliteTaskEventRepository, SqliteTaskRepository};
 use serde_json::Value;
 
 /// The compiled CLI binary — the shared entry the Skill and end users drive.
@@ -106,21 +101,19 @@ struct Outcome {
     source_sha256: Option<String>,
 }
 
-/// The authoritative Services view of one finished task: the append-only
-/// lifecycle history, the stored task state and the persisted findings. Read
-/// through the same services and repositories the Desktop uses, so it is the
-/// product's own record rather than a test-side reconstruction.
+/// The authoritative Services view of one finished task: the task state the
+/// session holds and the findings recorded against it. Read through the same
+/// services and repositories the Desktop uses, so it is the product's own record
+/// rather than a test-side reconstruction.
 struct ServicesRecord {
-    /// Lifecycle event kinds in sequence order.
-    lifecycle: Vec<String>,
-    /// The stored task's terminal status.
+    /// The task's terminal status.
     status: String,
-    /// The persisted result's status, on the result vocabulary (§3.5).
+    /// The result's status, on the result vocabulary (§3.5).
     result_status: String,
-    /// Stored progress counts, as the runtime left them.
+    /// Progress counts, as the runtime left them.
     completed: Option<u64>,
     total: Option<u64>,
-    /// Persisted findings as `(code, severity)`.
+    /// Recorded findings as `(code, severity)`.
     findings: Vec<(String, String)>,
     /// SHA-256 of the published SourceCode artifact, if one was published.
     source_sha256: Option<String>,
@@ -181,7 +174,7 @@ fn harness_run(home: &Path, class: &Path) -> (Outcome, ServicesRecord) {
         .result
         .get_result_for_task(&task_id)
         .expect("result query")
-        .expect("a result must be persisted for a terminal task");
+        .expect("a result must be recorded for a terminal task");
 
     let source_sha256 = published_source_hash(services, &task_id);
 
@@ -194,17 +187,6 @@ fn harness_run(home: &Path, class: &Path) -> (Outcome, ServicesRecord) {
         source_sha256,
     };
 
-    let history = SqliteTaskEventRepository::new(Arc::clone(&context.database))
-        .list(&task_id)
-        .expect("task history");
-    // The sequence must be dense and monotonic, or "append-only history" is a
-    // claim the storage does not keep (§17.4).
-    let expected: Vec<u64> = (1..=history.len() as u64).collect();
-    let actual: Vec<u64> = history.iter().map(|e| e.sequence).collect();
-    assert_eq!(
-        actual, expected,
-        "task history sequences are dense and ordered"
-    );
     let page = services
         .diagnostics_application
         .query(DiagnosticQuery {
@@ -223,10 +205,6 @@ fn harness_run(home: &Path, class: &Path) -> (Outcome, ServicesRecord) {
     findings.sort();
 
     let record = ServicesRecord {
-        lifecycle: history
-            .iter()
-            .map(|e| format!("{:?}", e.event_type))
-            .collect(),
         status: format!("{:?}", final_task.status),
         result_status: format!("{:?}", result.status),
         completed: final_task.progress.completed_units,
@@ -343,9 +321,9 @@ fn cli_decompile(home: &Path, class: &Path) -> Outcome {
     // helper the artifact service uses for its content addressing.
     let source_sha256 = exported_source_hash(&dest, &data);
 
-    // A decompilation must not leave a database behind — that is the whole point
-    // of the one-shot entry, and it is what makes the Desktop's stored path a
-    // genuinely different form rather than a duplicate.
+    // A decompilation must not leave anything behind except what it was asked to
+    // export: the one-shot entry owns no store, so the only residue is the source
+    // tree the user pointed at with `-o`.
     let residue = residue_of(home);
     assert!(
         residue.iter().all(|rel| rel.starts_with("src")),
@@ -394,8 +372,8 @@ fn residue_of(dir: &Path) -> Vec<String> {
 /// CLI binary (the Skill's path) produce byte-identical business semantics for
 /// the same input, because they share one Application Layer. This is the
 /// central "no three implementations" proof — and the two paths really are
-/// different: one persists a project, input, task, result and artifact; the
-/// other persists nothing at all and hands the same Java over as files.
+/// different: one drives a project, input, task, result and artifact through the
+/// services; the other is a one-shot run that hands the same Java over as files.
 #[test]
 fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     let class = nodebug_class("Minimal");
@@ -429,7 +407,7 @@ fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     assert_eq!(
         record.result_status,
         result_status_of_task(record.status.as_str()),
-        "the stored result projects the stored task status (§3.5)"
+        "the recorded result projects the recorded task status (§3.5)"
     );
 
     // The delivered Java is the *same* bytes in both: engine output is
@@ -447,79 +425,61 @@ fn ce001_services_harness_and_cli_agree_on_the_same_case() {
     assert_eq!(harness_hash.len(), 64, "sha256 hex digest");
 }
 
-// --- §16.2 / §16.3 Crash recovery over the real bootstrap -------------------
+// --- §16.2 / §16.3 Restart semantics over the real bootstrap -----------------
 
-fn running_task(id: &str) -> TaskRecord {
-    TaskRecord {
-        id: TaskId::from(id),
-        project_id: ProjectId::from("prj-crash"),
-        input_id: InputId::from("in-crash"),
-        status: TaskStatus::Running,
-        progress: Default::default(),
-        options: Default::default(),
-        task_type: TaskType::DecompileClass,
-        pipeline_version: "1.0.0".into(),
-        failure: None,
-        version: 0,
-        created_at: Timestamp::from_unix_millis(1_000),
-        started_at: Some(Timestamp::from_unix_millis(2_000)),
-        completed_at: None,
-    }
-}
-
-/// CE-002: an accepted task left `Running` by an unclean shutdown is never
-/// silently lost and never fabricated as `Completed`. A fresh bootstrap over
-/// the same data directory reconciles it to a definite, retryable terminal
-/// state, proving the §16.2 crash window "Pipeline 执行中 / Task 进入终态前"
-/// is handled end-to-end through the real composition root (not just the repo).
+/// CE-002: a restart carries nothing. The application owns no on-disk state, so
+/// the §16.2 crash window "Pipeline 执行中 / Task 进入终态前" cannot leave behind a
+/// task that is silently lost, resurrected or fabricated as `Completed` — there
+/// is no record to reconcile, and claiming one would be exactly the invention
+/// §16.3 forbids. Proven through the real composition root: a second bootstrap
+/// over the same directory starts from an empty store and wrote no residue to get
+/// there.
 #[test]
-fn ce002_restart_reconciles_a_running_task_and_never_marks_it_completed() {
+fn ce002_a_restart_carries_no_task_and_claims_nothing() {
     let home = tempfile::tempdir().expect("home");
 
-    // Session 1: start the real stack, then persist a task mid-flight (Running)
-    // as if the worker were killed while executing the pipeline.
-    {
-        let context =
-            ApplicationBootstrap::build(BootstrapOptions::for_test(home.path().to_path_buf()))
-                .expect("bootstrap ready");
-        let repo = SqliteTaskRepository::new(Arc::clone(&context.database));
-        repo.create(running_task("task-crash"))
-            .expect("persist running task");
-        context
-            .shutdown(ShutdownPolicy::Graceful)
-            .expect("shutdown session 1");
-    }
+    // Session 1: the real stack runs the business case to a terminal state.
+    let (outcome, record) = harness_run(home.path(), &nodebug_class("Minimal"));
+    assert_eq!(
+        outcome.run_status, record.status,
+        "session 1 reports the status its task finished in"
+    );
 
-    // Session 2: restart over the same directory. The composition root runs the
-    // startup recovery scan before scheduling anything (§15.2).
+    // Session 2: restart over the same directory. No startup recovery runs,
+    // because there is nothing to recover (§16.2).
     let context =
         ApplicationBootstrap::build(BootstrapOptions::for_test(home.path().to_path_buf()))
             .expect("bootstrap ready after restart");
-    let repo = SqliteTaskRepository::new(Arc::clone(&context.database));
-    let recovered = repo
-        .find(&TaskId::from("task-crash"))
-        .expect("find")
-        .expect("the accepted task must survive the restart (never silently lost)");
-
+    assert_eq!(
+        context
+            .services
+            .project
+            .list_projects(PageRequest::first(10))
+            .expect("list projects")
+            .total,
+        0,
+        "a restart must not resurrect the previous session's project"
+    );
+    assert_eq!(
+        context
+            .services
+            .diagnostics_application
+            .query(DiagnosticQuery::default())
+            .expect("query diagnostics")
+            .total,
+        0,
+        "an earlier process's findings are not reported as if they were this run's"
+    );
+    // The claim rests on nothing ever being written: the store paths stay absent.
     assert!(
-        recovered.status.is_terminal(),
-        "recovered task must land in a definite terminal state, got {:?}",
-        recovered.status
+        !context.paths.database.exists() && !context.paths.artifacts.exists(),
+        "a run created a store directory it reports as session-only"
     );
-    assert_ne!(
-        recovered.status,
-        TaskStatus::Completed,
-        "a task of unknown completion must never be reported as Completed (§16.3)"
+    assert!(
+        residue_of(home.path()).is_empty(),
+        "two sessions left {:?} behind",
+        residue_of(home.path())
     );
-    assert_ne!(
-        recovered.status,
-        TaskStatus::CompletedWithWarnings,
-        "an interrupted run is never a clean success"
-    );
-    // It is reconciled to a retryable failure carrying the interruption code.
-    assert_eq!(recovered.status, TaskStatus::Failed);
-    let failure = recovered.failure.expect("interruption must be recorded");
-    assert_eq!(failure.code, "CV-INF-TASK-003");
 
     context
         .shutdown(ShutdownPolicy::Graceful)
@@ -535,7 +495,7 @@ fn repo_file(rel: &str) -> String {
 }
 
 /// CE-003 (§15.3): the entry binaries only reach the product through
-/// Application + the public composition root — never the engine, the SQLite
+/// Application + the public composition root — never the engine, a storage
 /// driver, or the platform layer directly. This is what structurally forbids
 /// three separate business implementations.
 #[test]
@@ -548,8 +508,9 @@ fn ce003_cli_and_desktop_do_not_reach_into_lower_layers() {
             repo_file("../../apps/classveil-desktop/Cargo.toml"),
         ),
     ];
-    // Dependencies a product entry is forbidden to name directly: they would
-    // each enable an independent SQLite/engine/platform implementation.
+    // Dependencies a product entry is forbidden to name. The storage drivers were
+    // removed from this workspace entirely; the guard keeps them out, because each
+    // would enable an independent storage/engine/platform implementation.
     const FORBIDDEN: &[&str] = &[
         "classveil-engine",
         "classveil-domain",
@@ -582,7 +543,7 @@ fn ce003_cli_and_desktop_do_not_reach_into_lower_layers() {
 }
 
 /// CE-004 (§15.3 / §18.4): the Agent Skill never bypasses the CLI. It drives
-/// only the `classveil` command and never touches the database or storage
+/// only the `classveil` command and never reaches into storage or data-file
 /// internals; its safety notes declare the decompiled source untrusted.
 #[test]
 fn ce004_skill_only_drives_the_cli_and_never_the_database() {
@@ -656,7 +617,7 @@ fn jsonl_events(run: &Run) -> Vec<Value> {
 /// the final business state; this compares the *stream*, which is what an Agent
 /// consuming `--output jsonl` actually sees.
 ///
-/// The CLI persists no task row any more, so there is no shared database to read
+/// Neither entry leaves a record behind, so there is no shared store to read
 /// back. The Services half is an in-process run of the identical input, and what
 /// is being proven is the equivalence a stream consumer cares about: the events
 /// report the findings the engine produced and the status the run ended with.
@@ -801,46 +762,19 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_case() {
         Value::Bool(true),
         "`success` mirrors the status, and a published partial result is usable"
     );
-    // The lifecycle history is dense: a run started exactly once and landed in
-    // exactly one terminal event, and nothing the stream published is unrecorded.
-    assert_eq!(
-        record
-            .lifecycle
-            .iter()
-            .filter(|e| *e == "TaskStarted")
-            .count(),
-        1,
-        "one start is recorded for one streamed task_started"
-    );
-    let expected_terminal = format!("{:?}", event_type_for_status(TaskStatus::Partial));
-    assert_eq!(
-        record.lifecycle.last().map(String::as_str),
-        Some(expected_terminal.as_str()),
-        "the history's last event is the terminal one matching the status (§17.4)"
-    );
-    assert!(
-        record.lifecycle.first().map(String::as_str) == Some("TaskCreated"),
-        "history begins with the task's creation, got {:?}",
-        record.lifecycle
-    );
-    assert_eq!(
-        record
-            .lifecycle
-            .iter()
-            .filter(|e| **e == expected_terminal)
-            .count(),
-        1,
-        "a task has one terminal lifecycle event"
-    );
+    // The Services path reaches the same terminal status the stream published. The
+    // lifecycle history it used to append to no longer exists, so the status, the
+    // result roll-up and the findings are the whole of what either entry can
+    // honestly claim about a run — nothing here is reconstructed from a store.
     // The Services side may keep real unit counts; they must at least be honest.
     if let (Some(completed), Some(total)) = (record.completed, record.total) {
         assert!(
             completed <= total,
-            "stored progress {completed}/{total} cannot exceed its total"
+            "recorded progress {completed}/{total} cannot exceed its total"
         );
     }
 
-    // The diagnostics the run produced are both streamed and persisted: same
+    // The diagnostics the run produced are both streamed and recorded: same
     // codes, same severities, none invented and none omitted. Before M6-WF-07 the
     // pipeline kept only counts, so this set was empty for every real run.
     assert!(
@@ -860,7 +794,7 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_case() {
     streamed_findings.sort();
     assert_eq!(
         streamed_findings, record.findings,
-        "the streamed findings are exactly the persisted ones — no extras, none omitted"
+        "the streamed findings are exactly the recorded ones — no extras, none omitted"
     );
 
     // And the streamed run delivered the same Java the Services run published.
@@ -876,9 +810,9 @@ fn ce005_cli_jsonl_stream_matches_the_services_record_of_the_same_case() {
         record
             .source_sha256
             .expect("the services path published a SourceCode artifact"),
-        "a streamed run must write the content the stored path archived"
+        "a streamed run must write the content the services path archived"
     );
-    // Streaming changes nothing about persistence: still no database behind it.
+    // Streaming changes nothing about the footprint: nothing is written behind it.
     let residue = residue_of(home.path());
     assert!(
         residue.iter().all(|rel| rel.starts_with("stream-out")),
@@ -1267,12 +1201,14 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     for key in ["os", "architecture", "target"] {
         assert!(doctor.data()["platform"][key].is_string());
     }
-    // `data.schema_version` is the storage migration level (an integer) and the
-    // envelope's own `schema_version` is the contract version (a string); §2 warns
-    // against reading one as the other.
-    assert!(doctor.data()["schema_version"].is_number());
+    // There is no storage schema to report any more: `data.store` names the
+    // session store and `data.persistent` states that nothing outlives the run.
+    // The envelope's own `schema_version` is the contract version (a string); §2
+    // warns against reading the output contract version as a migration level.
+    assert_eq!(doctor.data()["store"], Value::String("memory".into()));
+    assert_eq!(doctor.data()["persistent"], Value::Bool(false));
     assert!(doctor.json()["schema_version"].is_string());
-    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+    for key in ["data_root", "config_dir", "logs"] {
         assert!(
             doctor.data()["paths"][key].is_string(),
             "`doctor` omits the documented `data.paths.{key}`"
@@ -1281,19 +1217,17 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
     let cfg = ctx.run_documented(&commands, &["config", "validate"], 3);
     assert_eq!(cfg.data()["valid"], Value::Bool(true));
     let paths = ctx.run_documented(&commands, &["config", "path"], 4);
-    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+    for key in ["data_root", "config_dir", "logs"] {
         assert!(
             paths.data()[key].is_string(),
             "`config path` omits the documented `data.{key}`"
         );
     }
-    // Booting the application is what creates the store, and these environment
-    // commands are the only documented ones allowed to.
+    // Reporting paths is all these commands do: booting the application creates
+    // no store, no directory and no file, which is the residue this asserts.
     assert!(
-        residue_of(home.path())
-            .iter()
-            .any(|rel| rel.ends_with(".sqlite")),
-        "the environment workflow did not create the data root it reports: {:?}",
+        residue_of(home.path()).is_empty(),
+        "the environment workflow wrote {:?} into its data root",
         residue_of(home.path())
     );
 
@@ -1554,9 +1488,10 @@ fn ce006_skill_documented_commands_drive_the_real_binary_end_to_end() {
         "following the Skill documents and the Desktop's Application Services path must agree"
     );
 
-    // 10. The one-shot half of the documented surface persists nothing, which is
-    //     what keeps the stored path a genuinely different form (§15.2). Run in a
-    //     data root nothing has booted in yet.
+    // 10. The one-shot half of the documented surface leaves no footprint at all,
+    //     which is what separates it from the Desktop's form by what it hands back
+    //     rather than by what it writes down (§15.2). Run in a data root nothing
+    //     has booted in yet.
     let one_shot = tempfile::tempdir().expect("one-shot doc home");
     let mut driven = 0_usize;
     for (index, cmd) in commands.iter().enumerate() {

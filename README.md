@@ -15,9 +15,10 @@ workbench built with Rust.
 ## Technology
 
 - Rust (Edition 2024, pinned toolchain via `rust-toolchain.toml`)
-- egui / eframe (Desktop, introduced in later milestones)
+- gpui (Desktop; migrated from egui/eframe, JRX-TECH-013 ADR-013)
 - clap (CLI, introduced in later milestones)
-- SQLite (persistence, introduced in later milestones)
+- In-memory session state (no persistence: no SQLite, no artifact files, no log
+  files — JRX-TECH-010 ADR-012)
 
 ## Workspace Layout
 
@@ -25,7 +26,7 @@ workbench built with Rust.
 crates/classveil-domain          Domain concepts and rules
 crates/classveil-engine          Core decompilation engine
 crates/classveil-application     Application services and use cases
-crates/classveil-infrastructure  Persistence, storage, logging adapters
+crates/classveil-infrastructure  Runtime, logging and in-memory repository adapters
 crates/classveil-platform        OS capability abstraction
 apps/classveil-cli               CLI entry (binary: classveil)
 apps/classveil-desktop           Desktop entry (binary: classveil-desktop)

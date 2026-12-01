@@ -33,8 +33,8 @@ pub enum OutputFormat {
     about = "Java decompiler — point it at a class, JAR or directory"
 )]
 pub struct Cli {
-    /// Data root for `config` and `doctor`, which report the persisted
-    /// environment; the decompilation commands never read or write it (§5.1).
+    /// Data root for `config` and `doctor`, which report the environment and the
+    /// resolved configuration; the decompilation commands never read or write it (§5.1).
     #[arg(long, global = true)]
     pub home: Option<PathBuf>,
     /// Output format; defaults to `human` (§5.2).

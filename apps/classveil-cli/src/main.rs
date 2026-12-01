@@ -3,7 +3,7 @@
 //! Startup boundary: resolve global options, build the composition root the
 //! command actually needs — the store-free one-shot pipeline for anything that
 //! turns class bytes into Java, the full `ApplicationContext` for the commands
-//! that report on the persisted environment — then format the result and
+//! that report on the running environment — then format the result and
 //! translate it into an exit code. Results and JSON go to stdout; logs,
 //! progress and human errors go to stderr (§14.4).
 
@@ -50,15 +50,21 @@ fn main() -> ExitCode {
 
     // Composition root: which of the two the command runs against.
     let options = bootstrap_options(&cli);
-    if commands::needs_store(&cli.command) {
-        return run_stored(&cli, options, &label, &request_id);
+    if commands::needs_services(&cli.command) {
+        return run_with_services(&cli, options, &label, &request_id);
     }
     run_oneshot(&cli, options, &label, &request_id)
 }
 
-/// Runs a command that reports on the persisted environment: directories, the
-/// database, the artifact store and the runtimes are all part of its answer.
-fn run_stored(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &str) -> ExitCode {
+/// Runs a command that reports on the environment: the resolved configuration,
+/// the derived paths and the assembled services are part of its answer. Like
+/// every other path here, it writes nothing.
+fn run_with_services(
+    cli: &Cli,
+    options: BootstrapOptions,
+    label: &str,
+    request_id: &str,
+) -> ExitCode {
     let context = match ApplicationBootstrap::build(options) {
         Ok(context) => context,
         Err(startup) => {
@@ -68,7 +74,7 @@ fn run_stored(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &st
         }
     };
 
-    let result = commands::dispatch_stored(&context, &cli.command, cli.output);
+    let result = commands::dispatch_services(&context, &cli.command, cli.output);
     let exit = emit_result(cli, label, request_id, result);
 
     if let Err(shutdown) = context.shutdown(ShutdownPolicy::Graceful) {
@@ -80,9 +86,9 @@ fn run_stored(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &st
     code(exit)
 }
 
-/// Runs a command that turns class bytes into Java. The store-free composition
-/// opens no database, creates no directories and starts no runtime, so a
-/// decompilation leaves exactly what the user asked for and nothing else.
+/// Runs a command that turns class bytes into Java. The lightweight composition
+/// resolves no paths and starts no runtime or service layer, so a decompilation
+/// leaves exactly what the user asked for and nothing else.
 fn run_oneshot(cli: &Cli, options: BootstrapOptions, label: &str, request_id: &str) -> ExitCode {
     let context = match ApplicationBootstrap::build_oneshot(&options) {
         Ok(context) => std::sync::Arc::new(context),

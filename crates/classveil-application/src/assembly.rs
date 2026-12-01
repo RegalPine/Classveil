@@ -65,19 +65,19 @@ pub struct ApplicationServices {
 
 /// Every port the services need, supplied by the composition root (§16.2).
 pub struct ServiceDependencies {
-    /// Project persistence.
+    /// Project store (session).
     pub projects: Arc<dyn ProjectRepository>,
-    /// Input persistence.
+    /// Input store (session).
     pub inputs: Arc<dyn InputRepository>,
-    /// Task persistence.
+    /// Task store (session).
     pub tasks: Arc<dyn TaskRepository>,
-    /// Result persistence.
+    /// Result store (session).
     pub results: Arc<dyn ResultRepository>,
-    /// Artifact persistence.
+    /// Artifact store (session).
     pub artifacts: Arc<dyn ArtifactRepository>,
-    /// Diagnostic persistence.
+    /// Diagnostic store (session).
     pub diagnostics: Arc<dyn DiagnosticRepository>,
-    /// Configuration persistence.
+    /// Configuration store (session).
     pub configuration: Arc<dyn ConfigurationRepository>,
     /// Artifact content reader.
     pub artifact_storage: Arc<dyn ArtifactStorageReader>,
@@ -91,14 +91,14 @@ pub struct ServiceDependencies {
     pub pipeline: Arc<dyn PipelineExecutionPort>,
     /// Input scanning (JRX-M5-WF-103).
     pub scanner: Arc<dyn InputScannerPort>,
-    /// Structured result persistence (JRX-M5-WF-106 §8.1).
+    /// Structured result store (JRX-M5-WF-106 §8.1).
     pub rich_results: Arc<dyn RichResultRepository>,
     /// Structured result queries (JRX-M5-WF-106 §8.2).
     pub result_queries: Arc<dyn ResultQueryRepository>,
     /// In-flight cancellation registry shared with the pipeline adapter
     /// (JRX-M5-WF-105 §14).
     pub cancellation: CancellationRegistry,
-    /// Artifact lifecycle persistence (JRX-M5-WF-107 §11.1).
+    /// Artifact lifecycle store (JRX-M5-WF-107 §11.1).
     pub artifact_lifecycle: Arc<dyn ArtifactLifecycleRepository>,
     /// Artifact publication idempotency ledger (JRX-M5-WF-107 §11.3).
     pub artifact_publications: Arc<dyn ArtifactPublicationRepository>,
@@ -109,7 +109,7 @@ pub struct ServiceDependencies {
     /// Concrete id generator (not just the port trait) required by the
     /// artifact service to mint `PublicationId`s.
     pub ids_concrete: Arc<IdGenerator>,
-    /// Unified diagnostic persistence (JRX-M5-WF-108 §12.1).
+    /// Unified diagnostic store (JRX-M5-WF-108 §12.1).
     pub diagnostics_rich: Arc<dyn UnifiedDiagnosticRepository>,
 }
 

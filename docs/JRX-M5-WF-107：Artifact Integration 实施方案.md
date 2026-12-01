@@ -1,5 +1,9 @@
 # JRX-M5-WF-107：Artifact Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本工作包的磁盘产物库已整体删除：不建 artifacts 目录、
+> 不写内容寻址对象、无 `storage_ref` 落盘、无 GC 与完整性校验作业；产物字节只活在内存仓库里，
+> 要拿到文件必须走显式导出（`decompile -o`）。Artifact 模型、摘要算法与导出布局规则仍有效。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-107

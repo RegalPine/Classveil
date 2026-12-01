@@ -1,32 +1,20 @@
 //! Application ports implemented by Infrastructure (JRX-TECH-003 §4.3,
 //! JRX-M5-WF-101 §3.1).
 //!
-//! Application depends only on these abstractions; the concrete SQLite,
-//! filesystem and runtime adapters live in Infrastructure. WF-101 fixes the
-//! initialization/lifecycle contract only — the full service surface arrives
-//! in WF-102 and the pipeline/task contracts in WF-104/WF-105.
-
-use std::path::Path;
+//! Application depends only on these abstractions; the concrete runtime adapters
+//! live in Infrastructure. WF-101 fixes the initialization/lifecycle contract
+//! only — the full service surface arrives in WF-102 and the pipeline/task
+//! contracts in WF-104/WF-105.
+//!
+//! The store ports this module used to declare (`DatabasePort`,
+//! `ArtifactStoragePort`) are gone. They existed so Infrastructure could swap a
+//! SQLite handle or a filesystem artifact root behind the Application layer; there
+//! is no such handle to swap any more, and a port with no implementation left
+//! behind would only suggest that persistence is reachable.
 
 use crate::error::ApplicationError;
 
 use super::lifecycle::ShutdownPolicy;
-
-/// Persistent metadata store (SQLite in Infrastructure).
-pub trait DatabasePort: Send + Sync {
-    /// Schema/migration version currently applied.
-    fn schema_version(&self) -> i64;
-    /// Applies migrations, creating the schema if absent.
-    fn migrate(&self) -> Result<(), ApplicationError>;
-}
-
-/// Artifact content store (filesystem in Infrastructure).
-pub trait ArtifactStoragePort: Send + Sync {
-    /// Root directory holding artifact content.
-    fn root(&self) -> &Path;
-    /// Ensures the storage layout exists without scanning content (§14).
-    fn prepare(&self) -> Result<(), ApplicationError>;
-}
 
 /// Background task execution runtime (thread pool + queue).
 pub trait TaskRuntimePort: Send + Sync {

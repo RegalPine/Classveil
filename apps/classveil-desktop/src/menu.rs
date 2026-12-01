@@ -3,6 +3,8 @@
 //! Like [`crate::commands`], this module is *pure data*: which titles exist, what
 //! each row is called and what pressing it runs are decided here so headless CI
 //! can gate the menu bar (§11.1). `app` only projects [`entries`] into elements.
+//! The editor tab's right-click menu is the same kind of table — [`tab_entries`]
+//! decides its rows from the strip's shape, and the same two rules apply to it.
 //!
 //! Two rules make the bar honest rather than decorative:
 //!
@@ -90,6 +92,26 @@ pub enum Run {
     Region(Region),
     /// Runs one export.
     Export(Export),
+    /// Closes tabs, in [`tab_entries`]'s sense of *which* ones.
+    Tab(TabCommand),
+}
+
+/// A row of an editor tab's context menu.
+///
+/// The command names an operation, never a tab: the shell holds the tab the
+/// reader right-clicked, because a menu row is drawn long after the strip order
+/// that positioned it ([`crate::state::DesktopState::close_other_tabs`] and
+/// friends take the id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabCommand {
+    /// Closes the tab the menu was opened on.
+    Close,
+    /// Closes every other tab.
+    CloseOthers,
+    /// Closes the tabs to its right.
+    CloseToRight,
+    /// Closes all of them.
+    CloseAll,
 }
 
 /// One row of one menu.
@@ -132,6 +154,40 @@ impl Entry {
         self.group = true;
         self
     }
+
+    /// A tab-menu row bound to a batch close, which no shortcut can express —
+    /// ⌘W closes the *focused* tab, while this row closes the tab under the
+    /// pointer. It therefore prints no accelerator.
+    fn tab(label: &'static str, command: TabCommand) -> Self {
+        Self::new(label, Run::Tab(command))
+    }
+}
+
+/// The rows of an editor tab's context menu, in draw order (VS Code's own set,
+/// minus 固定 which this viewer has no pin state for).
+///
+/// `open` is how many tabs the strip holds and `index` the slot this tab sits
+/// in; `focused` says whether it is the active one. Both numbers exist to keep
+/// un-backable rows off the menu (§12.2): one tab cannot have an other, a last
+/// tab cannot have a right, and the row that closes the focused tab is the row
+/// ⌘W already runs, so it is drawn as a keyed row rather than as a copy.
+#[must_use]
+pub fn tab_entries(open: usize, index: usize, focused: bool) -> Vec<Entry> {
+    let close = if focused {
+        Entry::keyed("关闭", Action::CloseTab)
+    } else {
+        Entry::tab("关闭", TabCommand::Close)
+    };
+    let mut rows = vec![close];
+    if open < 2 {
+        return rows;
+    }
+    rows.push(Entry::tab("关闭其他", TabCommand::CloseOthers).grouped());
+    if index + 1 < open {
+        rows.push(Entry::tab("关闭右侧的编辑器", TabCommand::CloseToRight));
+    }
+    rows.push(Entry::tab("全部关闭", TabCommand::CloseAll));
+    rows
 }
 
 /// The rows of one menu, in draw order.
@@ -151,7 +207,7 @@ pub fn entries(menu: Menu) -> Vec<Entry> {
             Entry::keyed("在源码中查找", Action::FindFocus),
             Entry::keyed("查找下一个", Action::FindNext),
             Entry::keyed("查找上一个", Action::FindPrev),
-            Entry::keyed("复制路径", Action::CopyPath).grouped(),
+            Entry::keyed("复制", Action::CopyPath).grouped(),
             Entry::keyed("粘贴路径", Action::PastePath),
         ],
         Menu::View => vec![
@@ -183,6 +239,11 @@ pub fn all_entries() -> Vec<(Menu, Entry)> {
 mod tests {
     use super::*;
     use crate::commands::bound_actions;
+
+    /// The rows' labels, in draw order — what a reader would see.
+    fn labels(rows: &[Entry]) -> Vec<&str> {
+        rows.iter().map(|entry| entry.label).collect()
+    }
 
     #[test]
     fn every_menu_has_rows() {
@@ -266,5 +327,66 @@ mod tests {
     fn the_labels_are_the_language_pack() {
         let titles: Vec<&str> = Menu::ALL.iter().map(|menu| menu.label()).collect();
         assert_eq!(titles, vec!["文件", "编辑", "视图", "转到", "运行"]);
+    }
+
+    #[test]
+    fn a_single_tab_menu_only_offers_close() {
+        // One tab has no other, no right and no all beyond itself; drawing those
+        // rows would be three ways of doing what the first row already does.
+        assert_eq!(labels(&tab_entries(1, 0, true)), vec!["关闭"]);
+    }
+
+    #[test]
+    fn the_middle_tab_of_three_gets_the_whole_set() {
+        assert_eq!(
+            labels(&tab_entries(3, 1, true)),
+            vec!["关闭", "关闭其他", "关闭右侧的编辑器", "全部关闭"]
+        );
+    }
+
+    #[test]
+    fn a_last_tab_is_never_offered_a_right_it_does_not_have() {
+        assert_eq!(
+            labels(&tab_entries(3, 2, true)),
+            vec!["关闭", "关闭其他", "全部关闭"]
+        );
+    }
+
+    #[test]
+    fn an_unfocused_tab_close_prints_no_shortcut_it_cannot_honour() {
+        // ⌘W closes the *focused* tab. A 关闭 row on a tab the reader has not
+        // focused runs a different command, so it cannot claim the key.
+        let rows = tab_entries(2, 0, false);
+        assert_eq!(rows[0].run, Run::Tab(TabCommand::Close));
+        assert_eq!(rows[0].key, None);
+        let rows = tab_entries(2, 0, true);
+        assert_eq!(rows[0].run, Run::Key(Action::CloseTab));
+        assert_eq!(rows[0].key, Some(Action::CloseTab));
+    }
+
+    #[test]
+    fn every_shape_of_tab_menu_is_printable() {
+        // Four positions across three sizes: labels are never blank, never twice
+        // the same, and an accelerator only ever names the action the row runs.
+        for (open, index, focused) in [
+            (1, 0, true),
+            (2, 0, false),
+            (2, 1, true),
+            (3, 0, true),
+            (3, 2, false),
+        ] {
+            let rows = tab_entries(open, index, focused);
+            for (at, entry) in rows.iter().enumerate() {
+                assert!(!entry.label.is_empty());
+                assert!(
+                    !rows[..at].iter().any(|other| other.label == entry.label),
+                    "a tab menu repeats {:?}",
+                    entry.label
+                );
+                if let Some(key) = entry.key {
+                    assert_eq!(entry.run, Run::Key(key));
+                }
+            }
+        }
     }
 }

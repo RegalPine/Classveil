@@ -5,7 +5,8 @@
 //! display**: [`bootstrap`], [`state`], [`message`], [`outline`], [`runtime`],
 //! [`filedialog`] (its pick *decisions* are pure; only the OS call is not),
 //! [`commands`] (the shortcut table), [`menu`] (the menu bar table), [`style`]
-//! (the design tokens) and [`view`]
+//! (the design tokens), [`selection`] (the editor's text range, as two points)
+//! and [`view`]
 //! depend only on `classveil-application` / `classveil-infrastructure` / each
 //! other, never on a UI framework (§11.1, §15.2).
 //! [`app`] (the gpui `Render` view) owns the workbench shell; the rendering it
@@ -50,6 +51,7 @@ pub mod message;
 pub mod outline;
 pub mod pages;
 pub mod runtime;
+pub mod selection;
 pub mod state;
 pub mod style;
 pub mod view;

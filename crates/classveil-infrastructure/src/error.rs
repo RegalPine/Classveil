@@ -1,28 +1,19 @@
 //! Infrastructure-layer errors (WF-005).
 //!
-//! Storage and persistence failures keep the original IO error source.
-//! Platform errors are converted at the adapter boundary with the full
-//! chain preserved (Platform -> Infrastructure -> Application).
+//! Filesystem and resource failures keep the original IO error source — there is
+//! no database behind this type any more. Platform errors are converted at the
+//! adapter boundary with the full chain preserved
+//! (Platform -> Infrastructure -> Application).
 
 use classveil_platform::PlatformError;
 use thiserror::Error;
 
-/// External resource and persistence failures.
+/// External resource and filesystem failures.
 #[derive(Debug, Error)]
 pub enum InfrastructureError {
-    /// An artifact or file storage operation failed.
+    /// A file or directory operation failed.
     #[error("Storage operation failed: {reason}")]
     StorageFailed {
-        /// Adapter-provided failure description.
-        reason: String,
-        /// Original IO error when available.
-        #[source]
-        source: Option<std::io::Error>,
-    },
-
-    /// A persistence (database) operation failed.
-    #[error("Persistence operation failed: {reason}")]
-    PersistenceFailed {
         /// Adapter-provided failure description.
         reason: String,
         /// Original IO error when available.
@@ -45,7 +36,6 @@ impl InfrastructureError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::StorageFailed { .. } => "CV-INF-STO-001",
-            Self::PersistenceFailed { .. } => "CV-INF-STO-002",
             Self::ResourceUnavailable => "CV-INF-RES-001",
             Self::Platform(source) => source.code(),
         }

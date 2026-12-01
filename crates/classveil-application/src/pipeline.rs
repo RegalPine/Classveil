@@ -299,9 +299,9 @@ pub struct ClassPipelineResult {
     /// Package the class sits in, `None` for a default-package class (§5.6).
     ///
     /// Reported by the pipeline because the class's own binary name states it; the
-    /// result store persists it so every consumer — CLI `result show`, the desktop
+    /// result store records it so every consumer — CLI `result show`, the desktop
     /// package tree, an Agent reading a result back — groups classes without having
-    /// to re-derive the answer. `#[serde(default)]` keeps results stored before the
+    /// to re-derive the answer. `#[serde(default)]` keeps payloads written before the
     /// field existed readable.
     #[serde(default)]
     pub package_name: Option<String>,

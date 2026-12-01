@@ -56,13 +56,15 @@ pub struct BootstrapOptions {
     pub config_path: Option<PathBuf>,
     /// Explicit workspace directory override.
     pub workspace_path: Option<PathBuf>,
-    /// Explicit data root override (database, artifacts, logs live under it).
+    /// Explicit data root override. It is reported and never populated: the
+    /// session keeps its state in the process.
     pub data_path: Option<PathBuf>,
     /// Explicit log level override.
     pub log_level: Option<LogLevel>,
-    /// Explicit database file override.
+    /// Explicit database file override. Inert: it only shapes the reported path.
     pub database_path: Option<PathBuf>,
-    /// Explicit artifact directory override.
+    /// Explicit artifact directory override. Inert: it only shapes the reported
+    /// path.
     pub artifact_path: Option<PathBuf>,
     /// Whether the M4 source-recovery stages are enabled.
     pub enable_recovery: bool,

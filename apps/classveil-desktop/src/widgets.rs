@@ -33,9 +33,10 @@ pub mod theme;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, Corners, Div, Edges, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Point, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px, size,
+    App, Bounds, ClickEvent, Corners, Div, Edges, ElementId, Entity, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, StyledText, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::style::{self, Palette, Rgb, Tone, layout, radius, space, text};
@@ -50,6 +51,11 @@ pub type Click = std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub fn on(handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Click {
     std::rc::Rc::new(handler)
 }
+
+/// A right-press callback. It carries the pointer's window position and nothing
+/// else, because a context menu's only geometry is where the reader pressed —
+/// gpui 0.2.2 gives a paint-time caller no way to read a sibling div's bounds.
+pub type Secondary = std::rc::Rc<dyn Fn(Point<Pixels>, &mut App)>;
 
 /// A [`Click`] that runs a shell method on the workbench and repaints it.
 ///
@@ -655,7 +661,91 @@ pub fn button_mark(
 fn with_press(base: Stateful<Div>, handler: Option<Click>) -> Stateful<Div> {
     match handler {
         Some(handler) => base.cursor_pointer().on_click(move |event, window, cx| {
+            // gpui 0.2.2 runs a div's click listener whichever button went up, so a
+            // right-press would fire the control's ordinary action on its way to
+            // opening a context menu. Only the left button presses a control.
+            if event.is_right_click() {
+                return;
+            }
             handler(event, window, cx);
+        }),
+        None => base,
+    }
+}
+
+/// A [`Secondary`] that runs a shell method on the workbench and repaints it, the
+/// same contract [`press`] holds for a left click.
+pub fn press_secondary(
+    entity: Entity<crate::app::Workbench>,
+    handler: impl Fn(&mut crate::app::Workbench, Point<Pixels>, &mut App) + 'static,
+) -> Secondary {
+    std::rc::Rc::new(move |at, app| {
+        entity.update(app, |this, cx| {
+            handler(this, at, cx);
+            cx.notify();
+        });
+    })
+}
+
+/// A mouse-down handler that runs a shell method with the pointer's position and
+/// the press's click count, then repaints — the mouse twin of [`press`].
+///
+/// Bound on the *down* event rather than through a [`Click`] because a text
+/// selection has to be planted where the finger lands: a click event only arrives
+/// when it lifts, which would leave the band half a gesture behind the reader.
+pub fn press_at(
+    entity: Entity<crate::app::Workbench>,
+    handler: impl Fn(&mut crate::app::Workbench, Point<Pixels>, usize, &mut Window, &mut App) + 'static,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    move |event, window, app| {
+        let (at, clicks) = (event.position, event.click_count);
+        entity.update(app, |this, cx| {
+            handler(this, at, clicks, window, cx);
+            cx.notify();
+        });
+    }
+}
+
+/// A mouse-move handler that carries the pointer's position, for the drag a
+/// [`press_at`] started. Moves arrive whether or not a button is down, so the
+/// shell's own drag flag is what decides whether one means anything (§12.1).
+pub fn drag_to(
+    entity: Entity<crate::app::Workbench>,
+    handler: impl Fn(&mut crate::app::Workbench, Point<Pixels>, &mut Window, &mut App) + 'static,
+) -> impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static {
+    move |event, window, app| {
+        let at = event.position;
+        entity.update(app, |this, cx| {
+            handler(this, at, window, cx);
+            cx.notify();
+        });
+    }
+}
+
+/// A mouse-up handler. Every drag needs one: a release that lands outside the
+/// control — past the window's edge, over another pane — never reaches the
+/// [`drag_to`] it left behind, so without this the shell would go on treating an
+/// ordinary hover as a drag the moment the pointer came back.
+pub fn release(
+    entity: Entity<crate::app::Workbench>,
+    handler: impl Fn(&mut crate::app::Workbench, &mut Window, &mut App) + 'static,
+) -> impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static {
+    move |_event, window, app| {
+        entity.update(app, |this, cx| {
+            handler(this, window, cx);
+            cx.notify();
+        });
+    }
+}
+
+/// Attaches a right-press handler. Bound on mouse *down* rather than on the click
+/// event, because a context menu belongs under the finger the moment it presses —
+/// waiting for the release would make the menu answer to a gesture the reader has
+/// already moved on from.
+fn with_secondary(base: Div, handler: Option<Secondary>) -> Div {
+    match handler {
+        Some(handler) => base.on_mouse_down(MouseButton::Right, move |event, _window, app| {
+            handler(event.position, app);
         }),
         None => base,
     }
@@ -703,6 +793,207 @@ pub enum Depth {
     },
 }
 
+/// One tree row's label: the text, plus the colour runs that say what each part
+/// of it *is*.
+///
+/// Kept as a single element rather than a row of child spans, because gpui's
+/// `truncate()` clips the element it is set on and nothing deeper: an outline
+/// row's declaration split across nested divs would hard-cut instead of
+/// ellipsising (§12.1). A run overrides a colour and nothing else — the size and
+/// family stay the row's, so a label cannot drift from the type scale.
+#[derive(Debug, Clone)]
+pub struct Label {
+    text: SharedString,
+    /// The ink for the text no span covers. `None` is the row's own state ink.
+    base: Option<Rgb>,
+    spans: Vec<(Range<usize>, Rgb)>,
+}
+
+impl Label {
+    /// Text in the row's own ink: a document name, or anything whose internals
+    /// say nothing about what it is.
+    pub fn plain(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            base: None,
+            spans: Vec::new(),
+        }
+    }
+
+    /// The whole label in one ink — a row that should sit *behind* its siblings,
+    /// like a package name beside the types it holds.
+    pub fn in_ink(text: impl Into<SharedString>, ink: Rgb) -> Self {
+        Self {
+            text: text.into(),
+            base: Some(ink),
+            spans: Vec::new(),
+        }
+    }
+
+    /// `head` in `head_ink` then `tail` in `tail_ink`, painted as one label.
+    ///
+    /// The two-part form a structure row needs: what the symbol *is* takes the
+    /// reader's eye, and the declaration it came from stays quiet behind it. An
+    /// empty half contributes no run.
+    #[must_use]
+    pub fn split(head: &str, head_ink: Rgb, tail: &str, tail_ink: Rgb) -> Self {
+        let mut text = String::with_capacity(head.len() + tail.len());
+        text.push_str(head);
+        let boundary = text.len();
+        text.push_str(tail);
+        let mut spans = Vec::new();
+        if !head.is_empty() {
+            spans.push((0..boundary, head_ink));
+        }
+        if !tail.is_empty() {
+            spans.push((boundary..text.len(), tail_ink));
+        }
+        Self {
+            text: text.into(),
+            base: None,
+            spans,
+        }
+    }
+
+    /// The text as one label with the whole span put in `ink`.
+    ///
+    /// The span is optional because the caller's decision about *where* the symbol
+    /// sits is often a search that can miss: a label with no place to put its ink
+    /// stays entirely in `base_ink` rather than colouring something it guessed.
+    #[must_use]
+    pub fn spanned(
+        text: impl Into<SharedString>,
+        base_ink: Rgb,
+        span: impl Into<Option<Range<usize>>>,
+        span_ink: Rgb,
+    ) -> Self {
+        let text: SharedString = text.into();
+        let spans = span
+            .into()
+            .filter(|range| range.start < range.end && range.end <= text.len())
+            .map(|range| vec![(range, span_ink)])
+            .unwrap_or_default();
+        Self {
+            text,
+            base: Some(base_ink),
+            spans,
+        }
+    }
+
+    /// Cap the label at `keep` characters, marking the cut with an ellipsis and
+    /// keeping the colour runs honest about what survived.
+    ///
+    /// Truncation has to be decided *with* the spans rather than after them: a run
+    /// pointing into text the ellipsis replaced would no longer tile the label, and
+    /// `with_highlights` refuses that. A symbol name cut in half loses its run
+    /// outright — the row shows what is really there instead of colouring a
+    /// fragment the reader cannot resolve (§9.3).
+    #[must_use]
+    pub fn fitted(self, keep: usize) -> Self {
+        if self.text.chars().count() <= keep {
+            return self;
+        }
+        let kept_text = fit_text(self.text(), keep);
+        let head = kept_text.strip_suffix('…').unwrap_or(&kept_text);
+        // How much of the original the ellipsis stands in for. Counted as the
+        // longest common prefix rather than as `head.len()`, because `fit_text`
+        // also trims the whitespace the cut exposed.
+        let kept = self
+            .text
+            .bytes()
+            .zip(head.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let spans = self
+            .spans
+            .into_iter()
+            .filter_map(|(range, ink)| {
+                let end = range.end.min(kept);
+                (range.start < end).then_some((range.start..end, ink))
+            })
+            .collect();
+        Self {
+            text: kept_text.into(),
+            base: self.base,
+            spans,
+        }
+    }
+
+    /// The label's text, for a caller that has to measure or truncate it first.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The runs as gpui wants them: every byte of the text covered exactly once,
+    /// in order, which is what `with_highlights` insists on.
+    fn runs(&self) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut runs = Vec::with_capacity(self.spans.len() + 1);
+        let mut cursor = 0usize;
+        for (range, ink) in &self.spans {
+            let start = range.start.clamp(cursor, self.text.len());
+            let end = range.end.clamp(start, self.text.len());
+            if start > cursor {
+                runs.push((cursor..start, self.base_style()));
+            }
+            if end > start {
+                runs.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(theme::ink(*ink)),
+                        ..Default::default()
+                    },
+                ));
+            }
+            cursor = end;
+        }
+        if cursor < self.text.len() {
+            runs.push((cursor..self.text.len(), self.base_style()));
+        }
+        runs
+    }
+
+    /// The style of the text no span claims: the row's own ink, or the label's.
+    fn base_style(&self) -> HighlightStyle {
+        HighlightStyle {
+            color: self.base.map(theme::ink),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&'static str> for Label {
+    fn from(text: &'static str) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<SharedString> for Label {
+    fn from(text: SharedString) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl IntoElement for Label {
+    type Element = StyledText;
+
+    fn into_element(self) -> Self::Element {
+        let runs = self.runs();
+        let text = StyledText::new(self.text);
+        if runs.is_empty() {
+            text
+        } else {
+            text.with_highlights(runs)
+        }
+    }
+}
+
 /// One row of a nesting tree: [`list_row`] plus an indent step and, for a node,
 /// a disclosure chevron that answers on its own.
 ///
@@ -719,7 +1010,7 @@ pub fn tree_row(
     id: impl Into<ElementId>,
     p: &Palette,
     mark: Mark,
-    label: impl Into<SharedString>,
+    label: impl Into<Label>,
     at: Depth,
     state: RowState,
     handler: Option<Click>,
@@ -842,6 +1133,11 @@ pub fn tab_is_closable(close: &Option<Click>) -> bool {
 /// would make every close also activate the tab it sits in. With no close
 /// handler the box is not drawn at all — a dead icon would be a false
 /// affordance (§12.2).
+///
+/// `menu` is the right-press. It is hung on the tab's own strip rather than on
+/// either child: the whole tab is a context menu's target, the close box included,
+/// and a child would have to hand the press back to the tab for that to work —
+/// which gpui's events cannot do.
 pub fn editor_tab(
     id: impl Into<ElementId>,
     p: &Palette,
@@ -849,6 +1145,7 @@ pub fn editor_tab(
     active: bool,
     activate: Option<Click>,
     close: Option<Click>,
+    menu: Option<Secondary>,
 ) -> Div {
     let id = id.into();
     let strip = div()
@@ -876,6 +1173,7 @@ pub fn editor_tab(
     } else {
         strip
     };
+    let strip = with_secondary(strip, menu);
     let strip = strip.child(
         with_press(
             div()
@@ -1747,7 +2045,7 @@ mod tests {
                 RowState::Active,
                 None,
             );
-            let _ = editor_tab("tab", p, "Foo.java", true, None, None);
+            let _ = editor_tab("tab", p, "Foo.java", true, None, None, None);
             let _ = breadcrumb(p, &["com.demo".to_owned(), String::new()]);
             let _ = activity_icon("rail", p, Mark::Code, true, None);
             let _ = status_item("status", p, Mark::None, None, "行 1–150", None);
@@ -1765,13 +2063,107 @@ mod tests {
     }
 
     #[test]
+    fn a_labels_runs_tile_its_text() {
+        // `StyledText::with_highlights` paints a run only where the ranges cover the
+        // string without gaps or overlaps, so tiling is the contract the label
+        // builder exists to guarantee. Asserted on all four shapes.
+        let tiled = |label: &Label| {
+            let runs = label.runs();
+            let mut cursor = 0usize;
+            for (range, _) in &runs {
+                assert_eq!(range.start, cursor, "a gap would inherit the wrong ink");
+                assert!(range.end > range.start, "an empty run paints nothing");
+                cursor = range.end;
+            }
+            assert_eq!(cursor, label.text().len(), "the tail would be unstyled");
+            runs.into_iter()
+                .map(|(_, style)| style.color)
+                .collect::<Vec<_>>()
+        };
+        let plain = Label::plain("Foo.java");
+        assert_eq!(tiled(&plain), vec![None], "plain text keeps the row's ink");
+        let quiet = Label::in_ink("com.demo", DARK.description);
+        assert_eq!(tiled(&quiet), vec![Some(theme::ink(DARK.description))]);
+        let type_row = Label::split("class ", DARK.description, "Greeter", DARK.symbols.r#type);
+        assert_eq!(
+            tiled(&type_row),
+            vec![
+                Some(theme::ink(DARK.description)),
+                Some(theme::ink(DARK.symbols.r#type)),
+            ]
+        );
+        let member = Label::spanned(
+            "private int count",
+            DARK.description,
+            12..17,
+            DARK.symbols.field,
+        );
+        assert_eq!(
+            tiled(&member),
+            vec![
+                Some(theme::ink(DARK.description)),
+                Some(theme::ink(DARK.symbols.field)),
+            ]
+        );
+    }
+
+    #[test]
+    fn fitting_a_label_colours_only_what_it_keeps() {
+        let declaration = "public static void main(java.lang.String[] args)";
+        // The name sits past the cut, so the truncated row goes entirely to the
+        // quiet ink: colouring `…` as a method name would claim more than is shown.
+        let cut =
+            Label::spanned(declaration, DARK.description, 19..23, DARK.symbols.method).fitted(20);
+        assert!(cut.text().ends_with('…'));
+        assert!(cut.text().chars().count() <= 20);
+        assert_eq!(cut.spans, Vec::new(), "a cut run must not survive");
+        assert_eq!(cut.runs().len(), 1, "the label is one run of quiet ink");
+        // What still fits keeps its colour, and the runs still tile the text.
+        let whole = Label::spanned(
+            "private int count",
+            DARK.description,
+            12..17,
+            DARK.symbols.field,
+        )
+        .fitted(34);
+        assert_eq!(whole.text(), "private int count");
+        assert_eq!(
+            whole.spans,
+            vec![(12..17, DARK.symbols.field)],
+            "a label that needed no cut keeps its runs"
+        );
+        // A name that starts inside the kept prefix but runs past it is clipped to
+        // what is on screen rather than dropped.
+        let half = Label::split(
+            "class ",
+            DARK.description,
+            "AbstractBeanFactory",
+            DARK.symbols.r#type,
+        )
+        .fitted(12);
+        assert_eq!(half.text(), "class Abstr…");
+        assert_eq!(
+            half.spans,
+            vec![(0..6, DARK.description), (6..11, DARK.symbols.r#type)]
+        );
+        for label in [&cut, &whole, &half] {
+            let mut cursor = 0usize;
+            for (range, _) in &label.runs() {
+                assert_eq!(range.start, cursor);
+                cursor = range.end;
+            }
+            assert_eq!(cursor, label.text().len(), "{}", label.text());
+        }
+    }
+
+    #[test]
     fn an_editor_tab_without_a_handler_does_not_draw_a_close_box() {
         // §12.2: a cross that closes nothing is a false affordance, so the slot is
         // decided by the handler and by nothing else.
         assert!(!tab_is_closable(&None));
         assert!(tab_is_closable(&Some(on(|_, _, _| {}))));
         // Both shapes still build, so the guard cannot take an element with it.
-        let _ = editor_tab("tab", &LIGHT, "Foo.java", true, None, None);
+        let _ = editor_tab("tab", &LIGHT, "Foo.java", true, None, None, None);
         let _ = editor_tab(
             "tab",
             &DARK,
@@ -1779,6 +2171,7 @@ mod tests {
             false,
             None,
             Some(on(|_, _, _| {})),
+            Some(std::rc::Rc::new(|_, _| {})),
         );
     }
 

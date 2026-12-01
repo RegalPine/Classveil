@@ -1,5 +1,8 @@
 # JRX-M5-WF-106：Result Management 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：结果发布只写入内存仓库，不再产生 SQLite 结果行；
+> 同一会话内可查，跨进程读回不可用。结果模型、状态聚合与一致性规则（全成或全失败）仍有效。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-106

@@ -323,7 +323,7 @@ impl InputService for InputServiceImpl {
     }
 }
 
-/// Rebuilds the logical input source from a persisted record.
+/// Rebuilds the logical input source from its stored record.
 fn source_of(record: &InputRecord) -> InputSource {
     match record.source_kind {
         crate::common::InputSourceKind::ClassFile => {
@@ -617,7 +617,7 @@ fn run_pipeline_job(
 ///
 /// Code, title and message come through `to_user_facing`, the crate's sanitizing
 /// boundary: a finding stored next to engine findings must not carry a raw
-/// database error string into a diagnostics panel.
+/// internal error string into a diagnostics panel.
 fn publication_failure_diagnostic(
     task_id: &TaskId,
     error: &ApplicationError,

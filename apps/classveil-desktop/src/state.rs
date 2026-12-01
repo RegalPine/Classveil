@@ -288,8 +288,9 @@ pub struct SourceTab {
     pub label: String,
 }
 
-/// UI theme preference (M6-WF-01, TECH-013 §14.1). Persistence of the choice
-/// is a registered M7 follow-up; within a session it applies immediately.
+/// UI theme preference (M6-WF-01, TECH-013 §14.1). Carrying the choice across
+/// sessions is a registered follow-up and nothing is written to disk for it now
+/// (JRX-TECH-010 ADR-012); within a session it applies immediately.
 ///
 /// Dark is the default, because the product targets Visual Studio Code and its
 /// workbench opens in Default Dark+ on a machine with no theme preference set.
@@ -857,6 +858,65 @@ impl DesktopState {
         self.active_tab.clone()
     }
 
+    /// Closes every tab except `artifact_id`, and focuses it. Returns the ids
+    /// that were closed, so the caller can drop their loaded content (§13.2).
+    ///
+    /// An id that is not open closes nothing. A menu row can only ever be built
+    /// for a tab that exists, so arriving here with one means a stale press, and
+    /// wiping the strip on a stale press would be worse than ignoring it.
+    pub fn close_other_tabs(&mut self, artifact_id: &str) -> Vec<String> {
+        if !self.tabs.iter().any(|tab| tab.artifact_id == artifact_id) {
+            return Vec::new();
+        }
+        let mut closed = Vec::new();
+        let mut kept = Vec::with_capacity(1);
+        for tab in std::mem::take(&mut self.tabs) {
+            if tab.artifact_id == artifact_id {
+                kept.push(tab);
+            } else {
+                closed.push(tab.artifact_id);
+            }
+        }
+        self.tabs = kept;
+        self.active_tab = Some(artifact_id.to_string());
+        closed
+    }
+
+    /// Closes the tabs after `artifact_id` and returns their ids. Focus only
+    /// moves when it was one of the closed tabs, in which case it lands on the
+    /// anchor the press named — the tab the menu was opened on.
+    pub fn close_tabs_to_right(&mut self, artifact_id: &str) -> Vec<String> {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.artifact_id == artifact_id)
+        else {
+            return Vec::new();
+        };
+        let closed: Vec<String> = self
+            .tabs
+            .drain(index + 1..)
+            .map(|tab| tab.artifact_id)
+            .collect();
+        if closed
+            .iter()
+            .any(|id| Some(id.as_str()) == self.active_tab.as_deref())
+        {
+            self.active_tab = Some(artifact_id.to_string());
+        }
+        closed
+    }
+
+    /// Closes every tab and returns their ids.
+    pub fn close_all_tabs(&mut self) -> Vec<String> {
+        let closed: Vec<String> = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .map(|tab| tab.artifact_id)
+            .collect();
+        self.active_tab = None;
+        closed
+    }
+
     /// Focuses an existing tab; unknown ids are ignored honestly.
     pub fn select_tab(&mut self, artifact_id: &str) {
         if self.tabs.iter().any(|t| t.artifact_id == artifact_id) {
@@ -966,6 +1026,78 @@ mod tests {
         state.open_tab("a-1", "Foo.java");
         state.select_tab("missing");
         assert_eq!(state.active_tab.as_deref(), Some("a-1"));
+    }
+
+    /// Three tabs in open order, the shape every batch close is judged against.
+    fn three_tabs() -> DesktopState {
+        let mut state = DesktopState::default();
+        for id in ["a-1", "a-2", "a-3"] {
+            state.open_tab(id, id);
+        }
+        state
+    }
+
+    #[test]
+    fn closing_the_others_keeps_one_tab_and_reports_what_left() {
+        let mut state = three_tabs();
+        state.select_tab("a-3");
+        assert_eq!(
+            state.close_other_tabs("a-2"),
+            vec!["a-1".to_string(), "a-3".to_string()]
+        );
+        assert_eq!(
+            state
+                .tabs
+                .iter()
+                .map(|tab| tab.artifact_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-2"],
+            "the strip keeps open order, not press order"
+        );
+        assert_eq!(state.active_tab.as_deref(), Some("a-2"));
+        // A stale id from a menu that has since been closed touches nothing.
+        assert!(state.close_other_tabs("gone").is_empty());
+        assert_eq!(state.tabs.len(), 1);
+    }
+
+    #[test]
+    fn closing_to_the_right_only_drops_the_tail() {
+        let mut state = three_tabs();
+        state.select_tab("a-1");
+        assert_eq!(state.close_tabs_to_right("a-2"), vec!["a-3".to_string()]);
+        assert_eq!(
+            state.active_tab.as_deref(),
+            Some("a-1"),
+            "an untouched focus stays"
+        );
+        // When the focus is inside the tail it moves to the anchor.
+        state.open_tab("a-3", "a-3");
+        state.open_tab("a-4", "a-4");
+        state.select_tab("a-3");
+        assert_eq!(
+            state.close_tabs_to_right("a-2"),
+            vec!["a-3".to_string(), "a-4".to_string()]
+        );
+        assert_eq!(state.active_tab.as_deref(), Some("a-2"));
+        // The last tab has nothing to its right; an unknown id has nothing either.
+        assert!(state.close_tabs_to_right("a-2").is_empty());
+        assert!(state.close_tabs_to_right("gone").is_empty());
+        assert_eq!(state.tabs.len(), 2);
+    }
+
+    #[test]
+    fn closing_all_empties_the_strip_and_the_focus() {
+        let mut state = three_tabs();
+        assert_eq!(
+            state.close_all_tabs(),
+            vec!["a-1".to_string(), "a-2".to_string(), "a-3".to_string()]
+        );
+        assert!(state.tabs.is_empty());
+        assert_eq!(state.active_tab, None);
+        assert!(
+            state.close_all_tabs().is_empty(),
+            "an empty strip closes nothing"
+        );
     }
 
     #[test]

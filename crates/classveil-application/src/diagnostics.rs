@@ -7,12 +7,12 @@
 //! location, evidence) so a caller can jump from a warning in the UI down to
 //! the offending bytecode offset, IR instruction, AST node or generated
 //! source span (§1). WF-108 unifies the M1–M4 engine diagnostics into this
-//! model, persists them, answers domain queries by Task/Class/Method/Stage and
+//! model, records them, answers domain queries by Task/Class/Method/Stage and
 //! exports a report through the WF-107 Artifact service (§20 core acceptance).
 //!
 //! The Application layer never fabricates context ids it does not have
 //! (§7.2), never lowers an Engine's reported severity (§5.3) and never
-//! silently drops a persistence failure (§15.4).
+//! silently drops a store failure (§15.4).
 
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +48,7 @@ pub enum DiagnosticSeverity {
 }
 
 impl DiagnosticSeverity {
-    /// A stable lower-case label, used when persisting the column value.
+    /// A stable lower-case label, used when storing the value.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Trace => "trace",
@@ -59,7 +59,7 @@ impl DiagnosticSeverity {
         }
     }
 
-    /// Parses the persisted label back into a severity.
+    /// Parses a stored label back into a severity.
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "trace" => Self::Trace,
@@ -95,7 +95,7 @@ pub enum DiagnosticCategory {
 }
 
 impl DiagnosticCategory {
-    /// Stable label for the persisted column value.
+    /// Stable label for the stored value.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Input => "input",
@@ -115,7 +115,7 @@ impl DiagnosticCategory {
         }
     }
 
-    /// Parses a persisted label.
+    /// Parses a stored label.
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "input" => Self::Input,
@@ -156,7 +156,7 @@ pub enum DiagnosticSource {
 }
 
 impl DiagnosticSource {
-    /// Stable label for the persisted column value.
+    /// Stable label for the stored value.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Input => "input",
@@ -173,7 +173,7 @@ impl DiagnosticSource {
         }
     }
 
-    /// Parses a persisted label.
+    /// Parses a stored label.
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "input" => Self::Input,
@@ -232,7 +232,7 @@ pub enum DiagnosticStatus {
 }
 
 impl DiagnosticStatus {
-    /// Stable label for the persisted column value.
+    /// Stable label for the stored value.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
@@ -241,7 +241,7 @@ impl DiagnosticStatus {
         }
     }
 
-    /// Parses a persisted label.
+    /// Parses a stored label.
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "active" => Self::Active,
@@ -293,7 +293,7 @@ pub struct DiagnosticLocation {
 
 impl DiagnosticLocation {
     /// True when nothing is known — used to drop empty locations rather than
-    /// persist fabricated precision (§8.3).
+    /// record fabricated precision (§8.3).
     pub fn is_empty(&self) -> bool {
         self.class_name.is_none()
             && self.method_name.is_none()
@@ -400,7 +400,7 @@ impl std::fmt::Display for DiagnosticCode {
     }
 }
 
-/// One structured finding (§3.1). Persisted by the diagnostic repository and
+/// One structured finding (§3.1). Recorded by the diagnostic repository and
 /// surfaced through query/export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
@@ -746,7 +746,7 @@ pub fn sort_diagnostics(items: &mut [Diagnostic], sort: DiagnosticSort) {
 /// without an id or fingerprint; the service assigns them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticIngestRequest {
-    /// The findings to persist.
+    /// The findings to record.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -760,7 +760,7 @@ impl DiagnosticIngestRequest {
 /// The outcome of an ingest (§15.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiagnosticIngestResult {
-    /// Findings accepted and persisted.
+    /// Findings accepted and recorded.
     pub ingested: u64,
     /// Findings suppressed as duplicates by fingerprint (§10.2).
     pub deduplicated: u64,
@@ -801,7 +801,7 @@ pub struct DiagnosticExportRequest {
 
 // --- Repository port -------------------------------------------------------
 
-/// Diagnostic persistence (§12.1). Batch insert avoids one transaction per
+/// Diagnostic storage (§12.1). Batch insert avoids one transaction per
 /// finding (§15.3); status updates apply an optimistic lock.
 pub trait DiagnosticRepository: Send + Sync {
     /// Inserts a batch in one operation.
@@ -972,7 +972,7 @@ pub fn category_for_source(component: DiagnosticSource) -> DiagnosticCategory {
     }
 }
 
-/// Validates and normalizes a diagnostic before it is persisted (§15.2). The
+/// Validates and normalizes a diagnostic before it is recorded (§15.2). The
 /// registry fills category and default severity when a producer left them
 /// unspecified; the id and fingerprint are assigned here so the caller never
 /// has to. Returns `Err` when a finding is unusable rather than coercing it.
@@ -1224,8 +1224,9 @@ pub fn render_report(
 
 // --- In-memory repository --------------------------------------------------
 
-/// A thread-safe in-memory diagnostic store so the Application layer and
-/// tests can exercise the full ingest/query/export flow without SQLite.
+/// A thread-safe in-memory diagnostic store: it is what the composition root
+/// wires, and it lets the ingest/query/export flow run without any external
+/// database (§12.1).
 #[derive(Debug, Default)]
 pub struct MemoryDiagnosticRepository {
     items: Mutex<Vec<Diagnostic>>,
@@ -1621,7 +1622,7 @@ mod tests {
 
     // DIA-017: correlation id round-trips through the in-memory repository (§16.2).
     #[test]
-    fn logging_correlation_persists() {
+    fn logging_correlation_round_trips() {
         let repo = MemoryDiagnosticRepository::new();
         let mut context = ctx("task-1", Some("Foo"), None);
         context.correlation_id = Some("corr-abc".into());

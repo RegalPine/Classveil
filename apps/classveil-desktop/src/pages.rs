@@ -32,8 +32,8 @@
 
 use classveil_application::common::ArtifactId;
 use gpui::{
-    AnyElement, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    StyledText, TextRun, UniformList, Window, div, prelude::*, uniform_list,
+    AnyElement, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled, StyledText, TextRun, UniformList, Window, div, prelude::*, uniform_list,
 };
 
 use crate::app::{BodyPlan, ExplorerRow, PanelPlan, SOURCE_ROW, Workbench};
@@ -109,18 +109,62 @@ fn reported_line(position: Option<&str>) -> Option<usize> {
 /// [`highlight::span_runs`] reports, so no index conversion happens here — and
 /// `StyledText::with_runs` asserts that the runs tile the line, which is what
 /// makes a short run visible instead of silently eating the rest of the row.
-fn line_runs(line: &str, spans: &[highlight::Span], p: &Palette, font: gpui::Font) -> Vec<TextRun> {
-    highlight::span_runs(line, spans)
-        .into_iter()
-        .map(|(range, kind)| TextRun {
-            len: range.len(),
-            font: font.clone(),
-            color: theme::ink(span_color(kind, p)),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        })
-        .collect()
+///
+/// `selected` is the byte range the reader dragged over, in the same unit, and it
+/// lands on `TextRun::background_color` rather than on a painted rectangle: the band
+/// has to be split across whatever token it starts and ends inside, and a run is the
+/// only thing here that knows where a character begins (§2.3).
+fn line_runs(
+    line: &str,
+    spans: &[highlight::Span],
+    p: &Palette,
+    font: gpui::Font,
+    selected: Option<std::ops::Range<usize>>,
+) -> Vec<TextRun> {
+    let band_ink = theme::ink(p.selection);
+    let mut runs: Vec<TextRun> = Vec::new();
+    for (range, kind) in highlight::span_runs(line, spans) {
+        let color = theme::ink(span_color(kind, p));
+        let hit = match selected.as_ref() {
+            None => {
+                push_run(&mut runs, range, &font, color, None);
+                continue;
+            }
+            Some(band) => range.start.max(band.start)..range.end.min(band.end),
+        };
+        if hit.is_empty() {
+            push_run(&mut runs, range, &font, color, None);
+            continue;
+        }
+        push_run(&mut runs, range.start..hit.start, &font, color, None);
+        push_run(&mut runs, hit.clone(), &font, color, Some(band_ink));
+        push_run(&mut runs, hit.end..range.end, &font, color, None);
+    }
+    runs
+}
+
+/// Appends one run, dropping the empty ones a split leaves at its edges.
+///
+/// A zero-length run would break the tiling `StyledText::with_runs` asserts over,
+/// which is the difference between a band that shows and a frame that panics.
+fn push_run(
+    runs: &mut Vec<TextRun>,
+    range: std::ops::Range<usize>,
+    font: &gpui::Font,
+    color: gpui::Hsla,
+    background: Option<gpui::Hsla>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    runs.push(TextRun {
+        len: range.len(),
+        font: font.clone(),
+        color,
+        background_color: background,
+        underline: None,
+        strikethrough: None,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +189,8 @@ fn hiding(chrome: &theme::ChromeColors, count: usize) -> [gpui::Div; 2] {
 }
 
 /// What the two member kinds carry, gathered so one builder can render both — they
-/// differ only in which glyph sits in front of the declaration.
+/// differ only in which glyph sits in front of the declaration and which ink the
+/// name takes inside it.
 struct Member<'a> {
     /// `Dot` for a field, `Play` for a method.
     mark: Mark,
@@ -159,6 +204,37 @@ struct Member<'a> {
     signature: &'a str,
     /// 1-based line the member sits at.
     line: usize,
+    /// The symbol ink the name is painted in, so a field and a method read as the
+    /// two kinds of thing they are.
+    ink: style::Rgb,
+}
+
+/// The whole-word byte range `name` occupies in a declaration, if it occupies one.
+///
+/// Matched as a word rather than as a substring: colouring the `count` inside
+/// `getCount()` would highlight something the outline never named, and a signature
+/// the lexer could not match earns no run at all instead of a guessed one (§9.3).
+#[must_use]
+fn declaration_span(declaration: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    if name.is_empty() {
+        return None;
+    }
+    let bytes = declaration.as_bytes();
+    let needle = name.as_bytes();
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+    (0..=bytes.len().saturating_sub(needle.len())).find_map(|offset| {
+        let end = offset + needle.len();
+        if bytes.get(offset..end) != Some(needle) {
+            return None;
+        }
+        // Each edge has to fall outside a longer identifier *and* on a character
+        // boundary: the first is what a reader sees as a wrong colour, the second is
+        // what `StyledText::with_highlights` asserts on a multibyte name.
+        let left =
+            offset == 0 || (!ident(bytes[offset - 1]) && declaration.is_char_boundary(offset));
+        let right = end == bytes.len() || (!ident(bytes[end]) && declaration.is_char_boundary(end));
+        (left && right).then_some(offset..end)
+    })
 }
 
 /// One field or method row: the declaration the outline read, pressing which
@@ -167,6 +243,11 @@ struct Member<'a> {
 /// The signature is the label rather than the bare name because that is what tells
 /// two `getName()` overloads apart, and a member with no signature falls back to its
 /// name rather than rendering an empty row.
+///
+/// The declaration is painted as an entry in an outline and not as a line of code:
+/// it sits in the quiet `description` ink with only its symbol name in the symbol
+/// colour, so the tree never reads as the source it points into. The editor colours
+/// those same characters through [`crate::style::Syntax`], on purpose differently.
 fn member_row(entity: &Entity<Workbench>, p: &Palette, member: Member<'_>) -> AnyElement {
     let Member {
         mark,
@@ -175,12 +256,20 @@ fn member_row(entity: &Entity<Workbench>, p: &Palette, member: Member<'_>) -> An
         name,
         signature,
         line,
+        ink,
     } = member;
     let shown = if signature.is_empty() {
         name
     } else {
         signature
     };
+    let label = widgets::Label::spanned(
+        shown.to_owned(),
+        p.description,
+        declaration_span(shown, name),
+        ink,
+    )
+    .fitted(34);
     let landing = artifact_id.to_owned();
     let named = name.to_owned();
     let row_entity = entity.clone();
@@ -191,7 +280,7 @@ fn member_row(entity: &Entity<Workbench>, p: &Palette, member: Member<'_>) -> An
         ),
         p,
         mark,
-        widgets::fit_text(shown, 34),
+        label,
         Depth::Leaf { depth },
         RowState::Rest,
         Some(widgets::press(row_entity, move |this, _window, app| {
@@ -524,7 +613,13 @@ impl Workbench {
                                         (ElementId::from("explorer-package"), path),
                                         p,
                                         Mark::Folder,
-                                        widgets::fit_text(&named, 30),
+                                        // A package is a folder, not a symbol: it sits
+                                        // behind the types it holds, so the tree's eye
+                                        // starts at the declaration rows.
+                                        widgets::Label::in_ink(
+                                            widgets::fit_text(&named, 30),
+                                            p.description,
+                                        ),
                                         Depth::Node {
                                             depth,
                                             open,
@@ -565,7 +660,10 @@ impl Workbench {
                                         (ElementId::from("explorer-file"), artifact_id),
                                         p,
                                         Mark::Code,
-                                        widgets::fit_text(&name, 30),
+                                        // A document name is not a symbol, and this row is the
+                                        // one that can be *selected* — an override here would
+                                        // paint over `list.activeSelectionForeground`.
+                                        widgets::Label::plain(widgets::fit_text(&name, 30)),
                                         Depth::Node {
                                             depth,
                                             open,
@@ -624,7 +722,14 @@ impl Workbench {
                                     } else {
                                         Depth::Leaf { depth }
                                     };
-                                    let label = format!("{kind} {name}");
+                                    let head = format!("{kind} ");
+                                    // Clicking the class name runs out the outline in the same
+                                    // gesture that lands the editor on it, so the reader does not
+                                    // have to hit the twisty arrow to expand a type. The fold only
+                                    // rides along when there are members to show: a type that
+                                    // declares nothing has no outline to collapse (§12.2).
+                                    let folds = members > 0;
+                                    let toggle = landing.clone();
                                     let row = widgets::tree_row(
                                         (
                                             ElementId::from("explorer-type"),
@@ -632,13 +737,25 @@ impl Workbench {
                                         ),
                                         p,
                                         Mark::Cube,
-                                        widgets::fit_text(&label, 30),
+                                        // The keyword recedes and the name takes the type ink:
+                                        // what the reader is looking for is the type, not the
+                                        // word that declared it.
+                                        widgets::Label::split(
+                                            &head,
+                                            p.description,
+                                            &name,
+                                            p.symbols.r#type,
+                                        )
+                                        .fitted(30),
                                         at,
                                         RowState::Rest,
                                         Some(widgets::press(
                                             row_entity,
                                             move |this, _window, app| {
                                                 this.reveal_line(&landing, &named, line, app);
+                                                if folds {
+                                                    this.toggle_explorer_type(&toggle, line);
+                                                }
                                             },
                                         )),
                                     )
@@ -665,6 +782,7 @@ impl Workbench {
                                         name: &name,
                                         signature: &signature,
                                         line,
+                                        ink: p.symbols.field,
                                     },
                                 ),
                                 ExplorerRow::Method {
@@ -683,6 +801,7 @@ impl Workbench {
                                         name: &name,
                                         signature: &signature,
                                         line,
+                                        ink: p.symbols.method,
                                     },
                                 ),
                                 // A file the reader opened but whose source is still on a worker.
@@ -818,6 +937,19 @@ impl Workbench {
                                 // whichever tab happens to be focused — VS Code's own
                                 // behaviour, and the only reading a reader expects
                                 // (§12.2).
+                                //
+                                // The right-press names the tab the same way: it opens
+                                // the menu *on* the tab under the pointer, and the shell
+                                // keeps that id rather than the slot, so a strip that
+                                // reorders before the next frame cannot aim the menu at
+                                // another file.
+                                let menu = {
+                                    let entity = entity.clone();
+                                    let target = id.clone();
+                                    Some(widgets::press_secondary(entity, move |this, at, _app| {
+                                        this.open_tab_menu(&target, at)
+                                    }))
+                                };
                                 let close = {
                                     let entity = entity.clone();
                                     Some(widgets::press(entity, move |this, _window, app| {
@@ -831,6 +963,7 @@ impl Workbench {
                                     active,
                                     activate,
                                     close,
+                                    menu,
                                 )
                                 .into_any_element()
                             }),
@@ -1203,6 +1336,7 @@ impl Workbench {
 
         // --- the virtualised rows ---
         let palette = *p;
+        let shell = cx.entity();
         let body_count = self.body.as_ref().map_or(0, |body| body.text.line_count());
         // `uniform_list` only calls back for the rows the viewport can see, which
         // is what replaces egui's manual `first_row..end` slicing: the lexer runs
@@ -1216,21 +1350,30 @@ impl Workbench {
                     let Some(body) = this.body.as_ref() else {
                         return Vec::new();
                     };
+                    // The line a locate landed on, which is not the viewport: the
+                    // reader can scroll away and the band stays where they landed.
+                    let landed = this.located;
+                    let sel = this.selection;
                     let mono = theme::font_for(&window.text_style(), true);
-                    // Three tokens and no invented ink: `editorLineNumber.foreground`
-                    // for a resting row, `.activeForeground` for a hit's number, and
-                    // `editor.findMatchBackground` — which VS Code paints *behind* the
-                    // match rather than in place of its text, so it becomes a band.
+                    // Four tokens and no invented ink: `editorLineNumber.foreground`
+                    // for a resting row, `.activeForeground` for a hit's or the landed
+                    // line's number, `editor.findMatchBackground` — which VS Code paints
+                    // *behind* the match rather than in place of its text, so it becomes a
+                    // band — and `editor.lineHighlightBackground` for the landed line.
                     let gutter = theme::ink(palette.gutter);
                     let current = theme::ink(palette.gutter_active);
                     let matched = theme::ink(palette.find_match);
                     let band = theme::alpha(palette.find_match, 0.9);
+                    let landed_band = theme::ink(palette.line_highlight);
                     range
                         .map(|ix| {
                             let line = body.text.line(ix);
                             let number = ix + 1;
                             let hit = body.hits.contains(&number);
-                            let runs = line_runs(line, &body.spans(ix), &palette, mono.clone());
+                            let located = landed == Some(number);
+                            let picked = sel.and_then(|s| s.range_on_line(ix, line.len()));
+                            let runs =
+                                line_runs(line, &body.spans(ix), &palette, mono.clone(), picked);
                             let marker = body.markers.get(&number);
                             div()
                                 .flex()
@@ -1240,8 +1383,12 @@ impl Workbench {
                                 .w_full()
                                 .overflow_hidden()
                                 .px(pt(space::XS))
-                                // Only a hit row leaves the editor floor, so the
-                                // band cannot be mistaken for a selection.
+                                // A row only leaves the editor floor because something
+                                // put it there — a search hit or a locate. A search hit
+                                // wins the band, since it is the narrower claim: the
+                                // locate marks where the reader arrived, the hit marks
+                                // what they asked to find.
+                                .when(located, |row| row.bg(landed_band))
                                 .when(hit, |row| row.bg(band))
                                 .child(
                                     // The leading mark names the hit; the band makes
@@ -1262,7 +1409,7 @@ impl Workbench {
                                         .flex_none()
                                         .text_size(pt(text::MONO_MD))
                                         .font_family(theme::mono_family())
-                                        .text_color(if hit { current } else { gutter })
+                                        .text_color(if hit || located { current } else { gutter })
                                         .child(format!("{number:>4}")),
                                 )
                                 .child(
@@ -1302,7 +1449,31 @@ impl Workbench {
         .w_full()
         .track_scroll(self.source_scroll.clone());
 
-        rows.into_any_element()
+        // --- mouse-driven selection handlers ---
+        let press = {
+            let shell = shell.clone();
+            widgets::press_at(shell, |this, at, clicks, window, _app| {
+                if let Some((line, col)) = this.place_at(at, window) {
+                    this.select_at(line, col, clicks >= 2);
+                } else {
+                    this.clear_selection();
+                }
+            })
+        };
+        let drag = {
+            let shell = shell.clone();
+            widgets::drag_to(shell, |this, at, window, _app| {
+                if let Some((line, col)) = this.place_at(at, window) {
+                    this.extend_selection(line, col);
+                }
+            })
+        };
+        let lift = widgets::release(shell, |this, _window, _app| this.end_drag());
+
+        rows.on_mouse_down(MouseButton::Left, press)
+            .on_mouse_move(drag)
+            .on_mouse_up(MouseButton::Left, lift)
+            .into_any_element()
     }
 
     /// The four non-ready states of the source pane's data, kept visibly apart
@@ -1391,6 +1562,34 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_row_colours_the_symbol_and_not_its_letters() {
+        // The name is matched as a whole word, so a declaration that merely contains
+        // the same letters earns no run — the row must not claim a symbol the outline
+        // never named (§9.3).
+        assert_eq!(declaration_span("private int count", "count"), Some(12..17));
+        assert_eq!(
+            declaration_span("public String greet(String who)", "greet"),
+            Some(14..19)
+        );
+        assert_eq!(declaration_span("getCount()", "count"), None);
+        assert_eq!(declaration_span("int counting", "count"), None);
+        // No signature, and no name to place inside one.
+        assert_eq!(declaration_span("private int count", ""), None);
+        assert_eq!(declaration_span("", "count"), None);
+        // A non-ASCII name still has to start and end on a character boundary, which
+        // is what `StyledText::with_highlights` asserts on.
+        let declared = "private int 计数";
+        let range = declaration_span(declared, "计数").expect("the name is declared");
+        assert_eq!(&declared[range.clone()], "计数");
+        assert!(declared.is_char_boundary(range.start) && declared.is_char_boundary(range.end));
+        // The outline's ink is deliberately not the ink the editor paints the same
+        // declaration with, or the tree reads as a column of source.
+        let p = style::palette(Theme::Dark);
+        assert_ne!(p.symbols.method, p.foreground);
+        assert_ne!(p.symbols.field, p.syntax.r#type);
+    }
+
+    #[test]
     fn a_panel_row_only_jumps_to_a_line_the_data_reported() {
         // `L123` and `L123:4` name a source line; a bytecode offset and a missing
         // position do not, so those rows must earn no jump (§9.3).
@@ -1417,7 +1616,7 @@ mod tests {
         ] {
             let mut state = highlight::LineState::default();
             let spans = highlight::highlight_line(line, &mut state);
-            let runs = line_runs(line, &spans, p, font.clone());
+            let runs = line_runs(line, &spans, p, font.clone(), None);
             let covered: usize = runs.iter().map(|run| run.len).sum();
             assert_eq!(covered, line.len(), "runs do not tile {line:?}");
             assert!(

@@ -1,5 +1,9 @@
 # JRX-M5-WF-105：Task Management Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本工作包的 Task/TaskEvent 仓库已换为内存适配器：
+> 任务与事件不落库，无 Outbox、无启动恢复扫描，任务列表只反映当前进程提交过的运行；进程退出
+> 后历史任务不显示也不可查。状态机、调度与取消语义不变。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-105

@@ -1,17 +1,23 @@
 //! Application Bootstrap integration tests (JRX-M5-WF-101 §13, BOOT-001…014).
 //!
 //! Each test drives the real composition root over a temporary directory
-//! (`ApplicationMode::Test`), so nothing touches the user data directory and
-//! no test leaves residue. Failure injection uses malformed inputs (bad
-//! config, traversal, unwritable paths, invalid log level) rather than mocks,
-//! verifying the bootstrap never reaches `Ready` on a partial initialization.
+//! (`ApplicationMode::Test`), so nothing touches the user data directory.
+//! Failure injection uses malformed inputs (bad config, traversal, invalid log
+//! level) rather than mocks, verifying the bootstrap never reaches `Ready` on a
+//! partial initialization.
+//!
+//! BOOT-005/006 asserted that a database or artifact-store failure surfaced as its
+//! own error variant. There is no store to fail any more, so those cases now
+//! assert the opposite and stronger property: an unusable path in the options is
+//! inert, the build succeeds, and the tree stays empty.
 
 use std::path::{Path, PathBuf};
 
 use classveil_application::bootstrap::{
-    ApplicationMode, ApplicationState, BootstrapOptions, DatabasePort, PipelineRuntimePort,
+    ApplicationMode, ApplicationState, BootstrapOptions, LogLevel, PipelineRuntimePort,
     TaskRuntimePort,
 };
+use classveil_application::dto::CreateProjectRequest;
 use classveil_infrastructure::{ApplicationBootstrap, BootstrapError};
 
 /// Test options rooted at a fresh temporary directory.
@@ -27,18 +33,29 @@ fn with_config(dir: &Path, options: &mut BootstrapOptions, body: &str) -> PathBu
     path
 }
 
-// BOOT-001: default configuration startup succeeds and materializes layout.
+// BOOT-001: default configuration startup succeeds and creates nothing.
 #[test]
-fn boot_001_default_startup_reaches_ready() {
+fn boot_001_default_startup_reaches_ready_without_touching_disk() {
     let tmp = tempfile::tempdir().expect("temp");
     let context = ApplicationBootstrap::build(test_options(tmp.path())).expect("build");
     assert_eq!(context.lifecycle.state(), ApplicationState::Ready);
     assert!(context.lifecycle.can_submit());
-    assert!(context.paths.data.is_dir());
-    assert!(context.paths.artifacts.join("tasks").is_dir());
-    assert!(context.paths.database.exists());
-    // v6 adds project/input persistence on top of the task/result/artifact/diagnostic set.
-    assert_eq!(context.database.schema_version(), 6);
+    // The layout is derived for reporting only. No directory, no database file.
+    // `paths.data` is the test root the harness itself created, so the paths a
+    // store would have needed are the ones named here — and the entry count below
+    // is what proves none of them was made.
+    assert!(!context.paths.database.exists());
+    assert!(!context.paths.artifacts.exists());
+    assert!(!context.paths.logs.exists());
+    assert!(!context.paths.cache.exists());
+    assert!(!context.paths.temporary.exists());
+    assert_eq!(
+        std::fs::read_dir(tmp.path())
+            .expect("temp readable")
+            .count(),
+        0,
+        "a startup must leave no file or directory behind"
+    );
     assert_eq!(context.task_runtime.worker_count(), 4);
     assert!(context.pipeline_runtime.recovery_enabled());
     context.shutdown(Default::default()).expect("shutdown");
@@ -93,30 +110,25 @@ fn boot_004_path_traversal_is_rejected() {
     assert_eq!(error.code(), "CV-APP-PTH-002");
 }
 
-// BOOT-005: database initialization failure is reported and does not panic.
+// BOOT-005 / BOOT-006: an unusable database or artifact path is inert. Those
+// options still parse — an existing config file must keep loading — but no store
+// consumes them any more, so startup must succeed rather than fail.
 #[test]
-fn boot_005_database_failure_is_reported() {
+fn boot_005_006_store_paths_are_inert() {
     let tmp = tempfile::tempdir().expect("temp");
     let blocker = tmp.path().join("blocker");
     std::fs::write(&blocker, b"not a directory").expect("write blocker");
     let mut options = test_options(tmp.path());
-    // The database parent is a regular file, so SQLite cannot open it.
     options.database_path = Some(blocker.join("classveil.sqlite"));
-    let error = ApplicationBootstrap::build(options).expect_err("must fail");
-    assert!(matches!(error, BootstrapError::Database(_)));
-    assert_eq!(error.code(), "CV-INF-DB-001");
-}
-
-// BOOT-006: artifact storage initialization failure is reported distinctly.
-#[test]
-fn boot_006_artifact_failure_is_reported() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let blocker = tmp.path().join("blocker");
-    std::fs::write(&blocker, b"not a directory").expect("write blocker");
-    let mut options = test_options(tmp.path());
     options.artifact_path = Some(blocker.join("artifacts"));
-    let error = ApplicationBootstrap::build(options).expect_err("must fail");
-    assert!(matches!(error, BootstrapError::ArtifactStorage(_)));
+    let context = ApplicationBootstrap::build(options).expect("no store means no store failure");
+    assert_eq!(context.lifecycle.state(), ApplicationState::Ready);
+    context.shutdown(Default::default()).expect("shutdown");
+    // The blocker file is untouched and nothing was created under it.
+    assert_eq!(
+        std::fs::read(&blocker).expect("read blocker"),
+        b"not a directory"
+    );
 }
 
 // BOOT-007: an invalid log level fails the logging stage.
@@ -145,7 +157,7 @@ fn boot_008_009_desktop_and_cli_share_context() {
     cli.mode = ApplicationMode::Cli;
     let cli_ctx = ApplicationBootstrap::build(cli).expect("cli build");
     assert_eq!(cli_ctx.lifecycle.state(), ApplicationState::Ready);
-    let database = cli_ctx.paths.database.clone();
+    let data = cli_ctx.paths.data.clone();
     cli_ctx.shutdown(Default::default()).expect("shutdown");
 
     let mut desktop = test_options(tmp.path());
@@ -153,22 +165,50 @@ fn boot_008_009_desktop_and_cli_share_context() {
     let desktop_ctx = ApplicationBootstrap::build(desktop).expect("desktop build");
     assert_eq!(desktop_ctx.lifecycle.state(), ApplicationState::Ready);
     // Same layout derived from the same root; neither entry builds its own.
-    assert_eq!(desktop_ctx.paths.database, database);
+    assert_eq!(desktop_ctx.paths.data, data);
     desktop_ctx.shutdown(Default::default()).expect("shutdown");
 }
 
-// BOOT-012 / BOOT-013: repeated startup on the same data is safe and idempotent.
+// BOOT-012 / BOOT-013: repeated startup is safe, and a restart sees no history.
 #[test]
-fn boot_012_013_repeated_startup_is_safe() {
+fn boot_012_013_a_restart_starts_empty() {
     let tmp = tempfile::tempdir().expect("temp");
     let first = ApplicationBootstrap::build(test_options(tmp.path())).expect("first");
-    assert_eq!(first.database.schema_version(), 6);
+    first
+        .services
+        .project
+        .create_project(CreateProjectRequest {
+            name: "carried over?".into(),
+            description: None,
+            workspace_path: None,
+        })
+        .expect("project created");
+    assert_eq!(
+        first
+            .services
+            .project
+            .list_projects(Default::default())
+            .expect("list")
+            .total,
+        1
+    );
     first.shutdown(Default::default()).expect("shutdown");
+    drop(first);
 
-    // A restart reopens the same database and re-applies migrations safely.
+    // The second process derives the same layout from the same root, finds
+    // nothing there, and starts with an empty store.
     let second = ApplicationBootstrap::build(test_options(tmp.path())).expect("second");
-    assert_eq!(second.database.schema_version(), 6);
     assert_eq!(second.lifecycle.state(), ApplicationState::Ready);
+    assert_eq!(
+        second
+            .services
+            .project
+            .list_projects(Default::default())
+            .expect("list")
+            .total,
+        0,
+        "nothing survives a restart"
+    );
     second.shutdown(Default::default()).expect("shutdown");
 }
 
@@ -199,7 +239,7 @@ fn explicit_options_override_config_file() {
     let tmp = tempfile::tempdir().expect("temp");
     let mut options = test_options(tmp.path());
     with_config(tmp.path(), &mut options, "[logging]\nlevel = \"debug\"\n");
-    options.log_level = Some(classveil_application::bootstrap::LogLevel::Warn);
+    options.log_level = Some(LogLevel::Warn);
     let context = ApplicationBootstrap::build(options).expect("build");
     assert_eq!(context.config.logging.level, "warn");
     context.shutdown(Default::default()).expect("shutdown");

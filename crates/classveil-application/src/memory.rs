@@ -1,9 +1,10 @@
 //! In-memory repository adapters (JRX-M5-WF-102 §13, §17.3).
 //!
-//! These satisfy the repository port contracts so the Application Services are
-//! injectable and testable now. WF-105/WF-106/WF-107 add SQLite-backed adapters
-//! implementing the same traits; the services never change. Ordering is always
-//! by identifier, so pagination is deterministic (§4.2).
+//! These satisfy the repository port contracts, and since JRX-TECH-010 ADR-012 they
+//! are what the composition root wires: the SQLite-backed adapters JRX-M5-WF-105/
+//! 106/107 once supplied were deleted, so a row lives exactly as long as the process
+//! does. The services never changed. Ordering is always by identifier, so pagination
+//! is deterministic (§4.2).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -169,13 +170,6 @@ impl TaskRepository for MemoryTaskRepository {
         updated.version += 1;
         rows.insert(updated.id.clone(), updated);
         Ok(())
-    }
-    fn find_non_terminal(&self) -> Result<Vec<TaskRecord>, ApplicationError> {
-        Ok(lock(&self.rows)
-            .values()
-            .filter(|record| !record.status.is_terminal())
-            .cloned()
-            .collect())
     }
 }
 

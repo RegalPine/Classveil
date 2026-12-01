@@ -5,6 +5,12 @@
 > ADR-013，复跑证据见 `m6-crossplatform-checklist.md` §7）。迁移不改变本报告关于状态层、
 > 呈现层与集成契约的判定，仅使其中「渲染正确」类结论的后端名称失效。
 
+> 迁移顶注（2026-12-01，JRX-TECH-010 ADR-012）：本报告中以持久层为对象的证据已失效：
+> `SqliteTaskEventRepository::list`、`DiagnosticQuery`、`artifact list` 等“先落库再读回”的入口
+> 已随持久化代码删除，冷启动不再展示历史任务/结果/产物，项目切换不再持久化 UI 状态。
+> CE-003 「不直连 driver」断言仍成立，但被断言的 SQLite driver 已不在依赖树中。CLI 契约冻结、
+> 退出码、Skill 工作流与三形态一致性结论不变。
+
 > 规范依据：`JRX-PLAN-001` §10.4 Exit Criteria（六条）、`JRX-TECH-020` §10.6 验收标准（八条）。
 > 范围：M6 Product Experience（M6-WF-01 … M6-WF-07）——Desktop 体验完善、CLI 契约冻结、
 > Agent Skill 完善、跨平台 UI 验证、三形态一致性验收与对外契约归档。

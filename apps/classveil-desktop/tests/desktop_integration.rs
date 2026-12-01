@@ -169,11 +169,26 @@ fn dt001_desktop_bootstrap_shares_the_cli_context() {
 
 #[test]
 fn dt002_bootstrap_failure_is_clean() {
-    // Reuse the bootstrap-level guarantee at the integration boundary too.
+    // Reuse the bootstrap-level guarantee at the integration boundary too. The one
+    // startup failure a store-free session can still hit is its own configuration:
+    // a file that does not parse is reported and hands out no context (§7.3), and
+    // since the session creates no store, the failure leaves no half-built state.
     let tmp = tempfile::tempdir().expect("tempdir");
-    let blocker = tmp.path().join("blocker");
-    std::fs::write(&blocker, b"not a directory").expect("write");
-    assert!(DesktopBootstrap::start_at(Some(blocker)).is_err());
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("application.toml"), b"[application\n").expect("write config");
+    assert!(
+        DesktopBootstrap::start_at(Some(tmp.path().to_path_buf())).is_err(),
+        "an unparseable config must not boot a desktop session"
+    );
+    let left = std::fs::read_dir(tmp.path())
+        .expect("data root")
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(
+        left, 1,
+        "a failed startup wrote beside the config dir: {left}"
+    );
 }
 
 // --- DT-003: Project workflow ---

@@ -57,9 +57,9 @@ impl ConfigError {
 pub struct ApplicationConfig {
     /// Application identity and directories.
     pub application: ApplicationSettings,
-    /// Artifact and temporary storage.
+    /// Artifact and temporary storage paths (inert, never created).
     pub storage: StorageSettings,
-    /// SQLite database.
+    /// SQLite database settings (inert, no database is opened).
     pub database: DatabaseSettings,
     /// Task and pipeline runtime.
     pub runtime: RuntimeSettings,
@@ -77,17 +77,20 @@ pub struct ApplicationSettings {
     pub name: String,
     /// Application version.
     pub version: String,
-    /// Persistent data root.
+    /// Data root. Reported, and the default anchor for a manual export; the
+    /// application stores nothing under it.
     pub data_directory: PathBuf,
     /// User workspace root.
     pub workspace_directory: PathBuf,
 }
 
-/// Artifact and temporary storage (§5.3).
+/// Artifact and temporary storage (§5.3). Inert since JRX-TECH-010 ADR-012: the
+/// fields are parsed so an existing `application.toml` keeps loading, and the
+/// directories only shape the paths `config path` reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageSettings {
-    /// Artifact content root.
+    /// Artifact content root (reported only).
     pub artifact_directory: PathBuf,
     /// Temporary working directory.
     pub temporary_directory: PathBuf,
@@ -95,13 +98,15 @@ pub struct StorageSettings {
     pub maximum_artifact_size: u64,
 }
 
-/// SQLite database settings (§5.4).
+/// SQLite database settings (§5.4). Inert since JRX-TECH-010 ADR-012: no database
+/// is opened, migrated or created, and the fields exist so an older configuration
+/// file still parses under `deny_unknown_fields`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseSettings {
-    /// Database file path.
+    /// Database file path (shapes the reported path only; never opened).
     pub database_path: PathBuf,
-    /// SQLite busy timeout in milliseconds.
+    /// SQLite busy timeout in milliseconds (no effect).
     pub busy_timeout_ms: u64,
 }
 
@@ -125,7 +130,8 @@ pub struct LoggingSettings {
     pub level: String,
     /// Write logs to the console (stderr).
     pub console_enabled: bool,
-    /// Write rotating log files.
+    /// Rotating log files. Inert since JRX-TECH-010 ADR-012: logging is console-only
+    /// and no log file is ever opened.
     pub file_enabled: bool,
 }
 

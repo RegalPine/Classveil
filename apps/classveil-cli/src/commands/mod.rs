@@ -3,12 +3,11 @@
 //! them prints, so stdout/stderr policy stays central.
 //!
 //! Two composition roots, two dispatchers. `decompile`, `analyze` and `inspect`
-//! run one-shot against the pipeline and persist nothing; `version`, `doctor` and
-//! `config` report the persisted environment, so they need the full context.
-//! Keeping the split at the dispatch boundary is what lets a decompilation happen
-//! without a database being opened for it.
+//! run one-shot against the pipeline; `version`, `doctor` and `config` report the
+//! environment and the resolved configuration, so they need the assembled services.
+//! Neither writes anything: no run leaves a database, an artifact tree or a log
+//! file behind, and nothing from an earlier run is read back.
 
-use classveil_application::bootstrap::DatabasePort;
 use classveil_infrastructure::{ApplicationContext, EphemeralContext};
 use serde_json::json;
 
@@ -56,13 +55,14 @@ pub fn label(command: &Commands) -> String {
     }
 }
 
-/// Whether a command has to reach the persisted environment.
+/// Whether a command has to reach the assembled service layer.
 ///
-/// `doctor` and `config` exist to describe the data root, the schema and the
-/// resolved paths, so they boot the whole application. Everything that produces
-/// Java from class bytes does not, and must not pay for it.
+/// `doctor` and `config` exist to describe the environment and the resolved
+/// configuration, so they boot the whole application. Everything that produces
+/// Java from class bytes does not, and must not pay for it. Nothing on either
+/// path persists.
 #[must_use]
-pub fn needs_store(command: &Commands) -> bool {
+pub fn needs_services(command: &Commands) -> bool {
     !matches!(
         command,
         Commands::Decompile { .. } | Commands::Analyze { .. } | Commands::Inspect { .. }
@@ -79,12 +79,12 @@ pub fn dispatch_oneshot(
         Commands::Decompile { command } => decompile::dispatch(ctx, command, format),
         Commands::Analyze { command } => analysis::analyze(ctx, command, format),
         Commands::Inspect { path } => analysis::inspect(&ctx, path),
-        other => Err(store_only(other)),
+        other => Err(service_only(other)),
     }
 }
 
-/// Dispatches one command that reports on the persisted environment.
-pub fn dispatch_stored(
+/// Dispatches one command that reports on the environment and configuration.
+pub fn dispatch_services(
     ctx: &ApplicationContext,
     command: &Commands,
     _format: OutputFormat,
@@ -97,8 +97,8 @@ pub fn dispatch_stored(
     }
 }
 
-/// A one-shot command reached the stored dispatcher. `main` routes by
-/// [`needs_store`], so this is a wiring fault rather than a user error.
+/// A one-shot command reached the service dispatcher. `main` routes by
+/// [`needs_services`], so this is a wiring fault rather than a user error.
 fn one_shot_only(command: &Commands) -> CliError {
     CliError::new(
         "CV-APP-OPS-001",
@@ -110,12 +110,12 @@ fn one_shot_only(command: &Commands) -> CliError {
     )
 }
 
-/// A stored command reached the one-shot dispatcher; see [`one_shot_only`].
-fn store_only(command: &Commands) -> CliError {
+/// A service command reached the one-shot dispatcher; see [`one_shot_only`].
+fn service_only(command: &Commands) -> CliError {
     CliError::new(
         "CV-APP-OPS-001",
         format!(
-            "'{}' reports the persisted environment and needs the full application",
+            "'{}' reports the environment and needs the full application",
             label(command)
         ),
         crate::error::exit::GENERAL,
@@ -129,6 +129,10 @@ fn version(_ctx: &ApplicationContext) -> HandlerResult {
 }
 
 /// `classveil doctor` — environment and startup health (§3.1, §4.3).
+///
+/// There is no schema to report. The store line replaces it, because the single
+/// most useful health statement for this build is that a run keeps everything in
+/// the process and an earlier run leaves nothing to recover.
 fn doctor(ctx: &ApplicationContext) -> HandlerResult {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -136,28 +140,30 @@ fn doctor(ctx: &ApplicationContext) -> HandlerResult {
     let data = json!({
         "healthy": true,
         "platform": { "os": os, "architecture": arch, "target": target },
-        "schema_version": ctx.database.schema_version(),
+        "store": "memory",
+        "persistent": false,
         "paths": paths_json(&ctx.paths),
     });
     Ok(CommandOutput::success(
         data.clone(),
         format!(
-            "Doctor: healthy\n  platform:   {os} ({arch})\n  target:     {target}\n  schema:     v{}\n  data root:  {}",
-            ctx.database.schema_version(),
+            "Doctor: healthy\n  platform:   {os} ({arch})\n  target:     {target}\n  store:      memory (session only, nothing persisted)\n  data root:  {}",
             ctx.paths.root.display()
         ),
     ))
 }
 
 /// Renders the resolved paths for `config path` and `doctor` (§13.3).
+///
+/// These are the locations a *manual* export would land in and the ones a
+/// previous version used. They are reported so `doctor` stays useful on a machine
+/// that still has that residue, and none of them is created or read by a run.
 pub(crate) fn paths_json(
     paths: &classveil_application::bootstrap::ApplicationPaths,
 ) -> serde_json::Value {
     json!({
         "data_root": paths.root.display().to_string(),
         "config_dir": paths.config.display().to_string(),
-        "database": paths.database.display().to_string(),
-        "artifacts": paths.artifacts.display().to_string(),
         "logs": paths.logs.display().to_string(),
     })
 }

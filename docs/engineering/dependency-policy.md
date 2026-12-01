@@ -17,7 +17,7 @@
 | Core Runtime | 错误、序列化、日志 | thiserror、tracing、serde/serde_json（WF-009） |
 | Engine Support | 位操作、数据结构 | （M1 起按需） |
 | Application Support | 任务与配置 | （M5 起按需） |
-| Infrastructure | 持久化与存储 | tracing-subscriber、tracing-appender、directories |
+| Infrastructure | 运行时、日志与文件适配 | tracing-subscriber、directories（原持久化类 rusqlite 与文件日志类 tracing-appender 已随 JRX-TECH-010 ADR-012 移除） |
 | Presentation | 用户交互 | （clap、gpui） |
 | Development | 测试与检查工具 | tempfile；cargo-deny/cargo-audit 为环境工具不入依赖树 |
 

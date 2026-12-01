@@ -21,6 +21,12 @@
   - JRX-TECH-011《SQLite 数据架构规范》
   - JRX-TECH-012《分析产物存储架构规范》
 
+> **顶注（2026-12-01，JRX-TECH-010 ADR-012）**：CLI 不再拥有或读写任何持久化状态：不创建
+> 目录、不打开数据库、不写日志文件；`doctor` 上报 `store=memory`、`persistent=false`，
+> `config path` 只报 `data_root`/`config_dir`/`logs`。因此本文中关于「下次启动恢复查询」、
+> 「已落库记录」、「共用 SQLite 访问体系」的描述均已未接线（实现代码已删除）；命令面、退出码、
+> 输出信封与取消语义部分仍有效。
+
 ---
 
 ## 1. 建设目标
@@ -146,7 +152,7 @@ flowchart TB
 | 参数入口 | UI Action | Command Arguments |
 | 业务执行 | Application Services | Application Services |
 | Engine | 共用 | 共用 |
-| SQLite | 共用访问体系 | 共用访问体系 |
+| SQLite | 共用访问体系（未接线：无数据库，JRX-TECH-010 ADR-012） | 共用访问体系（未接线） |
 | Artifact | 共用 | 共用 |
 | Task Runtime | 共用 | 共用 |
 | 结果输出 | View Model | Text/JSON |
@@ -616,7 +622,7 @@ V1 支持：
 >    该集合与 §8.2 中退出码 0（SUCCESS）/9（PARTIAL_SUCCESS）的成功面一致，
 >    实现单点为 `output::status_success`；此前实现遗漏 `CompletedWithWarnings`，
 >    会出现「exit 0 但 `success: false`」的自相矛盾，已修正。
-> 2. `diagnostic` 事件的数据源明确为**已落库的诊断记录**：Application Pipeline 在
+> 2. `diagnostic` 事件的数据源明确为**已记录的诊断**：Application Pipeline 在
 >    写出终态之前将 M1–M4 产生的恢复诊断 ingest 进 Diagnostics 存储（JRX-M5-WF-108
 >    §15.2/§20），因此「观测到终态即观测到完整诊断集」，CLI 流式诊断与
 >    `diagnostic count/list` 查询、Desktop 诊断页必然一致（回归断言见
@@ -770,7 +776,8 @@ V1 不允许命令退出后依赖一个隐藏常驻进程继续执行任务。
 
 如果 CLI 进程退出，当前进程拥有的活动任务必须按照 Task Runtime 的关闭与取消策略处理。
 
-已提交的 Artifact 和已持久化的任务记录应能够在下次启动时恢复查询。
+已提交的 Artifact 和已持久化的任务记录应能够在下次启动时恢复查询。（未接线：JRX-TECH-010
+ADR-012 后无跨进程记录，下次启动什么也恢复不到；CLI 与 Desktop 共用同一个会话级存储。）
 
 ---
 
@@ -1233,7 +1240,7 @@ CLI 必须遵循统一 Resource Governance：
 - 命令返回码。
 - stdout 内容。
 - stderr 内容。
-- 数据库结果。
+- 数据库结果。（未接线：无数据库；改断言为“命令不留任何存储”）
 - Artifact 结果。
 - Task 终态。
 
@@ -1257,7 +1264,7 @@ CLI 必须遵循统一 Resource Governance：
 | JRX-TECH-014-ADR-012 | Agent 集成 | CLI + Skill |
 | JRX-TECH-014-ADR-013 | 配置格式 | TOML |
 | JRX-TECH-014-ADR-014 | Shell Completion | V1 支持主流 Shell |
-| JRX-TECH-014-ADR-015 | 反编译/分析/查看命令的执行形态 | 一次性执行：不建 project/input/task，不进 Task Runtime，不写 SQLite；Task Runtime 与存储层保留给桌面端与后续批量场景 |
+| JRX-TECH-014-ADR-015 | 反编译/分析/查看命令的执行形态 | 一次性执行：不建 project/input/task，不进 Task Runtime；Task Runtime 与存储层保留给桌面端与后续批量场景（2026-12-01 补记：存储层已改为会话级内存，见 JRX-TECH-010 ADR-012，“不写 SQLite”对所有命令成立） |
 
 ---
 

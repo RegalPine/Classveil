@@ -1,8 +1,10 @@
 //! Application path model and resolution (JRX-M5-WF-101 §6).
 //!
-//! Resolution is pure: it derives the standard directory layout from a root
-//! plus configuration overrides without performing any filesystem I/O. The
-//! composition root (Infrastructure) creates the directories afterwards.
+//! Resolution is pure: it derives the standard directory layout from a root plus
+//! configuration overrides without performing any filesystem I/O. Nothing creates
+//! those directories any more — the composition root keeps its state in the
+//! process — so the layout reports where a manual export lands and where an
+//! earlier build kept its files.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -41,11 +43,11 @@ pub struct ApplicationPaths {
     pub root: PathBuf,
     /// Configuration directory.
     pub config: PathBuf,
-    /// Persistent data directory.
+    /// Persistent data directory. Reported, never created.
     pub data: PathBuf,
-    /// SQLite database file.
+    /// Where a previous build's SQLite file sat. Never opened.
     pub database: PathBuf,
-    /// Artifact content root.
+    /// Where a previous build's artifact content sat. Never written.
     pub artifacts: PathBuf,
     /// Rebuildable cache directory.
     pub cache: PathBuf,
@@ -124,17 +126,6 @@ impl ApplicationPaths {
             }
         }
         Ok(())
-    }
-
-    /// All directories that must exist before the application is Ready.
-    pub fn directories_to_create(&self) -> [&Path; 5] {
-        [
-            &self.data,
-            &self.artifacts,
-            &self.temporary,
-            &self.cache,
-            &self.logs,
-        ]
     }
 }
 

@@ -1,5 +1,11 @@
 # WF-004《Cargo 依赖治理实施方案》
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案中的 `rusqlite`（连同 `libsqlite3-sys` /
+> `hashlink`）与 `tracing-appender` 已退出锁文件，因此“Infrastructure | 持久化与存储 | SQLite”
+> 分类行与“后续：rusqlite、SQLite 持久化实施时引入”条目已失效；相关 MSRV 抬高依据见
+> `docs/engineering/toolchain.md` 变更记录与 `dependency-registry.md` 的“已移除的运行时依赖”表。
+> 其余治理规则（deny.toml、workspace 集中声明、分类目录）仍有效。
+
 | 属性 | 内容 |
 |---|---|
 | 产品 | Classveil |

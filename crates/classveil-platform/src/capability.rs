@@ -1,6 +1,6 @@
 //! Storage capability detection (WF-008 section 8).
 //!
-//! Platform only reports capabilities; decisions (initialize SQLite,
+//! Platform only reports capabilities; decisions (create a directory,
 //! limit tasks, prompt the user) belong to upper layers.
 
 use std::path::Path;

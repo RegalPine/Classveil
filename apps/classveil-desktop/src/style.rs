@@ -88,6 +88,24 @@ pub struct Syntax {
     pub comment: Rgb,
 }
 
+/// The explorer/outline symbol colours: VS Code's `symbolIcon.*Foreground` family.
+///
+/// These are a separate table from [`Syntax`] on purpose. A structure list is not
+/// a code editor: an Eclipse or VS Code outline colours a row by *what the symbol
+/// is*, never by the tokens that spell its declaration. Reusing the syntax table
+/// would paint `public String greet(String who)` the way the editor paints that
+/// very line, and the tree would stop reading as an outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Symbols {
+    /// `symbolIcon.classForeground` — a type. Shares the theme's type ink, because
+    /// a class name means the same thing in either surface.
+    pub r#type: Rgb,
+    /// `symbolIcon.fieldForeground` / `propertyForeground` — a field or constant.
+    pub field: Rgb,
+    /// `symbolIcon.methodForeground` / `functionForeground` — a method or ctor.
+    pub method: Rgb,
+}
+
 /// The full token set of one theme variant. Field names mirror the VS Code
 /// colour ids' own vocabulary (`editor`, `sideBar`, `activityBar`, `tab`,
 /// `list`, `statusBar`, …) so a diff against a theme JSON is mechanical.
@@ -157,6 +175,8 @@ pub struct Palette {
     pub selection: Rgb,
     /// `editor.findMatchBackground` — the current find hit.
     pub find_match: Rgb,
+    /// `editor.lineHighlightBackground` — the line a locate landed on.
+    pub line_highlight: Rgb,
     // --- editor gutters ---
     /// `editorLineNumber.foreground`.
     pub gutter: Rgb,
@@ -177,6 +197,8 @@ pub struct Palette {
     pub tertiary: Rgb,
     /// The code-token table for this variant.
     pub syntax: Syntax,
+    /// The symbol table the explorer's outline rows are painted from.
+    pub symbols: Symbols,
 }
 
 /// The Dark+ workbench palette.
@@ -218,6 +240,7 @@ pub const DARK: Palette = Palette {
     list_active_ink: 0xFF_FF_FF, // ★ list.activeSelectionForeground class
     selection: 0x26_4F_78,       // ☆ dark editor.selectionBackground
     find_match: 0x51_5C_6A,      // ☆ dark editor.findMatchBackground
+    line_highlight: 0x2A_2D_2E,  // ★ editor.lineHighlightBackground (dark_plus)
     // gutters
     gutter: 0x85_85_85,        // ☆ dark editorLineNumber.foreground
     gutter_active: 0xC6_C6_C6, // ☆ dark editorLineNumber.activeForeground
@@ -235,6 +258,11 @@ pub const DARK: Palette = Palette {
         literal: 0xCE_91_78,
         number: 0xB5_CE_A8,
         comment: 0x6A_99_55,
+    },
+    symbols: Symbols {
+        r#type: 0x4E_C9_B0, // ★ entity.name.type (dark_plus), the theme's type teal
+        field: 0x9C_DC_FE,  // ★ variable/property ink (dark_plus)
+        method: 0xDC_DC_AA, // ★ entity.name.function (dark_plus)
     },
 };
 
@@ -278,6 +306,7 @@ pub const LIGHT: Palette = Palette {
     list_active_ink: 0x00_00_00, // ★ list.activeSelectionForeground (light_modern)
     selection: 0xAD_D6_FF,       // ★ editor.selectionHighlightBackground (light_vs, opaque)
     find_match: 0xBB_80_09,      // ★ peekViewEditor.matchHighlightBackground (light_modern)
+    line_highlight: 0xF7_F7_F7,  // ★ editor.lineHighlightBackground (light_vs)
     // gutters
     gutter: 0x6E_76_81,        // ★ editorLineNumber.foreground (light_modern)
     gutter_active: 0x17_11_84, // ★ editorLineNumber.activeForeground (light_modern)
@@ -295,6 +324,11 @@ pub const LIGHT: Palette = Palette {
         literal: 0xA3_15_15,
         number: 0x09_86_58,
         comment: 0x00_80_00,
+    },
+    symbols: Symbols {
+        r#type: 0x26_7F_99, // ★ entity.name.type (light_plus)
+        field: 0x00_10_80,  // ★ variable/property ink (light_plus)
+        method: 0x79_5E_26, // ★ entity.name.function (light_plus)
     },
 };
 
@@ -339,7 +373,7 @@ impl Palette {
 
 /// Lowercases a status label and drops separators, so the DTO's `Display`
 /// text (`Broken Reference`), its `Debug` name (`BrokenReference`) and the
-/// snake-case form stored in SQLite (`hash_mismatch`) all reach one table entry.
+/// snake-case form the DTO stores (`hash_mismatch`) all reach one table entry.
 #[must_use]
 pub fn normalize_status(status: &str) -> String {
     status
@@ -575,6 +609,7 @@ mod tests {
         assert_eq!(DARK.list_active_ink, 0xFF_FF_FF);
         assert_eq!(DARK.selection, 0x26_4F_78);
         assert_eq!(DARK.find_match, 0x51_5C_6A);
+        assert_eq!(DARK.line_highlight, 0x2A_2D_2E);
         assert_eq!(DARK.gutter, 0x85_85_85);
         assert_eq!(DARK.gutter_active, 0xC6_C6_C6);
         assert_eq!(DARK.error, 0xF4_87_71);
@@ -589,6 +624,9 @@ mod tests {
         assert_eq!(DARK.syntax.literal, 0xCE_91_78);
         assert_eq!(DARK.syntax.number, 0xB5_CE_A8);
         assert_eq!(DARK.syntax.comment, 0x6A_99_55);
+        assert_eq!(DARK.symbols.r#type, 0x4E_C9_B0);
+        assert_eq!(DARK.symbols.field, 0x9C_DC_FE);
+        assert_eq!(DARK.symbols.method, 0xDC_DC_AA);
 
         assert_eq!(LIGHT.editor, 0xFF_FF_FF); // ★ editor.background
         assert_eq!(LIGHT.panel, 0xF8_F8_F8);
@@ -619,6 +657,7 @@ mod tests {
         assert_eq!(LIGHT.list_active_ink, 0x00_00_00);
         assert_eq!(LIGHT.selection, 0xAD_D6_FF);
         assert_eq!(LIGHT.find_match, 0xBB_80_09);
+        assert_eq!(LIGHT.line_highlight, 0xF7_F7_F7);
         assert_eq!(LIGHT.gutter, 0x6E_76_81);
         assert_eq!(LIGHT.gutter_active, 0x17_11_84);
         assert_eq!(LIGHT.error, 0xCD_31_31);
@@ -633,6 +672,9 @@ mod tests {
         assert_eq!(LIGHT.syntax.literal, 0xA3_15_15);
         assert_eq!(LIGHT.syntax.number, 0x09_86_58);
         assert_eq!(LIGHT.syntax.comment, 0x00_80_00);
+        assert_eq!(LIGHT.symbols.r#type, 0x26_7F_99);
+        assert_eq!(LIGHT.symbols.field, 0x00_10_80);
+        assert_eq!(LIGHT.symbols.method, 0x79_5E_26);
 
         // A count badge is one grey in each theme, and its ink has to survive it.
         for p in [DARK, LIGHT] {
@@ -812,6 +854,51 @@ mod tests {
                 assert!(!reserved.contains(&used), "a code token claims a status");
             }
             assert_ne!(syntax.comment, p.foreground, "comments would read as code");
+        }
+    }
+
+    #[test]
+    fn an_outline_row_is_never_coloured_like_the_source_it_points_at() {
+        // The tree lists Java declarations, so its rows carry text that *looks*
+        // like code. If it took the editor's inks it would read as a column of
+        // source lines rather than as a structure list, which is the one thing
+        // an outline has to avoid being (§14.1).
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            let symbols = p.symbols;
+            for (role, ink) in [
+                ("type", symbols.r#type),
+                ("field", symbols.field),
+                ("method", symbols.method),
+            ] {
+                // The editor paints ordinary code text in `foreground`.
+                assert_ne!(ink, p.foreground, "{name}: a {role} row reads as code");
+                // …and a row has to say which kind of symbol it is.
+                assert_ne!(ink, p.description, "{name}: a {role} row reads as a note");
+                let reserved = [p.error, p.warning, p.info, p.success, p.find_match];
+                assert!(
+                    !reserved.contains(&ink),
+                    "{name}: a {role} row claims a status"
+                );
+            }
+            assert_ne!(
+                symbols.field, symbols.method,
+                "{name}: fields and methods share a colour"
+            );
+            assert_ne!(
+                symbols.r#type, symbols.method,
+                "{name}: types and methods share a colour"
+            );
+            assert_ne!(
+                symbols.r#type, symbols.field,
+                "{name}: types and fields share a colour"
+            );
+            // A located line is marked by a band; it must not be mistaken for the
+            // current find hit, nor vanish into the floor it sits on.
+            assert_ne!(
+                p.line_highlight, p.find_match,
+                "{name}: a locate reads as a search hit"
+            );
+            assert_ne!(p.line_highlight, p.editor, "{name}: an invisible locate");
         }
     }
 

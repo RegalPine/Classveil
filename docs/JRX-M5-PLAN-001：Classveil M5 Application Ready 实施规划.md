@@ -8,6 +8,11 @@
 - **前置阶段**：M0 Engineering Foundation、M1 Class Foundation、M2 JVM Semantic、M3 IR & Analysis、M4 Java Source Recovery
 - **依据规范**：JRX-TECH-001 至 JRX-TECH-020、JRX-M1、JRX-M2、JRX-M3、JRX-M4
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本规划已实施完毕，但其中依赖持久层的目标与验收项已
+> 于 2026-12-01 改判：“SQLite 初始化”、“重启后能够恢复持久化任务和结果元数据”、“Artifact 文件
+> 持久化（APP-008）”、“结果文件持久化机制”——对应实现已删除，仓库全部换为会话级内存适配器。
+> 服务划分、Pipeline 编排、三入口形态与“UI 不直接操作存储”的约束仍有效。
+
 ---
 
 ## 1. M5 阶段定位

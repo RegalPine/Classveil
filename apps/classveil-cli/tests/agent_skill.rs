@@ -1124,8 +1124,10 @@ fn sk021_environment_check_workflow_runs() {
     assert_eq!(doctor.status, 0, "{}", doctor.stdout);
     let ddoc = doctor.assert_envelope("doctor");
     assert_eq!(ddoc["data"]["healthy"], Value::Bool(true));
-    // `doctor` is the on-demand bootstrap: it is the step that may create state.
-    assert!(ddoc["data"]["schema_version"].is_number());
+    // `doctor` reports what the environment holds: an in-memory store, nothing
+    // persisted, so no schema version can be read back on a later run.
+    assert_eq!(ddoc["data"]["store"], Value::String("memory".into()));
+    assert_eq!(ddoc["data"]["persistent"], Value::Bool(false));
     assert!(ddoc["data"]["paths"]["data_root"].is_string());
 
     let validate = classveil(home, &["--output", "json", "config", "validate"]);
@@ -1133,7 +1135,7 @@ fn sk021_environment_check_workflow_runs() {
     let cpath = classveil(home, &["--output", "json", "config", "path"]);
     assert_eq!(cpath.status, 0, "{}", cpath.stdout);
     let pdoc = cpath.assert_envelope("config.path");
-    for key in ["data_root", "config_dir", "database", "artifacts", "logs"] {
+    for key in ["data_root", "config_dir", "logs"] {
         assert!(pdoc["data"][key].is_string(), "config path reports `{key}`");
     }
 

@@ -1,5 +1,10 @@
 # JRX-M5-WF-108：Diagnostics Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本方案的“采集 → 归一化 → 关联 → 查询”链仍有效，但
+> 其中的持久化环节已删：诊断不再写入 SQLite（无 `diagnostics` 表、无 Repository 落盘），只进
+> 内存仓库；一次性运行的诊断随信封返回（`data.diagnostics`），跨进程查询不可用。“诊断持久化
+> 失败不得伪装为成功”已改为“内存仓库写入失败必须显式上报”。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-108

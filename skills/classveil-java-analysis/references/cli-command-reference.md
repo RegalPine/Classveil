@@ -7,8 +7,9 @@ command or flag not listed here.
 
 The CLI is a decompiler first and a workbench second. Everything that turns
 class bytes into Java runs **one-shot**: one path in, sources out, no project, no
-registered input, no task row, no database. Only the commands that describe the
-persisted environment (`doctor`, `config`) touch the data root.
+registered input, no task row, no database. `doctor` and `config` describe the
+environment, but they create nothing either — the whole state layer lives in
+process memory (JRX-TECH-010 ADR-012).
 
 ## Global options
 
@@ -16,7 +17,7 @@ Available on every command (place before or after the subcommand):
 
 | Flag | Type | Meaning |
 |---|---|---|
-| `--home <DIR>` | path | Classveil data root. **Read only by `doctor` and `config`**; a decompile/analyze/inspect run never opens or creates it. |
+| `--home <DIR>` | path | Classveil data root. Only changes the paths `doctor` and `config path` report; no command creates, opens or reads it. |
 | `--output <human\|json\|jsonl>` | enum | Presentation format; default `human`. Agents use `json`; `jsonl` streams one JSON object per line for long tasks. **This selects format, not a destination.** |
 | `--quiet` | bool | Reduce non-essential output; never hides the business result. |
 | `--no-color` | bool | Disable ANSI colour in human output. |
@@ -32,8 +33,8 @@ Available on every command (place before or after the subcommand):
 | Command | Purpose |
 |---|---|
 | `classveil version` | Build/version info. |
-| `classveil doctor` | Environment & startup health (opens the data root). |
-| `classveil config …` | Configuration inspect (opens the data root). |
+| `classveil doctor` | Environment & startup health (reports the store is memory-only). |
+| `classveil config …` | Configuration inspect (reads config files, creates nothing). |
 | `classveil inspect <PATH>` | One-shot structure summary of a class/JAR/directory. Writes nothing. |
 | `classveil decompile …` | Recover Java source, optionally exported under `-o`. |
 | `classveil analyze …` | Run the same pipeline under a named profile (quick/standard/deep). |
@@ -134,14 +135,14 @@ else, including the envelope, equals `decompile` under the mapped options.
 
 | Command | Arguments | Notes |
 |---|---|---|
-| `doctor` | — | `data.healthy`, `data.platform {os, architecture, target}`, `data.schema_version` (the **storage migration level**, an integer), `data.paths`. |
-| `config show` | — | Resolved configuration (logging, runtime, storage, decompiler limits). |
+| `doctor` | — | `data.healthy`, `data.platform {os, architecture, target}`, `data.store` (`"memory"`), `data.persistent` (`false`), `data.paths`. There is no storage schema version. |
+| `config show` | — | Resolved configuration (logging, runtime, storage, decompiler limits). The database/storage/file-logging fields are still parsed but inert. |
 | `config validate` | — | Validates the configuration. |
-| `config path` | — | Resolved platform paths (`data_root`, `config_dir`, `database`, `artifacts`, `logs`). |
+| `config path` | — | Resolved platform paths (`data_root`, `config_dir`, `logs`) for reporting only; no command creates or opens them. |
 
 These are the only commands that boot the full application, because their whole
-subject is the persisted environment. `classveil init` is gone: bootstrap
-performs the same setup when one of these commands runs, and a decompile needs no
+subject is the runtime environment. `classveil init` is gone and nothing replaces
+it: the boot creates no directory, database or log file, and a decompile needs no
 initialization at all.
 
 ## Exit codes
@@ -157,13 +158,13 @@ Published contract, frozen by M6-WF-04
 | 2 | Invalid Arguments | clap parse failure; unknown enum value (profile); a removed command (`project`, `task`, `artifact`, …); the retired `--project` flag. |
 | 3 | Input Error | Domain error; input path missing (`CV-APP-NOT-001`). |
 | 4 | Configuration Error | Bootstrap `CV-…-CFG…`. |
-| 5 | Storage Error | Storage failure behind `doctor`/`config`. |
+| 5 | Storage Error | Published (frozen contract); unreachable in this build, since no command opens storage. |
 | 6 | Analysis Error | Terminal Failed; Engine; TimedOut (`--timeout`). |
 | 7 | Resource Limit | ResourceLimited. |
 | 8 | Cancelled | The run reached the terminal `Cancelled` state. |
 | 9 | Partial (require-complete) | `--require-complete` set and outcome was Partial. |
 | 10 | Not Found | Reserved (published); the one-shot surface has no id lookup left to miss. |
-| 11 | Data Integrity | Repository (persistence / integrity). |
+| 11 | Data Integrity | Published (frozen contract); unreachable, since no repository persists across runs. |
 | 12 | Internal Error | Internal; non-CFG bootstrap error. |
 
 ## Error object

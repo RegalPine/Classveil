@@ -3,10 +3,8 @@
   "data": {
     "healthy": true,
     "paths": {
-      "artifacts": "/home/user/artifacts",
       "config_dir": "/home/user/config",
       "data_root": "/home/user",
-      "database": "/home/user/classveil.sqlite",
       "logs": "/home/user/logs"
     },
     "platform": {
@@ -14,7 +12,8 @@
       "os": "macos",
       "target": "aarch64-apple-darwin"
     },
-    "schema_version": 6
+    "persistent": false,
+    "store": "memory"
   },
   "error": null,
   "meta": {

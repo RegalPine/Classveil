@@ -8,7 +8,7 @@
 //!
 //! The tree is the post-simplification set: everything that turns class bytes
 //! into Java runs one-shot, so no command here needs a project and no
-//! decompilation is allowed to leave a database behind (CT-007).
+//! decompilation leaves any store behind (CT-007).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -400,12 +400,12 @@ fn ct006_envelope_key_set_is_frozen() {
     assert_eq!(doc["schema_version"], Value::String("1".into()));
 }
 
-// --- CT-007: a one-shot run persists nothing ---
+// --- CT-007: a one-shot run leaves nothing behind ---
 
 #[test]
 fn ct007_decompile_leaves_no_store_behind() {
     let tmp = tempfile::tempdir().expect("temp");
-    // A home of its own, so anything the run persists is visible here.
+    // A home of its own, so anything the run writes is visible here.
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     let out_dir = tmp.path().join("out");

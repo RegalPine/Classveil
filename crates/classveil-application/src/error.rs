@@ -66,7 +66,7 @@ pub enum ApplicationError {
         reason: String,
     },
 
-    /// A repository (persistence port) failed (§15.2 Repository).
+    /// A repository (session store port) failed (§15.2 Repository).
     #[error("Repository operation failed during {operation}")]
     Repository {
         /// Failing repository operation.

@@ -1,5 +1,9 @@
 # JRX-M5-WF-104：Pipeline Integration 实施方案
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：阶段编排、StageOutput 与 Artifact Reference 传递约束
+> 仍有效；但“必须持久化的结果通过 Artifact Storage 保存”一句已不再成立——产物引用指向内存仓库，
+> 不落磁盘对象。Stage 不得直接操作 SQLite 的约束仍作为架构门禁保留（当前无 SQLite 可操作）。
+
 - **项目**：Classveil
 - **阶段**：M5 — Application Ready
 - **工作包**：WF-104

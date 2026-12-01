@@ -1,9 +1,10 @@
 //! Application repository ports and records (JRX-M5-WF-102 §13).
 //!
-//! Services depend only on these traits; Infrastructure supplies the adapters
-//! (in-memory for WF-102 tests, SQLite-backed for tasks/results/artifacts in
-//! WF-105/WF-107). Records are the persistence-facing shapes; DTOs are the
-//! presentation-facing shapes and are derived from records by the services.
+//! Services depend only on these traits; Infrastructure supplies the adapters,
+//! and every one of them is an in-memory session store. There is no database
+//! behind this module: a row lives until the process ends. Records are the
+//! store-facing shapes; DTOs are the presentation-facing shapes and are derived
+//! from records by the services.
 
 use crate::common::{
     ArtifactId, ArtifactKind, DiagnosticId, DiagnosticSeverity, InputId, InputSourceKind,
@@ -12,9 +13,8 @@ use crate::common::{
 };
 use crate::dto::{DecompileOptions, DiagnosticDto, TaskProgress};
 use crate::error::ApplicationError;
-use serde::{Deserialize, Serialize};
 
-/// A persisted project row.
+/// A stored project row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectRecord {
     /// Identifier.
@@ -31,7 +31,7 @@ pub struct ProjectRecord {
     pub updated_at: Timestamp,
 }
 
-/// A persisted input row.
+/// A stored input row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputRecord {
     /// Identifier.
@@ -52,7 +52,7 @@ pub struct InputRecord {
     pub status: InputStatus,
 }
 
-/// A persisted task row.
+/// A stored task row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskRecord {
     /// Identifier.
@@ -83,7 +83,7 @@ pub struct TaskRecord {
     pub completed_at: Option<Timestamp>,
 }
 
-/// A persisted result row.
+/// A stored result row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultRecord {
     /// Identifier.
@@ -104,7 +104,7 @@ pub struct ResultRecord {
     pub artifact_ids: Vec<ArtifactId>,
 }
 
-/// A persisted artifact metadata row.
+/// A stored artifact metadata row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactRecord {
     /// Identifier.
@@ -125,7 +125,7 @@ pub struct ArtifactRecord {
     pub storage_key: String,
 }
 
-/// A persisted diagnostic row.
+/// A stored diagnostic row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticRecord {
     /// Identifier.
@@ -178,7 +178,7 @@ pub struct DiagnosticQuery {
     pub page: PageRequest,
 }
 
-/// Project persistence (§13.1).
+/// Project store (§13.1).
 pub trait ProjectRepository: Send + Sync {
     /// Inserts a new project.
     fn create(&self, record: ProjectRecord) -> Result<(), ApplicationError>;
@@ -194,7 +194,7 @@ pub trait ProjectRepository: Send + Sync {
     fn list(&self, page: PageRequest) -> Result<Page<ProjectRecord>, ApplicationError>;
 }
 
-/// Input metadata persistence (§13.1).
+/// Input metadata store (§13.1).
 pub trait InputRepository: Send + Sync {
     /// Inserts a new input.
     fn create(&self, record: InputRecord) -> Result<(), ApplicationError>;
@@ -212,7 +212,7 @@ pub trait InputRepository: Send + Sync {
     fn delete(&self, id: &InputId) -> Result<(), ApplicationError>;
 }
 
-/// Task metadata persistence (§13.1).
+/// Task metadata store (§13.1).
 pub trait TaskRepository: Send + Sync {
     /// Inserts a new task.
     fn create(&self, record: TaskRecord) -> Result<(), ApplicationError>;
@@ -228,93 +228,9 @@ pub trait TaskRepository: Send + Sync {
     /// apply optimistic locking on `record.version` and report a conflict
     /// rather than silently overwriting (JRX-M5-WF-105 §7.2).
     fn update(&self, record: TaskRecord) -> Result<(), ApplicationError>;
-    /// Lists every task not yet in a terminal state, for the startup recovery
-    /// scan (JRX-M5-WF-105 §15.2).
-    fn find_non_terminal(&self) -> Result<Vec<TaskRecord>, ApplicationError>;
 }
 
-/// A persisted task history event (JRX-M5-WF-105 §17.2).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TaskEventRecord {
-    /// Owning task.
-    pub task_id: TaskId,
-    /// Monotonic per-task sequence (§17.4).
-    pub sequence: u64,
-    /// Event kind.
-    pub event_type: crate::task::TaskEventType,
-    /// When it occurred.
-    pub occurred_at: Timestamp,
-}
-
-/// Append-only task history (§17.4); events are never modified in place.
-pub trait TaskEventRepository: Send + Sync {
-    /// Appends an event, assigning it the next per-task sequence.
-    fn append(
-        &self,
-        task_id: &TaskId,
-        event_type: crate::task::TaskEventType,
-        at: Timestamp,
-    ) -> Result<u64, ApplicationError>;
-    /// Lists a task's events in sequence order.
-    fn list(&self, task_id: &TaskId) -> Result<Vec<TaskEventRecord>, ApplicationError>;
-}
-
-/// Dispatch outbox status (JRX-M5-WF-105 §9.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DispatchStatus {
-    /// Waiting to be claimed.
-    Pending,
-    /// Claimed by a dispatcher, not yet accepted by the runtime.
-    Claimed,
-    /// Accepted and handed to the runtime.
-    Accepted,
-    /// Dispatch failed; may be retried.
-    Failed,
-    /// Cancelled before dispatch.
-    Cancelled,
-}
-
-/// A persisted dispatch record (§7.3 `task_dispatches`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TaskDispatchRecord {
-    /// Dispatch identifier.
-    pub id: String,
-    /// Task to dispatch.
-    pub task_id: TaskId,
-    /// Dispatch status.
-    pub status: DispatchStatus,
-    /// Attempt counter (§16.4).
-    pub attempt: u32,
-    /// Earliest time the record may be claimed.
-    pub available_at: Timestamp,
-    /// When it was dispatched, once known.
-    pub dispatched_at: Option<Timestamp>,
-    /// Last dispatch error, if any.
-    pub last_error: Option<String>,
-}
-
-/// Dispatch outbox (§7.4, §9.3): claims are atomic so a record is never
-/// dispatched twice, and pending records survive a restart.
-pub trait TaskDispatchRepository: Send + Sync {
-    /// Inserts a pending dispatch record.
-    fn insert(&self, record: TaskDispatchRecord) -> Result<(), ApplicationError>;
-    /// Atomically claims the next pending record available at `now`.
-    fn claim_next(&self, now: Timestamp) -> Result<Option<TaskDispatchRecord>, ApplicationError>;
-    /// Updates a record's status/error.
-    fn mark(
-        &self,
-        id: &str,
-        status: DispatchStatus,
-        error: Option<String>,
-    ) -> Result<(), ApplicationError>;
-    /// Lists records in a given status (recovery, observability).
-    fn list_by_status(
-        &self,
-        status: DispatchStatus,
-    ) -> Result<Vec<TaskDispatchRecord>, ApplicationError>;
-}
-
-/// Result metadata persistence (§13.1).
+/// Result metadata store (§13.1).
 pub trait ResultRepository: Send + Sync {
     /// Inserts a new result.
     fn create(&self, record: ResultRecord) -> Result<(), ApplicationError>;
@@ -324,7 +240,7 @@ pub trait ResultRepository: Send + Sync {
     fn find_by_task(&self, task_id: &TaskId) -> Result<Option<ResultRecord>, ApplicationError>;
 }
 
-/// Artifact metadata persistence (§13.1).
+/// Artifact metadata store (§13.1).
 pub trait ArtifactRepository: Send + Sync {
     /// Inserts a new artifact row.
     fn create(&self, record: ArtifactRecord) -> Result<(), ApplicationError>;
@@ -338,7 +254,7 @@ pub trait ArtifactRepository: Send + Sync {
     ) -> Result<Page<ArtifactRecord>, ApplicationError>;
 }
 
-/// Diagnostic persistence (§13.1).
+/// Diagnostic store (§13.1).
 pub trait DiagnosticRepository: Send + Sync {
     /// Appends diagnostics.
     fn append(&self, records: Vec<DiagnosticRecord>) -> Result<(), ApplicationError>;
@@ -346,11 +262,11 @@ pub trait DiagnosticRepository: Send + Sync {
     fn query(&self, query: &DiagnosticQuery) -> Result<Page<DiagnosticRecord>, ApplicationError>;
 }
 
-/// Configuration persistence (§13.1).
+/// Configuration store (§13.1).
 pub trait ConfigurationRepository: Send + Sync {
     /// Reads the stored configuration.
     fn get(&self) -> Result<crate::bootstrap::ApplicationConfig, ApplicationError>;
-    /// Persists a validated configuration.
+    /// Stores a validated configuration.
     fn update(&self, config: crate::bootstrap::ApplicationConfig) -> Result<(), ApplicationError>;
 }
 

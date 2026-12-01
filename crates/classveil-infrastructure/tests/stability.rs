@@ -1,15 +1,22 @@
 //! Adapter-level stability scenarios (JRX-TECH-017 §18, JRX-TECH-020 §11.3,
-//! M7-WF-02 ST-001 / ST-007 / ST-008 / ST-012).
+//! M7-WF-02 ST-001 / ST-007 / ST-012).
 //!
 //! `classveil-application/tests/stability.rs` carries the ST sequence that the
-//! application boundary can prove on its own. The four cases here need the real
-//! infrastructure adapters — a ZIP/JAR reader, a SQLite handle and a filesystem
-//! artifact store — and JRX-TECH-003 keeps `classveil-application` free of
+//! application boundary can prove on its own. The cases here need the real
+//! infrastructure input adapter — a ZIP/JAR reader over the local filesystem —
+//! and JRX-TECH-003 keeps `classveil-application` free of
 //! `classveil-infrastructure` (Infrastructure depends on Application), so those
 //! scenarios can only live on this side of the boundary.
 //!
 //! ST-003 (oversized method) and ST-004 (deep nesting) fixtures are shared with
 //! the application suite through `tests/corpus/stability/`.
+//!
+//! Two scenarios retired with the persistence layer. ST-008 (an unwritable
+//! artifact root) had no fixture left: nothing is written, so there is no disk to
+//! make unwritable. ST-007 (concurrent writers under `SQLITE_BUSY` contention)
+//! keeps its shape against the shared in-memory task store instead — eight
+//! workers, optimistic version checks, no lost update — because that part of the
+//! claim never depended on SQLite.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,9 +27,8 @@ use classveil_application::artifact::{
     ArtifactApplicationService, ArtifactLifecycleRepository, ArtifactPublicationRepository,
     ArtifactReferenceCheck, ArtifactStorage, DefaultArtifactApplicationService,
     MemoryArtifactLifecycleRepository, MemoryArtifactPublicationRepository,
-    MemoryArtifactReferenceCheck,
+    MemoryArtifactReferenceCheck, MemoryArtifactStorage,
 };
-use classveil_application::bootstrap::DatabasePort;
 use classveil_application::cancellation::CancellationRegistry;
 use classveil_application::common::{
     IdGenerator, InputId, PageRequest, ProjectId, TaskId, TaskStatus, Timestamp,
@@ -30,14 +36,12 @@ use classveil_application::common::{
 use classveil_application::dto::DecompileOptions;
 use classveil_application::error::ApplicationError;
 use classveil_application::input::{InputContentProviderPort, InputScannerPort};
+use classveil_application::memory::MemoryTaskRepository;
 use classveil_application::pipeline_engine::EnginePipeline;
 use classveil_application::ports::{ClockPort, FixedClock, PipelineExecutionPort, PipelineJob};
 use classveil_application::repo::{TaskRecord, TaskRepository};
 use classveil_application::task::TaskType;
-use classveil_infrastructure::artifact::FileArtifactStorage;
-use classveil_infrastructure::database::SqliteDatabase;
 use classveil_infrastructure::input::LocalInputAdapter;
-use classveil_infrastructure::task::SqliteTaskRepository;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -47,12 +51,13 @@ fn corpus_class(relative: &str) -> PathBuf {
     repo_root().join("tests/corpus").join(relative)
 }
 
-/// A real pipeline over the local filesystem adapters.
-fn pipeline(artifact_root: PathBuf) -> EnginePipeline {
+/// A real pipeline over the local filesystem input adapter.
+fn pipeline() -> EnginePipeline {
     let adapter = Arc::new(LocalInputAdapter::new());
     let scanner: Arc<dyn InputScannerPort> = adapter.clone();
     let content: Arc<dyn InputContentProviderPort> = adapter;
-    let storage: Arc<dyn ArtifactStorage> = Arc::new(FileArtifactStorage::new(artifact_root));
+    let storage: Arc<dyn ArtifactStorage> =
+        Arc::new(MemoryArtifactStorage::default()) as Arc<dyn ArtifactStorage>;
     let service: Arc<dyn ArtifactApplicationService> =
         Arc::new(DefaultArtifactApplicationService::new(
             Arc::new(MemoryArtifactLifecycleRepository::default())
@@ -125,7 +130,7 @@ fn st_001_large_archive_flows_through_the_pipeline() {
     let tmp = tempfile::tempdir().expect("temp");
     let (jar, expected_entries, origin) = stress_jar(tmp.path());
     let size = std::fs::metadata(&jar).expect("stat jar").len();
-    let pipeline = pipeline(tmp.path().join("artifacts"));
+    let pipeline = pipeline();
 
     let started = Instant::now();
     let outcome = pipeline
@@ -162,41 +167,33 @@ fn st_001_large_archive_flows_through_the_pipeline() {
     );
 }
 
-// ST-007: concurrent task writers against one SQLite file. Eight workers each
-// hold their OWN connection (a shared handle would serialise them behind a
-// mutex and prove nothing), so real write contention and SQLITE_BUSY pressure
-// arise; `busy_timeout` must absorb them so no worker sees an unhandled error.
+// ST-007: concurrent task writers against one store. Eight workers share a
+// single `Arc<MemoryTaskRepository>`, so every create/find/update races the
+// others on the same lock; the optimistic version check must reject a stale
+// update rather than lose it silently, and no worker may see an unhandled error.
+// The scenario kept its shape when the store moved off SQLite; what it no longer
+// proves is `busy_timeout` behaviour, because there is no busy device.
 #[test]
-fn st_007_concurrent_task_writers_survive_lock_contention() {
+fn st_007_concurrent_task_writers_survive_contention() {
     const WORKERS: usize = 8;
     const PER_WORKER: usize = 40;
 
-    let tmp = tempfile::tempdir().expect("temp");
-    let db_path = tmp.path().join("tasks.sqlite");
-    let busy_timeout_ms = 5_000;
-
-    // Migrate once, then every worker opens its own handle on the same file.
-    let setup = SqliteDatabase::open(&db_path, busy_timeout_ms).expect("open database");
-    setup.migrate().expect("migrate to v6");
-    drop(setup);
-
+    let repository = Arc::new(MemoryTaskRepository::default());
     let mut workers = Vec::new();
     for worker in 0..WORKERS {
-        let path = db_path.clone();
+        let store = Arc::clone(&repository) as Arc<dyn TaskRepository>;
         let handle = std::thread::spawn(move || {
-            let database = Arc::new(SqliteDatabase::open(&path, busy_timeout_ms).expect("open"));
-            let repository = SqliteTaskRepository::new(database);
             let mut failures = Vec::new();
             for index in 0..PER_WORKER {
                 let id = format!("task-w{worker}-s{index}");
                 let record = task_record(&id);
-                if let Err(error) = repository.create(record.clone()) {
+                if let Err(error) = store.create(record.clone()) {
                     failures.push(format!("create {id}: {error}"));
                     continue;
                 }
                 // Optimistic locking means the caller must update against the
-                // persisted version, so read the row back first (§WF-105 §7.2).
-                let mut stored = match repository.find(&TaskId::from(id.as_str())) {
+                // stored version, so read the row back first (JRX-M5-WF-105 §7.2).
+                let mut stored = match store.find(&TaskId::from(id.as_str())) {
                     Ok(Some(record)) => record,
                     Ok(None) => {
                         failures.push(format!("find {id}: row missing"));
@@ -209,7 +206,7 @@ fn st_007_concurrent_task_writers_survive_lock_contention() {
                 };
                 stored.status = TaskStatus::Running;
                 stored.started_at = Some(Timestamp::from_unix_millis(2_000));
-                if let Err(error) = repository.update(stored) {
+                if let Err(error) = store.update(stored) {
                     failures.push(format!("update {id}: {error}"));
                 }
             }
@@ -225,13 +222,11 @@ fn st_007_concurrent_task_writers_survive_lock_contention() {
 
     assert!(
         all_failures.is_empty(),
-        "busy_timeout must absorb contention, first failures: {:?} ({} total)",
+        "concurrent access must be absorbed, first failures: {:?} ({} total)",
         all_failures.iter().take(5).collect::<Vec<_>>(),
         all_failures.len()
     );
 
-    let verification = SqliteDatabase::open(&db_path, busy_timeout_ms).expect("reopen");
-    let repository = SqliteTaskRepository::new(Arc::new(verification));
     let page = repository
         .list_by_project(&ProjectId::from("prj-st-007"), PageRequest::first(500))
         .expect("list");
@@ -246,7 +241,7 @@ fn st_007_concurrent_task_writers_survive_lock_contention() {
         "one page holds them all"
     );
     assert!(!page.has_more, "the page is complete");
-    // A concurrent update must have persisted, not just the insert.
+    // A concurrent update must have taken effect, not just the insert.
     let running = page
         .items
         .iter()
@@ -275,76 +270,6 @@ fn task_record(id: &str) -> TaskRecord {
         started_at: None,
         completed_at: None,
     }
-}
-
-// ST-008: an unwritable artifact root. Publication touches the disk for real, so
-// a read-only store must surface as a structured storage error and never as a
-// panic or as a success that quietly loses the source (§3.7 No False Pass).
-#[test]
-fn st_008_unwritable_artifact_store_surfaces_an_error() {
-    let tmp = tempfile::tempdir().expect("temp");
-    let store = tmp.path().join("artifacts");
-    std::fs::create_dir_all(&store).expect("mkdir store");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500))
-            .expect("chmod store to r-x");
-        // Running as root (CI containers) defeats the mode bit; confirm the
-        // store really is unwritable before claiming the scenario ran.
-        let probe = store.join("probe");
-        if std::fs::write(&probe, b"x").is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
-                .expect("restore store permissions");
-            eprintln!("ST-008 skipped: the process can still write into a 0500 directory");
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        // A regular file where a directory is required fails every write, which
-        // is the same code path in the store adapter.
-        std::fs::remove_dir(&store).expect("remove dir");
-        std::fs::write(&store, b"not a directory").expect("write blocker file");
-    }
-
-    let pipeline = pipeline(store.clone());
-    let result = pipeline.execute(job("st-008", corpus_class("m3/java8/LoopFor.class")));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700));
-    }
-
-    let error = match result {
-        Ok(outcome) => panic!(
-            "an unwritable store reported success: {} units published nowhere",
-            outcome.compilation_units.len()
-        ),
-        Err(error) => error,
-    };
-    // The adapter wraps the OS failure in the port variant it exposes for
-    // staging preparation; what matters is that it is a structured error naming
-    // the failing operation rather than a panic or a silent success.
-    let description = format!("{error:?}");
-    assert!(
-        matches!(
-            error,
-            ApplicationError::PortFailed { .. } | ApplicationError::Storage { .. }
-        ),
-        "a disk write failure must map to a structured adapter error, got {description}"
-    );
-    assert!(
-        description.contains("artifact.create_staging"),
-        "the error must name the operation that could not be written: {description}"
-    );
-    assert!(
-        description.contains("PermissionDenied") || description.contains("Permission denied"),
-        "the underlying OS condition must be preserved, not flattened: {description}"
-    );
 }
 
 // ST-012: the fallback path must be real. When no environment jar is configured

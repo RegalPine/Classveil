@@ -21,10 +21,9 @@ allow = [
     # licenses Unicode data files under Unicode-3.0, a permissive license.
     # Recorded in docs/engineering/dependency-registry.md.
     "Unicode-3.0",
-    # Reviewed exception: foldhash (transitive via hashbrown, pulled by
-    # rusqlite/hashlink and toml/indexmap) is Zlib, an OSI-approved permissive
-    # license compatible with the allowlist policy. Recorded in
-    # docs/engineering/dependency-registry.md.
+    # Reviewed exception: foldhash (transitive via hashbrown and serde_json)
+    # is Zlib, an OSI-approved permissive license compatible with the allowlist
+    # policy. Recorded in docs/engineering/dependency-registry.md.
     "Zlib",
     # Reviewed exception: ryu (serde_json's float formatter) is BSL-1.0, an
     # OSI-approved, FSF-free permissive license whose only distribution duty is

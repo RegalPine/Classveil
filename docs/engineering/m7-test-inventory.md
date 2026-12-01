@@ -5,6 +5,12 @@
 工作包：M7-WF-01 全量测试收口
 测量基线：提交 `803d6d6`（M6-WF-07 之后的 M7 首个提交），工具链 1.99.1 / aarch64-apple-darwin
 
+> 顶注（2026-12-01，JRX-TECH-010 ADR-012）：本清单的登记数以基线提交为准，不代表当前仓。其中
+> 与持久化相关的条目已失效：`classveil-infrastructure` 一行的 SQLite 持久化/迁移用例与
+> ST-007/ST-008，`database_migration.rs` 等测试文件，以及 BOOT-005/006、CE-002 旧版——对应实现
+> 与用例已删除。`rusqlite` / `libsqlite3-sys` / `tracing-appender` 已退出依赖树，因此依赖层面的
+> 登记也已过期。其余条目仍描述基线当时的事实。
+
 ---
 
 ## 1. 目的

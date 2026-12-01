@@ -65,7 +65,9 @@ Get explicit approval before:
 - bulk-decompiling a large directory or archive,
 - exporting a large number of recovered files, or writing into a directory that
   already holds work,
-- creating the data root at all (`doctor` / `config …` do it on first use),
+- writing anywhere besides the `-o/--output-dir` destination the user named — no
+  command creates a data root, database or log file any more (JRX-TECH-010
+  ADR-012), so an export is the only disk write the CLI performs,
 - overwriting existing files,
 - any high-cost analysis over a large input set.
 

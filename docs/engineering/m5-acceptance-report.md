@@ -5,6 +5,13 @@
 > ADR-013，复跑证据见 `m6-crossplatform-checklist.md` §7）。迁移不改变本报告关于状态层、
 > 呈现层与集成契约的判定，仅使其中「渲染正确」类结论的后端名称失效。
 
+> 迁移顶注（2026-12-01，JRX-TECH-010 ADR-012）：本报告中依赖持久化状态层的结论已失效：
+> SQLite schema 迁移至 v6、`context.database.schema_version()`、BOOT-005 的迁移失败清理、
+> Artifact Storage 写入/发布、启动恢复扫描、`rusqlite` 依赖治理条目——对应实现代码已于
+> 2026-12-01 删除，仓库全部换为会话级内存适配器，启动不创建目录/数据库/日志文件，
+> 也不读回上一轮的任务与结果。装配顺序、服务契约、三入口一致性与集成测试覆盖面仍作为
+> 当时事实保留。
+
 > 规范：`JRX-M5-WF-112：Application Integration Testing 实施方案` §22–§23。
 > 范围：M5 Application Ready（WF-101 … WF-112）——Application Layer、Runtime、
 > Infrastructure、CLI、Desktop、Agent Skill 的产品级组合与集成验收。

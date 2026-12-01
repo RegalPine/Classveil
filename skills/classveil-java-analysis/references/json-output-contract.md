@@ -121,10 +121,11 @@ carried no such metadata. These are the JRX-TECH-018 §3.4 identification fields
 quote them when reporting a defect so the exact build is reproducible.
 
 ### doctor
-`data`: `{ healthy: true, platform: { os, architecture, target }, schema_version: <number>, paths: { data_root, config_dir, database, artifacts, logs } }`
-`schema_version` here is the **storage migration level** (an integer), not the
-envelope version. `doctor` is one of the two command families that opens the data
-root at all.
+`data`: `{ healthy: true, platform: { os, architecture, target }, store: "memory", persistent: false, paths: { data_root, config_dir, logs } }`
+`store`/`persistent` replaced the old storage migration level: there is no database
+any more (JRX-TECH-010 ADR-012), so no integer schema version exists to report.
+`doctor` boots the application to answer and creates nothing on disk — the data
+root is named, not opened.
 
 ### inspect
 `data`: `{ input, source_hash: { algorithm, value } | null, total_entries, class_entries, rejected_entries, warnings: [ { code, message } ], entries: [ { binary_name, size, status, locator } ], listed }`
@@ -157,7 +158,8 @@ reports the roll-up.
 
 ### config.show / config.validate / config.path
 `config.show` `data`: `{ application: { name, version, data_directory, workspace_directory }, logging: { level, console_enabled, file_enabled }, runtime: { max_concurrent_tasks, task_queue_capacity, shutdown_timeout_ms }, storage: { maximum_artifact_size, artifact_directory, temporary_directory }, database: { busy_timeout_ms, database_path }, decompiler: { default_target_java_version, maximum_class_size, maximum_archive_entries }`
-`config.path` `data`: `{ data_root, config_dir, database, artifacts, logs }`.
+`config.path` `data`: `{ data_root, config_dir, logs }` — reported locations only;
+starting the application creates none of them and a run writes nothing into them.
 `config.validate` `data` reports the validation outcome for the same resolved
 configuration.
 

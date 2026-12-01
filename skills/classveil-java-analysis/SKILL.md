@@ -20,10 +20,11 @@ Classveil is a Java reverse-engineering workbench. This Skill teaches an Agent
 how to drive the `classveil` command-line interface to inspect and decompile
 compiled Java, then how to read and *honestly* interpret the results.
 
-**The Skill does not implement decompilation.** It never touches the SQLite
-database, the artifact storage directory, the engine, or Rust functions. Every
-business capability is reached through the `classveil` CLI, which is the single
-authoritative contract (§13.1).
+**The Skill does not implement decompilation.** It never touches the engine, Rust
+functions, or the on-disk residue an older installation left behind (a SQLite
+file, an artifact storage directory) — this build reads and writes none of it.
+Every business capability is reached through the `classveil` CLI, which is the
+single authoritative contract (§13.1).
 
 ## Purpose
 
@@ -58,9 +59,9 @@ workflow (version → doctor → config). In short:
 2. `classveil version --output json` returns a `product_version` that satisfies
    `min_cli_version`. If the version is incompatible, **stop** and tell the user
    why — do not fall back to guessed behaviour.
-3. `classveil doctor --output json` reports `healthy: true` (data root, schema
-   version and paths resolve). Only this step needs the data environment; a
-   decompilation does not.
+3. `classveil doctor --output json` reports `healthy: true` with `store:
+   "memory"` and `persistent: false` (platform and paths resolve; nothing is
+   created). There is no storage schema version any more.
 4. The machine-readable JSON output channel works (`--output json`).
 
 ```bash
@@ -73,7 +74,9 @@ classveil doctor  --output json
 Resolve the executable once (`classveil`, or an absolute path the user supplies).
 Discover the surface with `classveil --help` / `classveil <command> --help`.
 `classveil config show --output json` reveals the resolved data root, resource
-limits and logging configuration the current invocation will honour.
+limits and logging configuration the current invocation will honour; the file-logging
+and database fields are reported but inert, since logging is console-only and no
+database is opened.
 
 ## Operating Modes
 

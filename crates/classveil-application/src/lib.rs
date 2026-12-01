@@ -89,8 +89,7 @@ pub use source_export::{
     SourceItem, export_file_name, package_of_source, write_source_tree,
 };
 pub use task::{
-    InterruptionReason, RecoveryAction, ResourceBudget, RetryPolicy, TaskConfiguration,
-    TaskErrorClass, TaskEvent, TaskEventType, TaskExecutionPolicy, TaskFailure, TaskPhase,
-    TaskPriority, TaskProgressEvent, TaskStateMachine, TaskTransitionError, TaskType,
-    recovery_action_for,
+    ResourceBudget, RetryPolicy, TaskConfiguration, TaskErrorClass, TaskExecutionPolicy,
+    TaskFailure, TaskPhase, TaskPriority, TaskProgressEvent, TaskStateMachine, TaskTransitionError,
+    TaskType,
 };
