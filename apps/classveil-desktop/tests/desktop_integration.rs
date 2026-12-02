@@ -1318,3 +1318,105 @@ fn dt033_a_task_bigger_than_one_page_lists_every_file() {
         "every past-the-page file still brings its own declaration"
     );
 }
+
+// --- DT-034: one clicked class opens the package tree it declares ---
+
+#[test]
+fn dt034_a_clicked_class_decompiles_its_whole_package_tree() {
+    // Before this, a double-clicked `Counter.class` produced exactly one `.java`,
+    // because the Input layer names a lone file after its filename and so never saw a
+    // package to widen into. The class states its own package, and the tree beneath
+    // that package root is what the reader meant by opening it (WF-103 §4.5).
+    let session = session();
+    let class = packaged_fixture().join("com/example/util/Counter.class");
+    let (task_id, messages) = run_decompile(&session.services, &session.project, &class);
+    // Reported before the task exists, on the worker that read the file — the UI
+    // thread never touches the disk (§7.1).
+    let placed = messages
+        .iter()
+        .find_map(|message| match message {
+            DesktopMessage::InputPlaced { origin, notice } => Some((origin, notice)),
+            _ => None,
+        })
+        .expect("the widened scope has to be reported");
+    assert_eq!(
+        placed.0.as_deref(),
+        Some("com.example.util.Counter"),
+        "the class the reader clicked is named for the result view to reveal"
+    );
+    assert!(placed.1.contains("已按包根展开"), "{}", placed.1);
+    let submitted_at = messages
+        .iter()
+        .position(|m| matches!(m, DesktopMessage::TaskSubmitted { .. }))
+        .expect("submitted");
+    let placed_at = messages
+        .iter()
+        .position(|m| matches!(m, DesktopMessage::InputPlaced { .. }))
+        .expect("placed");
+    assert!(
+        placed_at < submitted_at,
+        "the scope is settled before the input is registered, so the task, its input \
+         and every count describe the tree rather than one file of it"
+    );
+    let stored = session
+        .services
+        .result_rich
+        .get_task_result(&TaskId::from(task_id.as_str()))
+        .expect("read result")
+        .expect("a finished task publishes a result");
+    let mut class_ids: Vec<&str> = stored
+        .class_results
+        .iter()
+        .map(|class| class.class_id.as_str())
+        .collect();
+    class_ids.sort_unstable();
+    assert_eq!(
+        class_ids,
+        vec!["com.example.Greeter", "com.example.util.Counter"],
+        "the sibling subpackage came along, which is what the reader needed to \
+         understand the class they clicked"
+    );
+    let files = view::source_artifacts(&session.services, &TaskId::from(task_id.as_str()))
+        .expect("index")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
+    assert!(
+        files.contains(&"Counter.java".to_string()) && files.contains(&"Greeter.java".to_string()),
+        "and both sources are in the index the shell reveals into: {files:?}"
+    );
+}
+
+// --- DT-035: a class with no package stays one file, and says so ---
+
+#[test]
+fn dt035_a_class_with_no_package_stays_one_file_and_explains_it() {
+    // The java8 corpus is compiled in the default package: nothing above the file
+    // belongs to it, so widening would re-decompile wherever files happen to lie. The
+    // submission must therefore stay a single file — and state the reason instead of
+    // quietly doing less (§16.3).
+    let session = session();
+    let (task_id, messages) = run_decompile(
+        &session.services,
+        &session.project,
+        &corpus_class("Minimal"),
+    );
+    let placed = messages
+        .iter()
+        .find_map(|message| match message {
+            DesktopMessage::InputPlaced { origin, notice } => Some((origin, notice)),
+            _ => None,
+        })
+        .expect("a placement that did less has to report it");
+    assert!(
+        placed.0.is_none(),
+        "nothing was widened, so there is nothing to reveal: {:?}",
+        placed.0
+    );
+    assert!(placed.1.contains("仅反编译所选文件"), "{}", placed.1);
+    assert_eq!(
+        stored_classes(&session, &task_id).len(),
+        1,
+        "the default-package class is decompiled on its own"
+    );
+}

@@ -379,8 +379,27 @@ Skill 载荷，制品名为 `classveil-<platform>.msi` / `classveil-<platform>.d
 - Release Manifest 里 CLI/Desktop 两个组件行的 `installer` 字段记录的是这个合并包的
   状态；包本身另占一个 `classveil` 组件行，`carries` 列出它装了什么。
 - 未覆盖项如实记录：`.dmg`/`.AppImage` 在本仓库没有可用工具链时记 `pending`；
-  MSI 数据库含随机 revision GUID，字节不可复现（§4.1 例外）；合并包是新的产品标识，
-  不会自动升级此前按组件发布的 MSI，需先卸载旧产品。
+  MSI 数据库含随机 revision GUID，字节不可复现（§4.1 例外）。
+
+#### 安装包标识（实现基线，2026-12-02）
+
+`ProductCode` / `PackageCode` / `ComponentCode` 三者一律由 `package` / `version` /
+`target` 经 uuid5 派生，不用 WiX 的随机值——否则同一个提交构建两次就是两个产品。
+这条派生规则有两个后果，都必须知道而不是碰运气撞上：
+
+- **同一个版本号重建 = 同一个产品同一个包。** 已装过 1.0.0 的机器再跑 1.0.0 的安装包，
+  Windows Installer 不会重装它。内容变了就必须升版本号（§3.1 本来就这么要求），或者
+  先卸载已有条目。`PackageCode` 在 2026-12-02 之前是 WiX 每次随机的：固定 `ProductCode`
+  配随机 `PackageCode`，重建包对已装机器就是「同一产品的另一个包」，实测报 1638
+  （「已经安装了该产品的另一个版本」），既不给修复也不给升级，纯死路。固定之后同一版本
+  重建是同一个包，身份完全确定，§4.1 的例外只剩 revision GUID。
+- **合并包无法自动替换按组件发布的旧包。** `upgrade_code()` 按 package 名派生，
+  `classveil` 与 `classveil-desktop` 因此是两个不同的 `UpgradeCode`（实测
+  `{6D9C23C4-…}` 与 `{7710027A-…}`），`<MajorUpgrade>` 只认同一个 `UpgradeCode`，
+  所以旧条目必须手动卸载，否则会两条并列在 Apps & features 里。
+- 派生用的版本号是**发布版本号**（`1.0.0-rc.1`），不是 `numeric_version()` 给
+  `Product/@Version` 用的 MSI 数值形式（`1.0.0`）；校验身份时必须按前者计算，
+  否则会得出「没固定住」的错误结论——本次就错过一次。
 
 ### 6.3 Windows
 
@@ -392,6 +411,42 @@ Skill 载荷，制品名为 `classveil-<platform>.msi` / `classveil-<platform>.d
 - 支持卸载。
 - 不覆盖用户数据目录。
 - 评估代码签名。
+
+实现基线（2026-12-02）：
+
+- **应用名称与图标取自 exe 自身的 PE 资源**，不是取自安装器。gpui 0.2.2 没有窗口图标
+  API，其 Windows 后端调用 `LoadImageW(GetModuleHandleW(None), PCWSTR(1), IMAGE_ICON, …)`，
+  即取**模块内 id 1 的 group icon**；因此 `apps/classveil-desktop/build.rs` 用 SDK 的
+  `rc.exe` 把 `1 ICON "packaging/classveil.ico"` 与 `VS_VERSION_INFO` 编译进去，经
+  `cargo:rustc-link-arg-bins` 交给链接器。一处资源同时确定标题栏、任务栏、Explorer
+  与「打开方式」列表里的图标和名称。
+- `rc.exe` 找不到、资产缺失或 `rc` 拒绝脚本都只降级为 `cargo::warning`，不阻断
+  `cargo check`（JRX-TECH-013 §3.2 的 `unsafe_code = "forbid"` 下，构建脚本没有资格
+  让一台只想做类型检查的机器构建失败）。把「发布产物没有图标」变成硬失败的位置是
+  `scripts/package.py`：§5.5 冒烟解析成品 PE 的资源目录，要求 `RT_GROUP_ICON` 与
+  `RT_VERSION` 同时存在。
+- MSI 侧 `<Icon>` + `ARPPRODUCTICON` 与开始菜单 `Shortcut Icon=` 复用**同一份**资产
+  （`--icon`，默认 `packaging/classveil.ico`，`--icon none` 显式放弃并在发布说明里记
+  一条），避免程序图标与 Add/Remove Programs 图标各画各的。
+- **开始菜单快捷方式必须挂在 `ProgramMenuFolder` 下**，不能用 WiX v2 遗留的
+  `MenuProgramsFolder` / `APPSTARTMENU`：后两个名字 WiX 认、Windows Installer 却没有对应
+  属性，于是整条目录树被当成 `TARGETDIR` 下的相对路径。实测安装日志里
+  `APPSTARTMENU = F:\Classveil\`——快捷方式落到**源盘根目录**，开始菜单里根本没有它，
+  而图标做得再对也看不见。改对之后同一份日志给出
+  `STARTMENUDIR = <ProgramData>\Microsoft\Windows\Start Menu\Programs\Classveil\`，
+  `.lnk` 确实出现在全用户开始菜单。
+- 该组件的 KeyPath 取 **HKCU**：`ProgramMenuFolder` 这个目录名会让 WiX 的 ICE38/ICE43/ICE57
+  按「per-user 文件夹配 per-machine KeyPath」报错，而 `light` 把 ICE 当硬失败。取舍是用
+  HKCU 满足这三条检查、保留 ICE 闸门，而不是 `-sice:` 把它们关掉。残留的不对称写进注释而
+  不掩盖：组件写的是机器级数据、状态却记在安装用户名下，换账号做 repair 看不到它。
+  KeyPath 类型变了就换 `component_code()` 的种子（本次为 `start-menu-per-user`），
+  这是 MSI 对组件结构变化要求重新生成 ComponentCode 的规则。
+- **不注册文件关联**：安装包与命令都不写 ProgID、不改 `.jar` 的既有默认打开程序（那是
+  JDK 的所有关系，§1.3 非目标）。用户可以在「打开方式」里手动选本 exe，因为它会把
+  位置参数当作待反编译路径——启动参数面见 JRX-TECH-013 §5.5.1。
+- 不重复嵌入 `RT_MANIFEST`：DPI 感知与通用控件 6 的 manifest 由 gpui 自己链接进来，
+  再出一份会与之争 id 1。实测 release exe 的资源类型为
+  `RT_ICON / RT_GROUP_ICON / RT_VERSION / RT_MANIFEST`。
 
 ### 6.4 macOS
 
@@ -426,6 +481,22 @@ AppImage、DEB 和 RPM 应分别验证依赖与运行行为。
 - 许可证和 NOTICE。
 
 不应将用户分析数据打包进应用程序。
+
+Icon 资源的实现基线（2026-12-02）：
+
+- 图标是**推导出来的，不是手绘位图**：`packaging/make-icon.py` 用 1024 单位设计网格上的
+  闭式距离函数逐子像素求值，纯标准库、零依赖、可重跑，`--check` 校验已提交资产与脚本
+  输出一致。理由与 §15.1 同源——一个无法回答「这个像素从哪来」的二进制 blob 没法做
+  许可与来源审查。
+- 配色取自应用自身的令牌层（`src/style.rs` 的 DARK 调色板），使任务栏图标与窗口内容
+  读起来是同一个应用。
+- 笔画宽度、缺口角度与描边按尺寸分档而非等比缩放：16px 的图形若是 256px 的缩小版就是一
+  团糊。分档表在脚本里是可见的常量，相当于人工 icon editor 的 hinting。
+- 产出 `packaging/classveil.ico`（16/20/24/32/40/48/64/128/256 九槽；20 与 40 是
+  125%/150% 缩放步，缺了 Explorer 会重采样 16/32 而发虚）与 `packaging/png/` 同图 PNG
+  集，供 Linux hicolor 与文档使用。
+- 该文件是**唯一**的图标真值：exe 的 PE 资源（`build.rs`）、MSI 的 `--icon` 默认值
+  都指向它，因此三处不可能不一致。
 
 ---
 
@@ -1099,6 +1170,10 @@ flowchart TD
 - [ ] 用户数据与应用安装目录分离。
 - [ ] 每次发布只出一个合并安装包，CLI/Desktop/Skill 同包（§6.2.1）。
 - [ ] 安装包解包后的布局可被 `classveil skill list` 直接识别（无需环境变量）。
+- [ ] Windows 桌面 exe 的 PE 资源含 `RT_GROUP_ICON` 与 `RT_VERSION`，由 §5.5 冒烟自动
+      校验（§6.3）；`packaging/make-icon.py --check` 通过。
+- [ ] 把 exe 设为 `.jar` 的「打开方式」后双击，工作台窗口内出现该路径的反编译任务
+      （§6.3 不注册关联，但传进来的路径必须被接住）。
 
 ### Skill
 

@@ -21,9 +21,10 @@
 //! - a per-class failure is isolated and other classes still run (§11.2).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use classveil_engine::classfile::{ClassParser, ParseOptions};
 use classveil_engine::recovery::RecoveryStatus;
 use classveil_engine::recovery::exception::JavaLanguageVersion;
 // The engine owns the binary-name grammar; the pipeline reports a class's package
@@ -420,6 +421,168 @@ pub fn classify_source(path: &Path) -> InputSource {
     }
 }
 
+/// What a class file the user chose should actually be opened as.
+///
+/// A class file is half a compilation: `Outer$Inner.class` and `Outer$1.class` are
+/// separate files lying beside it, and the types it collaborates with live in the
+/// sibling subpackages. So "open this class" is answered by the package tree the
+/// file *declares* itself to be a member of — and by the file alone when it
+/// declares no such tree. The name inside the file, never the directory spelling,
+/// decides, which is the same rule that makes content beat a disagreeing extension
+/// in the input detector (JRX-M5-WF-103 §4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassPlacement {
+    /// The file declares `package` and sits in `<root>/<package>`, so the whole
+    /// tree was found under `root`.
+    Tree {
+        /// Directory above the package's first segment. Submitting it as
+        /// [`InputSource::Directory`] makes the scanner walk every subpackage.
+        root: PathBuf,
+        /// Dotted package the file declares, e.g. `com.example.util`.
+        package: String,
+        /// Dotted name the file declares for itself, e.g.
+        /// `com.example.util.Counter` — the class the reader actually asked for,
+        /// which a tree submission would otherwise bury.
+        class_id: String,
+        /// Class files counted under `root`, never more than the caller's limit.
+        class_count: usize,
+    },
+    /// Open the chosen file on its own, for the stated reason.
+    Single(ClassPlacementReason),
+}
+
+/// Why a class file was not opened as its package tree. Every variant is a fact
+/// about the file, so the entry point can state it instead of staying quiet
+/// (JRX-TECH-013 §16.3: an action that did less than it could must say so).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassPlacementReason {
+    /// It declares no package, so the directory holding it is a directory rather
+    /// than a package root: expanding would read wherever files happen to lie.
+    DefaultPackage,
+    /// The directories above it do not spell the package it declares, so this file
+    /// was moved or copied out of its tree and its neighbours are not there.
+    PathMismatch,
+    /// Its declared name could not be read — missing, oversized or unparsable. The
+    /// single-file submission still reports what the engine really found.
+    Unreadable,
+    /// The tree holds more class files than the caller's limit.
+    TooLarge,
+    /// Walking up lands on a volume or filesystem root, so the "tree" is a disk.
+    FileSystemRoot,
+}
+
+/// Decides what to submit for one class file a person chose, beside
+/// [`classify_source`]'s shape rule.
+///
+/// `tree_class_limit` bounds how far the answer may reach: the walk under the
+/// package root stops as soon as it has seen `limit + 1` class files, so the cost
+/// of asking is capped by the limit rather than by the size of the tree.
+#[must_use]
+pub fn placement_of_class_file(path: &Path, tree_class_limit: usize) -> ClassPlacement {
+    let single = ClassPlacement::Single;
+    let Some(name) = declared_internal_name(path) else {
+        return single(ClassPlacementReason::Unreadable);
+    };
+    // The last segment is the type's own name — and a `$` inside it names a member,
+    // local or anonymous type rather than a package (JVMS §4.2.1) — so only the
+    // slashes before it stand for directories.
+    let Some((package, _type_name)) = name.rsplit_once('/') else {
+        return single(ClassPlacementReason::DefaultPackage);
+    };
+    let segments: Vec<&str> = package.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return single(ClassPlacementReason::DefaultPackage);
+    }
+    // Verify from the file outward: the deepest segment has to be the directory the
+    // file actually sits in. A name that stops matching halfway means the class left
+    // its tree, and guessing the rest of the way up would read an unrelated folder.
+    let mut dir = path.parent();
+    for segment in segments.iter().rev() {
+        let held = dir.and_then(|candidate| candidate.file_name().and_then(|name| name.to_str()));
+        // Windows and macOS trees are often not cased the way javac wrote them, so
+        // an ASCII case difference is still the same directory name.
+        if !held.is_some_and(|held| held == *segment || held.eq_ignore_ascii_case(segment)) {
+            return single(ClassPlacementReason::PathMismatch);
+        }
+        dir = dir.and_then(|candidate| candidate.parent());
+    }
+    let Some(root) = dir else {
+        return single(ClassPlacementReason::FileSystemRoot);
+    };
+    // A root with no parent is `C:\` or `/`: a whole disk, never a package.
+    if root.parent().is_none() {
+        return single(ClassPlacementReason::FileSystemRoot);
+    }
+    let Some(class_count) = count_class_files(root, tree_class_limit) else {
+        return single(ClassPlacementReason::TooLarge);
+    };
+    ClassPlacement::Tree {
+        root: root.to_path_buf(),
+        package: segments.join("."),
+        class_id: name.replace('/', "."),
+        class_count,
+    }
+}
+
+/// Reads the name a class file declares for itself (JVMS §4.4.8, resolved).
+///
+/// The engine's own parse budget is the ceiling here, including
+/// `max_class_file_size`: a file above it would be rejected by the pipeline too, so
+/// reading it in full would only be a second way to lose. Bytecode and unknown
+/// attribute bytes are not kept — the name lives in the constant pool, and a
+/// placement question must not cost a whole class parse.
+fn declared_internal_name(path: &Path) -> Option<String> {
+    let options = ParseOptions {
+        preserve_unknown_attributes: false,
+        parse_bytecode: false,
+        ..Default::default()
+    };
+    let size = path.metadata().ok()?.len();
+    if size > options.limits.max_class_file_size {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let parsed = ClassParser::parse(&bytes, &options).ok()?;
+    parsed.class_file.class_name().map(str::to_owned)
+}
+
+/// Counts `.class` files under `root`, giving up as soon as `limit` is passed.
+///
+/// Counting by extension is exactly the candidate rule the directory scanner
+/// applies before it checks a header (`classveil-infrastructure/src/input/mod.rs`),
+/// so this number is an upper bound of what the submission will decompile rather
+/// than a competing answer. Symlinks are not followed and an unreadable directory
+/// is skipped here, because the scan itself is what reports either one (§7.3).
+fn count_class_files(root: &Path, limit: usize) -> Option<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("class"))
+            {
+                if count == limit {
+                    return None;
+                }
+                count += 1;
+            }
+        }
+    }
+    Some(count)
+}
+
 /// Maps application decompile options onto engine recovery options (§7.7).
 fn recovery_options(options: &DecompileOptions) -> RecoveryOptions {
     RecoveryOptions {
@@ -506,6 +669,89 @@ mod tests {
             classify_source(Path::new("/x/app.ZIP")),
             InputSource::Archive(_)
         ));
+    }
+
+    /// Absolute path to the compiled corpus at the repository root, produced by
+    /// `scripts/test/build-corpus.sh` — the same tree the desktop suite decompiles.
+    fn corpus() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus")
+    }
+
+    #[test]
+    fn places_a_packaged_class_at_its_declared_package_root() {
+        let class = corpus().join("pkg/com/example/util/Counter.class");
+        let ClassPlacement::Tree {
+            root,
+            package,
+            class_id,
+            class_count,
+        } = placement_of_class_file(&class, 2_000)
+        else {
+            panic!("a class that states its package and sits in it is a tree");
+        };
+        assert_eq!(root, corpus().join("pkg"), "two segments up from util");
+        assert_eq!(package, "com.example.util");
+        assert_eq!(class_id, "com.example.util.Counter");
+        assert_eq!(
+            class_count, 2,
+            "the sibling subpackage under the root is counted too"
+        );
+    }
+
+    #[test]
+    fn a_default_package_class_is_left_a_single_file() {
+        // `tests/corpus/java8` is compiled from sources that declare no package, so
+        // its directory is wherever the file happens to lie rather than a package
+        // root, and expanding would read the whole of it.
+        let class = corpus().join("java8/Shape.class");
+        assert_eq!(
+            placement_of_class_file(&class, 2_000),
+            ClassPlacement::Single(ClassPlacementReason::DefaultPackage)
+        );
+    }
+
+    #[test]
+    fn a_class_moved_out_of_its_tree_is_left_a_single_file() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let held = tmp.path().join("somewhere/else/Counter.class");
+        std::fs::create_dir_all(held.parent().expect("parent")).expect("mkdir");
+        std::fs::copy(corpus().join("pkg/com/example/util/Counter.class"), &held).expect("copy");
+        assert_eq!(
+            placement_of_class_file(&held, 2_000),
+            ClassPlacement::Single(ClassPlacementReason::PathMismatch),
+            "the file still says com/example/util, which is not where it now sits"
+        );
+    }
+
+    #[test]
+    fn a_tree_over_the_limit_stops_at_the_limit() {
+        let class = corpus().join("pkg/com/example/util/Counter.class");
+        // Two class files live under the root, so 2 is still a tree and 1 is not.
+        assert!(matches!(
+            placement_of_class_file(&class, 2),
+            ClassPlacement::Tree { class_count: 2, .. }
+        ));
+        assert_eq!(
+            placement_of_class_file(&class, 1),
+            ClassPlacement::Single(ClassPlacementReason::TooLarge)
+        );
+    }
+
+    #[test]
+    fn an_unparsable_class_reports_itself_unreadable() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let bogus = tmp.path().join("com/example/Bogus.class");
+        std::fs::create_dir_all(bogus.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&bogus, b"not a class file at all").expect("write");
+        assert_eq!(
+            placement_of_class_file(&bogus, 2_000),
+            ClassPlacement::Single(ClassPlacementReason::Unreadable),
+            "no package can be read out of bytes that are not a class"
+        );
+        assert_eq!(
+            placement_of_class_file(&tmp.path().join("missing/A.class"), 2_000),
+            ClassPlacement::Single(ClassPlacementReason::Unreadable)
+        );
     }
 
     #[test]

@@ -30,6 +30,10 @@ runtime-shaders = ["gpui/runtime_shaders"]
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
+# Test-only, and already vetted for the same purpose: the CLI's tests pack fixture
+# archives with it (CLI-007), and a launched jar is the input shape the desktop
+# receives from the shell, so the smoke suite has to be able to make one.
+zip.workspace = true
 # `test-support` is dev-only on purpose: it drags leak-detection, backtrace and
 # rand into the graph, which must not reach a release artefact.
 gpui = { workspace = true, features = ["test-support"] }

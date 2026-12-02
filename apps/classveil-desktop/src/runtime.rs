@@ -19,6 +19,9 @@ use classveil_application::common::{ProjectId, TaskId, TaskStatus};
 use classveil_application::dto::{
     DecompileOptions, DecompileRequest, InputSource, RegisterInputRequest,
 };
+use classveil_application::pipeline_engine::{
+    ClassPlacement, ClassPlacementReason, placement_of_class_file,
+};
 
 use crate::message::{CompletedSummary, DesktopMessage, TaskOutcome};
 use crate::view::ViewError;
@@ -104,10 +107,19 @@ fn drive(
     project_id: &ProjectId,
     spec: DecompileSpec,
 ) -> Result<(), ViewError> {
+    // 0. Settle what the chosen path is opened as, before anything is registered. A
+    //    lone class file is widened to the package tree it declares, so that the
+    //    input, the task and every count reported afterwards describe the tree the
+    //    reader meant rather than one file of it (§5.3, WF-103 §4.5).
+    let (source, placement) = place_input(spec.source);
+    if let Some(message) = placement {
+        let _ = sender.unbounded_send(message);
+    }
+
     // 1. Register + validate the input so it reaches Ready (§5.4, DT-005).
     let input = services.input.register_input(RegisterInputRequest {
         project_id: project_id.clone(),
-        source: spec.source,
+        source,
         options: Default::default(),
     })?;
     services.input.validate_input(&input.id)?;
@@ -198,6 +210,79 @@ pub fn detect_input_source(path: &Path) -> InputSource {
     }
 }
 
+/// How many class files the worker will accept when it widens one chosen class to
+/// its package tree.
+///
+/// The number is a scope guard, not a performance tuning: past a couple of thousand
+/// types the reader stopped asking for "this class and its package" and is now
+/// re-analysing a whole application, which is what the directory field is for. The
+/// walk is bounded while counting, so a huge tree costs the limit's worth of
+/// directory reads rather than an unbounded scan (§5.3).
+pub const MAX_TREE_CLASSES: usize = 2_000;
+
+/// Decides what a chosen path is finally opened as, beside
+/// [`detect_input_source`]'s shape rule.
+///
+/// A class file is half a compilation: its `Outer$Inner.class` siblings lie beside
+/// it and the types it collaborates with live in the subpackage directories under
+/// it. So "open this class" is answered by the package root the file *declares* —
+/// read out of its own constant pool, because the Input layer names a lone file
+/// after its filename and no path fact says which package it belongs to
+/// (JRX-M5-WF-103 §4.5: content wins over the shape). When the file declares no
+/// tree, or the tree is too wide, the chosen file is submitted alone and the
+/// message says why instead of quietly doing less (§16.3).
+///
+/// This runs on the worker: it reads a file and walks directories, neither of which
+/// the UI thread may do (§7.1).
+#[must_use]
+pub fn place_input(source: InputSource) -> (InputSource, Option<DesktopMessage>) {
+    // Only a lone class file has a tree to be widened into: a directory was chosen
+    // whole, and an archive already carries every package inside it.
+    let InputSource::ClassFile(path) = source else {
+        return (source, None);
+    };
+    match placement_of_class_file(&path, MAX_TREE_CLASSES) {
+        ClassPlacement::Tree {
+            root,
+            package,
+            class_id,
+            class_count,
+        } => {
+            let notice = format!(
+                "已按包根展开：{}（{}，{} 个 class）",
+                root.display(),
+                package,
+                class_count
+            );
+            let placed = DesktopMessage::InputPlaced {
+                origin: Some(class_id),
+                notice,
+            };
+            (InputSource::Directory(root), Some(placed))
+        }
+        ClassPlacement::Single(reason) => {
+            let placed = DesktopMessage::InputPlaced {
+                origin: None,
+                notice: format!("仅反编译所选文件：{}", single_reason(reason)),
+            };
+            (InputSource::ClassFile(path), Some(placed))
+        }
+    }
+}
+
+/// The reader-facing reason behind a `Single` placement, in the words the rail has
+/// room for (§9.1). Each variant is a fact the placement step established, so none
+/// of these sentences is a guess.
+fn single_reason(reason: ClassPlacementReason) -> &'static str {
+    match reason {
+        ClassPlacementReason::DefaultPackage => "该类不属于任何包",
+        ClassPlacementReason::PathMismatch => "上级目录与它声明的包名不符，它已被移出包结构",
+        ClassPlacementReason::Unreadable => "读不出它声明的类名",
+        ClassPlacementReason::TooLarge => "包内 class 文件超过上限，整目录反编译请改用目录输入",
+        ClassPlacementReason::FileSystemRoot => "包根已顶到磁盘或文件系统根目录",
+    }
+}
+
 /// Requests cancellation through the Task Service, forwarding the accepted
 /// state so the UI can distinguish "requested" from "completed" (§5.5, DT-007).
 pub fn request_cancellation(
@@ -210,6 +295,8 @@ pub fn request_cancellation(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     // These tests exercise the *message plumbing and non-fabrication rules*
@@ -251,5 +338,63 @@ mod tests {
         assert!(TaskStatus::Cancelled.is_terminal());
         assert!(!TaskStatus::Running.is_terminal());
         assert!(!TaskStatus::Cancelling.is_terminal());
+    }
+
+    /// Absolute path to the repository test corpus, the same fixture
+    /// `tests/desktop_integration.rs` drives a whole task against.
+    fn corpus() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus")
+    }
+
+    #[test]
+    fn a_packaged_class_is_widened_to_its_declared_package_root() {
+        // Counter.class declares com.example.util.Counter, so the submission becomes
+        // the directory above `com` and the scanner walks every subpackage beside it.
+        let class = corpus().join("pkg/com/example/util/Counter.class");
+        let (source, message) = place_input(InputSource::ClassFile(class));
+        let InputSource::Directory(root) = source else {
+            panic!("a packaged class must widen to a directory input");
+        };
+        assert_eq!(root.file_name().and_then(|n| n.to_str()), Some("pkg"));
+        let Some(DesktopMessage::InputPlaced { origin, notice }) = message else {
+            panic!("the widened scope has to be reported");
+        };
+        // The class the reader actually clicked, carried so the result can reveal it.
+        assert_eq!(origin.as_deref(), Some("com.example.util.Counter"));
+        assert!(
+            notice.contains("已按包根展开")
+                && notice.contains("com.example.util")
+                && notice.contains("2 个 class"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_class_with_no_package_is_left_a_single_file_and_says_so() {
+        // The java8 corpus is compiled in the default package: there is no tree to
+        // widen into, and the rail must state that rather than stay quiet (§16.3).
+        let class = corpus().join("java8/Shape.class");
+        let (source, message) = place_input(InputSource::ClassFile(class.clone()));
+        assert_eq!(source, InputSource::ClassFile(class));
+        let Some(DesktopMessage::InputPlaced { origin, notice }) = message else {
+            panic!("a placement that did less has to explain itself");
+        };
+        assert_eq!(origin, None);
+        assert!(notice.starts_with("仅反编译所选文件："), "{notice}");
+        assert!(notice.contains("不属于任何包"), "{notice}");
+    }
+
+    #[test]
+    fn a_wider_choice_than_one_class_is_left_alone() {
+        // A directory was chosen whole and an archive carries its own packages, so
+        // neither has a tree to be inferred and neither gets a notice.
+        let dir = corpus().join("pkg");
+        let (placed, message) = place_input(InputSource::Directory(dir.clone()));
+        assert_eq!(placed, InputSource::Directory(dir));
+        assert_eq!(message, None);
+        let jar = PathBuf::from("/x/y.jar");
+        let (placed, message) = place_input(InputSource::Archive(jar.clone()));
+        assert_eq!(placed, InputSource::Archive(jar));
+        assert_eq!(message, None);
     }
 }

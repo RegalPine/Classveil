@@ -36,7 +36,7 @@ Usage:
     python scripts/package.py --gates --require-clean
     python scripts/package.py --target aarch64-apple-darwin
     python scripts/package.py --channel nightly --source-date-epoch 1764000000
-    python scripts/package.py --installer msi --icon packaging/icon.ico
+    python scripts/package.py --installer msi --icon packaging/classveil.ico
     python scripts/package.py --target x86_64-unknown-linux-gnu --installer deb
 
 Exit codes: 0 = OK, 1 = a gate or packaging step failed (§17.1: stop the
@@ -46,6 +46,7 @@ release), 2 = unusable environment.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gzip
 import hashlib
 import io
@@ -54,6 +55,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -67,6 +69,11 @@ from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "classveil-java-analysis"
+# The application icon, rendered by `packaging/make-icon.py` and committed so a
+# review can diff it (JRX-TECH-018 §6.6). The same file feeds the exe's PE resource
+# through `apps/classveil-desktop/build.rs` and the installer through `--icon`, so
+# the taskbar entry and the Apps & features entry cannot disagree.
+DEFAULT_ICON = ROOT / "packaging" / "classveil.ico"
 SKILL_NAME = "classveil-java-analysis"
 PRODUCT = "Classveil"
 
@@ -302,6 +309,140 @@ def binary_build_info(binary: Path) -> dict:
         raise PackageError(f"{binary.name} --version-json is not JSON: {error}") from error
 
 
+def resolve_icon(value: str | None) -> Path | None:
+    """The `--icon` argument as a path that either exists or is reported.
+
+    `none` opts out, and the release notes then state the §6.3 requirement is unmet.
+    The default asset missing from the checkout is also an opt-out rather than a
+    failure, because packaging the CLI alone must not depend on a Windows graphic; a
+    path the caller *named* is not negotiable, and silence there would author an
+    installer carrying something other than what was asked for.
+    """
+    if value is None or value.strip().lower() in {"", "none"}:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = ROOT / path
+    if path.is_file():
+        return path
+    if path == DEFAULT_ICON:
+        return None
+    raise EnvironmentError_(f"--icon: {relative(path)} is not a file")
+
+
+# ---------------------------------------------------------------------------
+# PE resource probe (§6.3, JRX-TECH-013 §5.5)
+# ---------------------------------------------------------------------------
+
+# The resource types a shipped Windows desktop image has to carry, by their
+# numeric identifier — the same numbering `apps/classveil-desktop/build.rs` writes.
+RT_ICON = 3
+RT_GROUP_ICON = 14
+RT_VERSION = 16
+RT_MANIFEST = 24
+RESOURCE_NAMES = {RT_ICON: "RT_ICON", RT_GROUP_ICON: "RT_GROUP_ICON",
+                  RT_VERSION: "RT_VERSION", RT_MANIFEST: "RT_MANIFEST"}
+
+
+def pe_resource_ids(data: bytes) -> set[int]:
+    """Every numeric resource type identifier present in a PE image.
+
+    Written against the format rather than a library, because the release script
+    must run on a host with nothing but CPython installed. Two rules are what make
+    a hand-written walk correct and are easy to get wrong:
+
+    * the data directory entry is `(rva, size)` — address first, which is the one
+      part of the table easy to remember backwards, and index 2 is resources; and
+    * a directory entry's `offset` field is relative to the **start of the resource
+      section**, not an RVA, unless its high bit marks a nested directory — in which
+      case the same base-relative rule applies.
+
+    Returns an empty set for anything that is not a readable PE, so a non-Windows
+    artifact degrades to "no resources" rather than to a crash.
+    """
+    try:
+        header = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[header:header + 4] != b"PE\0\0":
+            return set()
+        sections = struct.unpack_from("<H", data, header + 6)[0]
+        optional = header + 24
+        magic = struct.unpack_from("<H", data, optional)[0]
+        # PE32 has 96 bytes of leading fields before the directory table, PE32+ 112.
+        directories = optional + (96 if magic == 0x10B else 112)
+        count = struct.unpack_from("<I", data, directories - 4)[0]
+        if count < 3:
+            return set()
+        root_rva, _size = struct.unpack_from("<II", data, directories + 16)
+        if root_rva == 0:
+            return set()
+        # The section table follows the *optional header*, whose length is declared
+        # in the file header rather than fixed: assuming 224 (or 240) bytes is how a
+        # hand-written probe ends up reading garbage as section entries.
+        table = optional + struct.unpack_from("<H", data, header + 20)[0]
+        spans = []
+        for index in range(sections):
+            base = table + index * 40
+            virtual_size, virtual_address, raw_size, raw_pointer = \
+                struct.unpack_from("<IIII", data, base + 8)
+            spans.append((virtual_address, max(virtual_size, raw_size), raw_pointer))
+
+        def at(rva: int) -> int | None:
+            for virtual_address, span, raw_pointer in spans:
+                if virtual_address <= rva < virtual_address + span:
+                    return raw_pointer + (rva - virtual_address)
+            return None
+
+        root = at(root_rva)
+        if root is None:
+            return set()
+        found: set[int] = set()
+
+        def walk(offset: int, typed: bool) -> None:
+            named, numbered = struct.unpack_from("<HH", data, offset + 12)
+            for index in range(named + numbered):
+                ident, child = struct.unpack_from("<II", data, offset + 16 + index * 8)
+                if typed:
+                    # The root level's identifiers *are* the resource types, and
+                    # every one of them opens a subdirectory — collecting only the
+                    # leaves would report an image that plainly has an icon as
+                    # having none.
+                    found.add(ident)
+                if child & 0x80000000:
+                    walk(root + (child & 0x7FFFFFFF), False)
+
+        walk(root, True)
+        return found
+    except (IndexError, struct.error, UnicodeError):
+        return set()
+
+
+def check_desktop_resources(binary: Path) -> str:
+    """The §6.3 icon requirement, verified against the bytes that ship.
+
+    A missing icon is invisible to every other check in this script: the binary
+    runs, reports its version and archives cleanly while Windows shows the generic
+    application sheet. That is why the release step reads the resource table of the
+    finished image instead of trusting `build.rs`, which only promises to try and
+    degrades to a warning so that `cargo check` still works on a host with no SDK.
+    """
+    data = binary.read_bytes()
+    if data[:2] != b"MZ":
+        return "not a PE image, resources unchecked"
+    present = pe_resource_ids(data)
+    missing = [RESOURCE_NAMES[kind] for kind in (RT_GROUP_ICON, RT_VERSION)
+               if kind not in present]
+    if missing:
+        raise PackageError(
+            f"{binary.name} carries no {', '.join(missing)} resource, so Windows shows the "
+            "generic application icon and \"Open with\" names the crate instead of the product. "
+            "Run `python packaging/make-icon.py` and confirm rc.exe is reachable; "
+            "apps/classveil-desktop/build.rs reports why it skipped embedding (JRX-TECH-018 §6.6)"
+        )
+    return "version + " + ", ".join(
+        RESOURCE_NAMES[kind] for kind in sorted(present & {RT_GROUP_ICON, RT_VERSION, RT_MANIFEST})
+    )
+
+
 def smoke(binary: Path, version: str, expect_cli: bool) -> str:
     """§5.5 install checks, run against the staged binary before archiving."""
     info = binary_build_info(binary)
@@ -310,7 +451,7 @@ def smoke(binary: Path, version: str, expect_cli: bool) -> str:
             f"{binary.name} reports version {info.get('product_version')}, expected {version}"
         )
     if not expect_cli:
-        return "version reported"
+        return f"version reported; {check_desktop_resources(binary)}"
     for arguments in (["--help"], ["--output", "json", "version"]):
         try:
             result = subprocess.run([str(binary), *arguments], capture_output=True, text=True,
@@ -415,8 +556,11 @@ licence, source, scope — where "scope" says how the package is reached: runtim
 (part of the shipped binary), build (build script only) or dev (tests and tooling).
 
 Per §15.3 this generated inventory is NOT a completed licence review. The listed
-licences, the UI dependencies, the fonts and the icon resources still have to be
-checked by a person, and the obligations of each licence satisfied, before release.
+licences, the UI dependencies and the fonts still have to be checked by a person,
+and the obligations of each licence satisfied, before release. The application
+icon is not a third-party work: `packaging/make-icon.py` renders it from this
+repository's own colour tokens, so §15.1 has a derivation to inspect rather than a
+blob to trust.
 """
     return (header + "\n" + "\n\n".join(rows) + "\n").encode("utf-8")
 
@@ -455,9 +599,14 @@ The visual Java reverse-engineering workbench, built on gpui.
 ## Use
 
     bin{sep}classveil-desktop{exe}
+    bin{sep}classveil-desktop{exe} path{sep}to{sep}app.jar
 
-`--home <dir>` selects a disposable data root. A session is in-memory, so closing
-the window leaves no database, no artifact directory and no log file behind.
+A class, JAR/WAR/ZIP or directory named on the command line is submitted as a
+decompile task as soon as the window opens — the same chain a drag onto the window
+uses — which is what makes "Open with" → this executable do something when you
+double-click a `.jar`. `--open <path>` is the explicit spelling. `--home <dir>`
+selects a disposable data root. A session is in-memory, so closing the window
+leaves no database, no artifact directory and no log file behind.
 
 This is a GUI-subsystem image, so starting it opens no console window beside the
 workbench (§6.3, JRX-TECH-013 §5.5). `--version-json` still answers without
@@ -469,7 +618,9 @@ its reason rather than exiting quietly.
 
 The executable carries its own resources: gpui links the platform text stack and
 embeds its shaders at build time, which is why §6.6 has no resource directory
-beside the binary.
+beside the binary. The application icon and the version block ride in that same PE
+resource table (`packaging/make-icon.py` rendered, `build.rs` compiled), so Explorer,
+the title bar and the task bar all show Classveil rather than the generic sheet.
 
 ## Installer status
 
@@ -693,6 +844,22 @@ def product_code(package: str, version: str, target: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_OID, seed)).upper()
 
 
+def package_code(package: str, version: str, target: str) -> str:
+    """A stable PackageCode, which is what makes a rebuilt installer re-runnable.
+
+    WiX randomises this on every `light` run. Left random beside a pinned
+    ProductCode, two builds of one version are *the same product delivered as two
+    different packages*, and Windows Installer answers that with 1638 — "another
+    version of this product is already installed" — which offers no repair and no
+    upgrade, only a dead end. Pinning it makes the identity fully deterministic
+    (§4.1) and states the rule [`product_code`] already documents: an unchanged
+    version rebuilt is by definition the same package, and content that differs
+    has to ship under a new version (§3.1).
+    """
+    seed = f"classveil/package-code/{package}/{version}/{target}"
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, seed)).upper()
+
+
 def component_code(package: str, target: str, identity: str) -> str:
     """A stable ComponentCode per installed component.
 
@@ -870,6 +1037,7 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
 
     files = "\n      ".join(doc_component(name, path) for name, path in docs)
     icon_elements = ""
+    shortcut_icon = ""
     if icon is not None and icon.is_file():
         # §6.3 asks for a configured icon; without the asset the build still
         # succeeds and the release notes say the requirement is unmet.
@@ -877,6 +1045,10 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
             f'\n    <Icon Id="ClassveilIco" SourceFile="{quote(icon)}"/>'
             '\n    <Property Id="ARPPRODUCTICON" Value="ClassveilIco"/>'
         )
+        # The start-menu entry reads the Icon table rather than the exe's own PE
+        # resource, so the shortcut keeps its picture even before the target has run
+        # once and Explorer has cached the module icon.
+        shortcut_icon = '\n                  Icon="ClassveilIco" IconIndex="0"'
     skill_directories = ""
     if skill:
         skill_directories = (
@@ -891,14 +1063,24 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
     if desktop is not None:
         feature_refs.append("Shell")
         shell_group = f"""
-    <ComponentGroup Id="Shell" Directory="APPSTARTMENU">
-      <Component Id="StartMenu" Guid="{component_code(package, target, 'start-menu')}">
+    <ComponentGroup Id="Shell" Directory="STARTMENUDIR">
+      <Component Id="StartMenu" Guid="{component_code(package, target, 'start-menu-per-user')}">
         <Shortcut Id="StartMenuShortcut" Name="{quote(display)}"
                   Description="{quote(PACKAGE_SUMMARY[package])}"
                   Target="[INSTALLFOLDER]bin\\{quote(desktop.name)}"
-                  WorkingDirectory="BINDIR"/>
+                  WorkingDirectory="BINDIR"{shortcut_icon}/>
         <RemoveFolder Id="RemoveStartMenu" On="uninstall"/>
-        <RegistryValue Root="HKLM" Key="Software\\{quote(MANUFACTURER)}\\{quote(package)}"
+        <!-- HKCU, and the reason is measured rather than assumed. With ALLUSERS=1
+           Windows Installer resolves ProgramMenuFolder to the all-users Programs
+           folder under the ProgramData Start Menu, which is where the shortcut has
+           to go — but WiX's ICE38, ICE43 and ICE57 read that folder name as per-user
+           and reject a per-machine key path beside it. Suppressing the three checks
+           would be the alternative; satisfying them is cheaper and keeps the ICE gate
+           intact. The residual asymmetry is stated here rather than argued away: the
+           component writes machine-wide data and records its state under the
+           installing user, so a repair run by a different account will not see it.
+           Verified end to end by uninstall plus reinstall. -->
+        <RegistryValue Root="HKCU" Key="Software\\{quote(MANUFACTURER)}\\{quote(package)}"
                        Name="start-menu" Type="integer" Value="1" KeyPath="yes"/>
       </Component>
     </ComponentGroup>"""
@@ -911,11 +1093,20 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
   <Product Id="{product_code(package, version, target)}" Name="{quote(display)}" Language="1033"
            Version="{numeric_version(version)}" Manufacturer="{quote(MANUFACTURER)}"
            UpgradeCode="{upgrade_code(package)}">
-    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine"{platform}
+    <Package Id="{package_code(package, version, target)}" InstallerVersion="200"
+             Compressed="yes" InstallScope="perMachine"{platform}
              Description="{quote(package)} {quote(version)} ({quote(target)})"
              Keywords="installer;classveil;java;decompiler"/>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <!-- AllowSameVersionUpgrades is what makes a preview rebuild installable.
+         product_code() pins the identity to the *full* version string, so 1.0.0-rc.1
+         and 1.0.0-rc.2 are different products, while numeric_version() flattens both
+         to ProductVersion 1.0.0 — the only pairing Windows Installer answers with 1638
+         unless the upgrade row is allowed to match its own version. Without it a
+         pre-release bump cannot replace what is already installed; it never fires for the
+         same version rebuilt twice, because that is one product reinstalling itself and
+         §3.1 keeps it a deliberate no-op: different content ships under a new version. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of {quote(display)} is already installed."/>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="{program_files}">
@@ -923,8 +1114,14 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
           <Directory Id="BINDIR" Name="bin"/>{skill_directories}
         </Directory>
       </Directory>
-      <Directory Id="MenuProgramsFolder">
-        <Directory Id="APPSTARTMENU" Name="{quote(MANUFACTURER)}"/>
+      <!-- ProgramMenuFolder is the MSI property Windows Installer actually
+           resolves, to the all-users Programs folder a perMachine package owns.
+           The WiX v2 legacy names MenuProgramsFolder and APPSTARTMENU compile but
+           bind to no property, so the tree is treated as a relative path under
+           TARGETDIR and the shortcut lands on the source drive instead of the
+           Start Menu. -->
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="STARTMENUDIR" Name="{quote(MANUFACTURER)}"/>
       </Directory>
     </Directory>
     <ComponentGroup Id="Binaries" Directory="BINDIR">
@@ -942,6 +1139,97 @@ def wix_source(package: str, version: str, target: str, staged: Path, exes: list
   </Product>
 </Wix>
 """
+
+
+# `Upgrade/Attributes` bit that puts VersionMax inside the detected range (MSI SDK,
+# msidbUpgradeAttributesVersionMaxInclusive). It is the difference between a package
+# that replaces the version already on the machine and one that reports 1638.
+UPGRADE_VERSION_MAX_INCLUSIVE = 512
+
+
+def msi_field(msi, record, index: int) -> str | None:
+    if msi.MsiRecordIsNull(record, index):
+        return None
+    size = ctypes.c_uint(0)
+    msi.MsiRecordGetStringW(record, index, None, ctypes.byref(size))
+    buffer = ctypes.create_unicode_buffer(size.value + 1)
+    written = ctypes.c_uint(size.value + 1)
+    msi.MsiRecordGetStringW(record, index, buffer, ctypes.byref(written))
+    return buffer.value
+
+
+def msi_query(msi, database, sql: str, columns: int) -> list[list[str | None]]:
+    view = ctypes.c_void_p()
+    if msi.MsiDatabaseOpenViewW(database, sql, ctypes.byref(view)):
+        raise PackageError(f"could not query {sql} in the linked package")
+    msi.MsiViewExecute(view, None)
+    record = ctypes.c_void_p()
+    rows: list[list[str | None]] = []
+    while msi.MsiViewFetch(view, ctypes.byref(record)) == 0:
+        rows.append([msi_field(msi, record, column) for column in range(1, columns + 1)])
+        msi.MsiCloseHandle(record)
+    msi.MsiCloseHandle(view)
+    return rows
+
+
+def msi_identity(path: Path) -> dict[str, object] | None:
+    """ProductCode, ProductVersion and the Upgrade rows, read back out of the package.
+
+    `light` will happily author a database whose upgrade rows detect nothing, and the
+    first person to notice is the one double-clicking the installer. The database is
+    also the only place where the pinned identity (§4.1) is observable after the fact.
+    Returns None on a host with no Windows Installer to ask, which is reported as
+    unverified rather than as a failure, the way the extraction check does.
+    """
+    try:
+        msi = ctypes.WinDLL("msi.dll")
+        database = ctypes.c_void_p()
+        if msi.MsiOpenDatabaseW(str(path), 0, ctypes.byref(database)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    try:
+        properties = {row[0]: row[1] for row in msi_query(
+            msi, database, "SELECT `Property`, `Value` FROM `Property`", 2)}
+        upgrade = [
+            (row[0], row[1], int(row[2]))
+            for row in msi_query(msi, database, "SELECT `VersionMin`, `VersionMax`, "
+                                                "`Attributes` FROM `Upgrade`", 3)
+        ]
+    finally:
+        msi.MsiCloseHandle(database)
+    return {"ProductCode": properties.get("ProductCode"),
+            "ProductVersion": properties.get("ProductVersion"),
+            "Upgrade": upgrade}
+
+
+def verify_msi_identity(path: Path, package: str, version: str, target: str) -> str:
+    """Check the two identity facts a rebuilt installer has to get right (§6.3, §4.1)."""
+    identity = msi_identity(path)
+    if identity is None:
+        return "readback unavailable (no Windows Installer on this host)"
+    expected = "{" + product_code(package, version, target) + "}"
+    if identity["ProductCode"] != expected:
+        raise PackageError(
+            f"{relative(path)} carries ProductCode {identity['ProductCode']}, expected {expected}: "
+            "the identity pinning did not reach the database (§4.1)"
+        )
+    numeric = numeric_version(version)
+    if identity["ProductVersion"] != numeric:
+        raise PackageError(
+            f"{relative(path)} declares ProductVersion {identity['ProductVersion']}, "
+            f"expected {numeric} (the authoring and numeric_version disagree)"
+        )
+    same_version = [row for row in identity["Upgrade"]
+                    if row[1] == numeric and row[2] & UPGRADE_VERSION_MAX_INCLUSIVE]
+    if not same_version:
+        raise PackageError(
+            f"{relative(path)} detects only versions below {numeric}, so a pre-release bump "
+            "cannot replace what is installed: same-version upgrades need "
+            "MajorUpgrade/@AllowSameVersionUpgrades (JRX-TECH-018 §6.3)"
+        )
+    return (f"ProductCode {identity['ProductCode']}, same-version upgrade row with "
+            f"Attributes {same_version[0][2]}")
 
 
 def build_msi(package: str, version: str, target: str, entries: list[Entry], out_dir: Path,
@@ -976,8 +1264,9 @@ def build_msi(package: str, version: str, target: str, entries: list[Entry], out
     # A Windows Installer database starts with the structured-storage magic.
     if msi.read_bytes()[:4] != b"\xd0\xcf\x11\xe0":
         raise PackageError(f"{relative(msi)} is not an OLE structured storage file")
+    identity = verify_msi_identity(msi, package, version, target)
     print(f"  -> {relative(msi)} ({msi.stat().st_size} bytes)")
-    return msi, f"built (WiX v3, per-machine, {numeric_version(version)})"
+    return msi, f"built (WiX v3, per-machine, {numeric_version(version)}; identity {identity})"
 
 
 def ar_write(path: Path, members: list[tuple[str, bytes]]) -> None:
@@ -1407,8 +1696,9 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--installer", choices=("auto", "none", "msi", "deb"), default="auto",
                         help="§6.2 merged installer for the release (CLI + Desktop + Skill); "
                              "auto picks by target OS")
-    parser.add_argument("--icon", default=None,
-                        help=".ico asset for the §6.3 Add/Remove Programs and file icon")
+    parser.add_argument("--icon", default=relative(DEFAULT_ICON),
+                        help=".ico asset for the §6.3 Add/Remove Programs and shortcut icon; "
+                             "'none' skips it")
     return parser.parse_args(argv)
 
 
@@ -1536,18 +1826,33 @@ def package_components(requested: list[str], args: argparse.Namespace, version: 
             # Stated rather than glossed: the MSI is the one output that is not
             # byte-reproducible, and §4.1 deserves the exception spelled out.
             notes.append(
-                f"{BUNDLE}: installer identity (ProductCode/ComponentCodes) is pinned, "
-                "but Windows Installer stamps a random revision GUID per database, so MSI "
-                "bytes differ across rebuilds while archives do not (§4.1)"
+                f"{BUNDLE}: installer identity (ProductCode/PackageCode/ComponentCodes) is "
+                "pinned, but Windows Installer stamps a random revision GUID per database, so "
+                "MSI bytes differ across rebuilds while archives do not (§4.1)"
+            )
+            # The rule that decides whether a rebuilt installer can be installed at all.
+            notes.append(
+                f"{BUNDLE}: identity is derived from package/version/target, so rebuilding an "
+                "already-installed version yields the same ProductCode and Windows Installer "
+                "will not restack it; a version bump does restack it even when only the "
+                "pre-release suffix changes, because MajorUpgrade carries "
+                "AllowSameVersionUpgrades and the readback confirmed the inclusive row. "
+                "Changed content therefore has to ship under a bumped version (§3.1), or be "
+                "installed after uninstalling the existing entry"
             )
             # The bundle is a new product identity, so Windows Installer cannot
-            # upgrade an older per-component MSI out of the way by itself.
+            # upgrade an older per-component MSI out of way by itself.
             notes.append(
-                f"{BUNDLE}: supersedes the previous classveil-desktop MSI; uninstall that "
-                "product first, or both entries appear in Apps & features (§6.2)"
+                f"{BUNDLE}: supersedes the previous classveil-desktop MSI, which carries a "
+                "different UpgradeCode that MajorUpgrade cannot reach; uninstall that product "
+                "first, or both entries appear in Apps & features (§6.2)"
             )
         if args.icon is None:
-            notes.append(f"{BUNDLE}: §6.3 application icon not configured (--icon)")
+            notes.append(
+                f"{BUNDLE}: §6.3 Apps & features icon not configured; render the asset with "
+                "`python packaging/make-icon.py` or pass --icon (the program's own icon is a "
+                "separate check, in the smoke line)"
+            )
         if not skill:
             notes.append(
                 f"{BUNDLE}: the installer carries no Skill because --components excluded skill"
@@ -1597,9 +1902,7 @@ def main(argv: Sequence[str]) -> int:
     version = workspace_version()
     host = host_target()
     target = args.target or host
-    args.icon = Path(args.icon) if args.icon else None
-    if args.icon is not None and not args.icon.is_file():
-        raise EnvironmentError_(f"--icon: {relative(args.icon)} is not a file")
+    args.icon = resolve_icon(args.icon)
     out_dir = Path(args.out) if Path(args.out).is_absolute() else ROOT / args.out
 
     log("context", f"{PRODUCT} {version} target={target} out={relative(out_dir)}")

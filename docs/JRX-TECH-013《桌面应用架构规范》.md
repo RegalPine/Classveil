@@ -411,6 +411,111 @@ JRX-TECH-018 §6.3 的桌面应用形态要求：从资源管理器或开始菜�
 的控制台句柄，必须重定向或交给管道）。启动失败不再静默——双击场景由错误框承接，
 管道场景由调用方读取。
 
+### 5.5.1 启动参数面（实现基线，2026-12-02）
+
+`main.rs` 的 `StartupRequest::parse` 是进程唯一的参数入口，一次遍历产出「数据根 +
+待打开路径」两项：
+
+| 形态 | 处理 |
+|---|---|
+| `--version` / `--version-json` | 不 bootstrap 任何资源即答（WF-009 冻结契约） |
+| `--home <DIR>` / `--home=<DIR>` | 数据根；缺值与重复各给一条确定错误 |
+| `--open <PATH>` / `--open=<PATH>` | 显式打开；路径不存在即启动失败 |
+| 裸路径参数 | 存在即打开——这是 Windows 递交 `.jar` 的唯一形态 |
+| 以 `-` 开头的其它参数、不存在的裸 token | 忽略，不报错 |
+
+三点理由：
+
+- **裸路径必须被当作输入。** 资源管理器启动
+  `classveil-desktop.exe C:\x\app.jar` 时只传这一个参数。此前 `startup_home` 把非
+  `--home` 的一切丢掉，进程确实起来了、窗口也确实画了，只是把用户的请求扔了——表现
+  即「设为默认打开后双击没反应」。
+- **不存在的裸 token 不得报错。** macOS 的文档握手会塞进
+  `-NSDocumentRevisionsDebugMode YES`，其中 `YES` 不是路径；对它报错会让一次正常启动
+  卡在用户无法操作的模态框里（§16.3）。以 `-` 开头的参数永不作为路径。显式 `--open`
+  不享受这条豁免，因为它没有别名歧义，写错就该说。
+- 路径在进入分析层之前统一 `anchored` 成绝对形式（相对路径按调用方 cwd 解析），与 CLI
+  同一语义；`--home` 保持原样交给平台层，避免两处对相对根各有一套规则。
+
+汇入点是 `Workbench::open_startup_paths` → 既有的 `apply_drop` → `submit_decompile`：
+双击与拖拽共用同一条提交链，不另开第二条，因此分类（jar/zip/war/ear/class/目录）、
+排队与失败上报全部继承已验证的行为。该方法不写启动提示——运行时第一条消息（项目、
+`running · <stage>`）随即覆盖它，写一句来不及被看见的句子属于装饰而非报告。
+
+**双击与拖拽有一个时序差别，2026-12-02 的实测踩的就是它：启动比项目早到。**
+`Workbench::new` 只把「查项目 / 建项目」排进后台加载线程，`selected_project` 要等
+`Loaded::Projects` 或 `Loaded::Created` 回来才被赋值；而 `submit_decompile` 取
+`project_id()`，这段间歇里它返回字面量 `DEFAULT_PROJECT`（`"desktop"`），库里从没存在
+过这个项目，`register_input` 直接判未知项目并返回错误。后果是路径进了字段、任务没建、
+`selected_task` 保持空、右侧仍是冷启动提示——用户看到的还是「不反编译」，只是这一次
+窗口和图标都正常。拖拽不受影响，因为拖的时候项目早已就位；这也解释了为什么它只在双击
+上复现。
+
+规则：启动路径在项目就位之前**等待而不是提交**。`open_startup_paths` 把它存进
+`pending_open`，`apply_loaded` 在 `selected_project` 由无到有的两处（采纳项目列表首项、
+`Loaded::Created`）调用 `flush_pending_open` 放行。放行的触发条件就是使提交成立的那个
+事实本身，不用计时器；也不把项目创建改成同步执行——那会在 UI 线程上等存储，违 §7.1。
+
+回归由 `apps/classveil-desktop/tests/gpui_smoke.rs` 两条测试钉住：
+`a_path_from_the_shell_becomes_a_task_the_workbench_runs` 断言的是**任务**而不是字段文本
+（旧断言只看字段，正是它放过了这个 bug）；`a_launched_jar_ends_up_as_readable_source`
+用 `zip` 现造一个 stored jar 走完整链，直到 `BodyPlan::Loaded` 里 `classes == 2` 且
+`rows > 0`——这也是桌面全量服务图第一次执行 `InputSource::Archive`（CLI 的 one-shot
+上下文不经过该图，不能替它作证）。两条在退回旧实现时都失败。
+
+图标不在本节：Windows 的 exe 图标、标题栏与任务栏图标都取自 PE 资源，见
+JRX-TECH-018 §6.3/§6.6。
+
+### 5.5.2 单个 class 输入按它声明的包根展开（实现基线，2026-12-02）
+
+打开一个 `.class` 不等于打开一个类。`Outer.class` 旁边的 `Outer$Inner.class`、
+`Outer$1.class` 是同一次编译的产物，被点的那个类引用的类型多半就在包根下面的子目录里；
+只反编译一个文件，读者拿到的是一段无法求证的上下文。因此桌面的单屏流程把「打开这个类」
+解释为**这个类自己声明的包树**：
+
+| 判据（按文件内容，不按路径猜测） | 提交 |
+|---|---|
+| `this_class`（JVMS §4.4.8，常量池解析）有包名，且向上逐级目录名与之相符 | `InputSource::Directory(包根)`，由既有 `scan_directory` 递归扫全部子包 |
+| 默认包（无 `/`） | `InputSource::ClassFile`，理由随消息报出 |
+| 上级目录与声明的包名不符（被单独拷出） | 同上——它的邻居本就不在旁边 |
+| 类名读不出（缺文件/超 32 MiB/解析失败） | 同上，不猜 |
+| 包根下 class 数 > `runtime::MAX_TREE_CLASSES`（2000） | 同上，并提示改用目录输入 |
+| 向上顶到盘符或文件系统根 | 同上——「包根」是整块磁盘时不叫包根 |
+
+四条实现要点：
+
+- **判定落在 `classveil-application::pipeline_engine::placement_of_class_file`，与
+  `classify_source` 并列。** 依据 JRX-TECH-003 §4.2：只有 application 能看见 engine，
+  desktop 不得命名任何 engine 类型（`ClassParser` 因此不能出现在本 crate），而
+  `classveil-infrastructure/src/input.rs` 的模块文档规定输入层不解析类结构（§1.1）。
+  application 返回的是纯数据（`ClassPlacement`），桌面只转述它。
+- **为什么不复用输入层的上限。** `scan_directory` 已经会递归子目录，但它的
+  `maximum_entry_count`（100 000）超限返回的是整体 `Err(resource_limited)`——整个输入
+  失败，而不是「只处理前面那些」。所以展开前必须自己做一次**有界**预扫描（数到
+  limit+1 即停），把「太大」变成可回退、可说明的情形。
+- **它在 Worker 上做。** `runtime::drive` 的 step 0 调 `place_input`，先于
+  `register_input` 与 `TaskSubmitted`：读文件、遍历目录都是 IO，UI 线程的
+  `detect_input_source` 仍只做 `is_dir()` 与扩展名（§7.1）。展开结果通过
+  `DesktopMessage::InputPlaced { origin, notice }` 回报，`origin` 是读者真正点的那个类。
+- **结果要定位回被点的类。** 生成的源文件按简单类型名存放（`Counter.java`，包名不在
+  其中，`PipelineCompilationUnit` 也不带 package），所以 `Loaded::ArtifactIndex` 到达时
+  先用 `view::source_matches_class` 匹配；同名多命中则等 `Loaded::Packages` 用文件自己
+  声明的包来消歧——在那之前**不开默认首个文件**，否则等待没有意义。无命中或包扫描失败
+  时清掉请求并退回原有的「开首个文件」，绝不留一个空白编辑器（§9.3）。新的
+  `submit_decompile` 会清掉上一个提交遗留的定位请求。
+
+展开与回退的原因都写进 `notice`（状态栏即时可见）与 `input_report`（输出面板的
+`输入：…` 行，进度消息接管状态栏之后仍可查）——少做了事必须说出来，§16.3。
+
+CLI 不受本节影响：`docs/engineering/contracts/cli-contract-v1.md` 是冻结契约，
+`decompile class <path>` 的语义就是单文件，整树另有 `decompile dir`。
+
+回归分布：`crates/classveil-application/src/pipeline_engine.rs` 5 条（含上限两侧边界与
+被拷出的类），`apps/classveil-desktop/src/runtime.rs` 3 条，
+`tests/desktop_integration.rs` 的 DT-034（真反编译出 2 个类而非 1 个）与 DT-035
+（默认包仍只 1 个且报出原因），`src/app.rs` 5 条定位/回退用例。退回旧实现时 DT-034、
+DT-035 与 app 侧 4 条全部失败。
+
 ---
 
 ## 6. 应用窗口与工作区

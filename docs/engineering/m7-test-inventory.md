@@ -11,6 +11,12 @@
 > 与用例已删除。`rusqlite` / `libsqlite3-sys` / `tracing-appender` 已退出依赖树，因此依赖层面的
 > 登记也已过期。其余条目仍描述基线当时的事实。
 
+> 顶注（2026-12-02，JRX-TECH-013 §5.5.2）：`DT-xxx` 序列已延伸到 **DT-035**（DT-029…DT-033 为
+> M6 单屏化与打包轮次所加，未回填本清单，故 §3 的 desktop 计数与 §5 的 `DT-xxx` 行均为基线快照）。
+> DT-034/DT-035 证明的是「双击单个 `.class` 展开成它声明的包树」与「默认包仍只一个文件并报出
+> 原因」，配套单元用例在 `classveil-application/src/pipeline_engine.rs`（5）、
+> `classveil-desktop/src/runtime.rs`（3）、`classveil-desktop/src/app.rs`（5，定位与回退）。
+
 ---
 
 ## 1. 目的
@@ -169,6 +175,7 @@ M7-WF-02 在其上补齐：
 | GAP-14 | `recovery/`（M4 源码恢复层）没有任何 libFuzzer target：`fuzz/targets/` 中唯一含 orchestration 字样的 `orchestrator.rs` import 的是 `analysis::orchestration::MethodAnalyzer`（M3 分析编排），不是 `recovery::orchestration`。该层「任意输入绝不 panic」只由确定性 `recovery_fuzz.rs` 保证，而 M7-WF-01 恰恰重写了这一层 | 见 `docs/engineering/m7-fuzz-report.md` §5/§6：与 GAP-2 同批评估 `fuzz/targets/recovery_pipeline.rs`（与 `orchestrator` 共享播种逻辑）；WF-01 改动均位于 fuzz 不可达的 `recovery/` 叶子模块（`recovery::` 在 `classfile/`、`semantic/`、`analysis/` 中零调用点），因此 22-target 零崩溃结论对最终代码仍成立 |
 | GAP-15 | 真实 exception / 深嵌套语料上，`try/catch/finally` 与嵌套层级**没有落到源码**：`ST-005` 对 4 个含异常处理器类实测 0/4 输出含 `try`、3/4 带 `classveil: unknown` 占位符，并泄漏 `/*?*/ var:TryFinallyNested.nested:(I[I)I:s65535@20;`（GAP-12 的错开标识直接落到输出上）；`ST-004` 对 24 层嵌套的 `DeepNested.class` 实测只恢复出 8 空格缩进 = 2 层 | 登记为发布级已知限制，M7 不改恢复行为：AST 层是**支持** try 的（`recovery/ast.rs:326 AstNodeKind::Try(TryPayload)`、`ast.rs:1704 JavaStatementKind::Try => AstNodeKind::Try(…)`），缺口在上游 statement / control-flow 阶段未对真实 exception 语料产出 `JavaStatementKind::Try`（`grep -rln 'contains("try")'` 在 engine `src/`+`tests/` 仅命中 `recovery/exception.rs` 自身）。`ST-004`/`ST-005` 因此只断言**稳定性契约**（不 panic / 不挂起 / 全量出源 / `failed_class_count` = 0 / 预算内完成 / 状态不得伪称 Completed / 有诊断）并把实测层数与 try 计数打印出来，修复转 M8，与 GAP-12 同源 | 
 | GAP-16 | `read_entry` 失败在任务级**没有 finding**：`pipeline_engine.rs:270-300` 的读失败分支只 `metrics.stage_failure_count += 1; totals.3 += 1;` 并写 `ClassPipelineResult { diagnostic_count: 1 }`，**不 push `PipelineDiagnostic`**，且 `class_count` 不含失败项。`ST-010` 实测 12 条目被拒而 `outcome.diagnostics` 为空 | 登记为已知限制：与 `JRX-M5-WF-108`（Diagnostics Integration）的失败可诊断意图不符，但不构成假通过——失败仍通过 `stage_failure_count`、per-class `diagnostic_count` 与非 Completed 状态三个渠道外露，且不产源码。`ST-010` 断言这三个现存信号一致并打印 findings 数；补齐 `PipelineDiagnostic` 接入需改 application 层产出结构，转 M8 |
+| GAP-17 | 在 Windows 主机（x86_64-pc-windows-msvc / rustc 1.99.1）上 `cargo test --workspace --locked --no-fail-fast` 有 **5 例失败，全部是测试自身的 POSIX 路径假设**，与 JRX-TECH-013 §5.5.2 的输入展开改动无关（三条 `git diff` 证据：本轮只动了 `classveil-application/src/pipeline_engine.rs`，`classveil-platform` 零改动）：`bootstrap/paths.rs:155/178/189` 用 `Path::new("/tmp/cv")` 当绝对根，而 Windows 上 `is_absolute()` 为 `false`，于是拿到 `CV-APP-PTH-001`（relative root）而不是期望的 `CV-APP-PTH-002`；`artifact.rs:1783` 断言 `DisplayName::new("/etc/passwd").is_err()`；`directories.rs:142` 断言 `PathBuf::from("/tmp").join(...).is_absolute()`。CI `cross-platform` Job 在 windows-latest 上跑的是同一条 `cargo test --workspace --locked`，推断同样会红（本轮未联网验证 CI 结论） | 登记事实，不在本轮修：修法是让这三处用例改用平台无关的绝对路径（`std::env::temp_dir()` 或带前缀的 `C:\`/UNC），而不是放宽生产校验——`DisplayName` 的越界拒绝属输入安全边界（JRX-M5-WF-103 §7），按 Windows 语义放宽会弱化守卫；落点另开工作包 |
 
 ### 7.1 M7-WF-01 覆盖率盘点暴露并修复的缺陷（F-xxx）
 

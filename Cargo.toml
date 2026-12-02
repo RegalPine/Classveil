@@ -14,20 +14,20 @@ exclude = ["fuzz"]
 
 [workspace.package]
 # M7 release baseline (JRX-TECH-018 §3.3): one product version shared by every
-# component. The `-rc.1` pre-release suffix marks a preview build, which
+# component. The `-rc.N` pre-release suffix marks a preview build, which
 # `build_info` reports as channel `preview` until the V1 gate promotes it.
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates (JRX-TECH-002 frozen structure).
-classveil-domain = { path = "crates/classveil-domain", version = "1.0.0-rc.1" }
-classveil-engine = { path = "crates/classveil-engine", version = "1.0.0-rc.1" }
-classveil-application = { path = "crates/classveil-application", version = "1.0.0-rc.1" }
-classveil-infrastructure = { path = "crates/classveil-infrastructure", version = "1.0.0-rc.1" }
-classveil-platform = { path = "crates/classveil-platform", version = "1.0.0-rc.1" }
+classveil-domain = { path = "crates/classveil-domain", version = "1.0.0-rc.2" }
+classveil-engine = { path = "crates/classveil-engine", version = "1.0.0-rc.2" }
+classveil-application = { path = "crates/classveil-application", version = "1.0.0-rc.2" }
+classveil-infrastructure = { path = "crates/classveil-infrastructure", version = "1.0.0-rc.2" }
+classveil-platform = { path = "crates/classveil-platform", version = "1.0.0-rc.2" }
 
 # Error handling (WF-005).
 thiserror = "2"

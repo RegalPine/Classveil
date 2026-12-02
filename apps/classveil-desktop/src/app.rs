@@ -128,6 +128,23 @@ pub(crate) enum PackageScan {
     Failed(String),
 }
 
+/// What the index answers about the class a widened submission was started from.
+///
+/// Four answers because the flow has four situations, and collapsing them would make
+/// a shell either open the wrong file or wait forever for a read that already failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OriginHit {
+    /// Nothing was widened, so there is nothing to reveal.
+    None,
+    /// The clicked class's source: this is the file to open.
+    One(ArtifactId, String),
+    /// The evidence needed to answer has not arrived yet — the index is still on a
+    /// worker, or the package read that separates two same-named files is.
+    Waiting,
+    /// No artifact answers to that class, or two do and nothing separates them.
+    Absent,
+}
+
 /// What a background query resolved to, matched back onto a page's view state.
 #[derive(Debug)]
 pub enum Loaded {
@@ -798,6 +815,27 @@ pub struct Workbench {
     /// drag & drop can be routed through `PickTarget` instead of ad-hoc writes
     /// (M6 desktop UX).
     pub(crate) paths: PathFields,
+    /// Paths the process was launched with that have not been submitted yet.
+    ///
+    /// A submission registers its input against [`Workbench::project_id`], and at
+    /// window-build time the session's project is still being created on the loader
+    /// thread. Submitting then uses the `DEFAULT_PROJECT` literal the store has never
+    /// heard of, `register_input` answers with an unknown-project error, and the one
+    /// trace is a rail notice beside a body that still reads as a cold start — the
+    /// field holds the jar and nothing runs. The paths wait here until a project
+    /// actually owns them (§5.4).
+    pub(crate) pending_open: Vec<PathBuf>,
+    /// The class a widened submission was started from, by declared name.
+    ///
+    /// A double-clicked `.class` is opened as the package tree it declares, which
+    /// buries the file the reader actually clicked under every sibling package. The
+    /// worker reports that class here so the result view can land the editor on it
+    /// instead of on whichever artifact the store listed first (§5.7). It is `None`
+    /// whenever nothing was widened, so the ordinary flow keeps its own default.
+    pub(crate) pending_origin: Option<String>,
+    /// What the last submission was opened as, kept for the 输出 panel after the
+    /// rail has moved on to progress counts (§5.3, §16.3).
+    pub(crate) input_report: Option<String>,
     /// The Decompile wizard's option step. These are the real
     /// [`DecompileOptions`] the submission carries, so the wizard can never show
     /// a control that changes nothing (§5.4).
@@ -912,6 +950,9 @@ impl Workbench {
             integrity: ViewState::Idle,
             notice: None,
             paths: PathFields::default(),
+            pending_open: Vec::new(),
+            pending_origin: None,
+            input_report: None,
             options: DecompileOptions::default(),
             find_input: cx.new(|cx| {
                 TextInput::new(cx)
@@ -1077,6 +1118,16 @@ impl Workbench {
                 self.state.busy = false;
                 self.notice = Some(message);
             }
+            DesktopMessage::InputPlaced { origin, notice } => {
+                // What the chosen path was opened as is decided on the worker, so this
+                // is the only place the reader learns that a clicked class widened into
+                // a package tree — or why it did not. The rail shows the sentence now
+                // and the 输出 panel keeps it after progress has taken the rail over
+                // (§5.3, §16.3).
+                self.pending_origin = origin;
+                self.input_report = Some(notice.clone());
+                self.notice = Some(notice);
+            }
         }
     }
 
@@ -1097,6 +1148,9 @@ impl Workbench {
                         None => self.ensure_default_project(),
                     }
                 }
+                // A project adopted off this list is the second of the two moments a
+                // launched submission becomes valid; the other is `Loaded::Created`.
+                self.flush_pending_open();
                 self.projects = list_or_empty(items);
                 // The explorer hangs off a selected task and a launch selects none, so
                 // the task list is asked here instead of waiting for a page visit the
@@ -1112,6 +1166,10 @@ impl Workbench {
                 self.notice = Some(format!("created project {}", project.id));
                 self.state.selected_project = Some(project.id);
                 self.reload_projects();
+                // The project a launch was waiting for has just come into existence,
+                // so this is where a double-clicked jar stops being a field value and
+                // becomes a task.
+                self.flush_pending_open();
             }
             Loaded::Created(Err(e)) => self.notice = Some(e.display()),
             Loaded::Inputs(Ok(items)) => {
@@ -1159,17 +1217,17 @@ impl Workbench {
             Loaded::Result(Ok(None)) => self.result = ViewState::Empty,
             Loaded::Result(Err(e)) => self.result = ViewState::Error(e.display()),
             Loaded::ArtifactIndex(Ok(list)) => {
-                let auto_open = list.first().cloned();
                 self.artifact_index = list_or_empty(list);
                 // The tree cannot group a single file until the files themselves
                 // have said where they live, so the scan rides in on the index.
                 self.scan_source_packages();
-                // Focus the first source automatically so "open a file → read
-                // source" needs no extra click once the decompile finishes.
-                if self.state.tabs.is_empty()
-                    && let Some((id, name)) = auto_open
-                {
-                    self.open_source_tab(id.as_str(), &name, app);
+                // Focus a source without asking for a second click: the class the
+                // reader double-clicked when one was widened, and otherwise the first
+                // file the run produced (§5.6, §5.7). A reveal still waiting on the
+                // package read holds the frame open — settling it with the default
+                // file now would make the wait pointless.
+                if !self.reveal_origin(app) && self.pending_origin.is_none() {
+                    self.open_first_source(app);
                 }
             }
             Loaded::ArtifactIndex(Err(e)) => self.artifact_index = ViewState::Error(e.display()),
@@ -1236,12 +1294,33 @@ impl Workbench {
                     self.source_packages.insert(id.to_string(), claim);
                 }
                 self.package_scan = PackageScan::Ready;
+                // Two same-named files could only be told apart by what each one
+                // declares, so a reveal that had to wait for this read is settled here
+                // (§5.7). A reader who has meanwhile opened a file keeps it, and the
+                // request is dropped rather than left to fire at some later index.
+                if self.pending_origin.is_some() {
+                    if self.state.active_tab.is_none() {
+                        self.reveal_origin(app);
+                    } else {
+                        self.pending_origin = None;
+                    }
+                }
             }
             Loaded::Packages(task_id, Err(e)) => {
                 if self.state.selected_task.as_deref() != Some(task_id.as_str()) {
                     return;
                 }
                 self.package_scan = PackageScan::Failed(e.display());
+                // The read that could have disambiguated is not coming, so the wait ends
+                // here: one file's package may still be settled from what did arrive, and
+                // otherwise the ordinary first file beats an empty editor (§9.3).
+                if self.pending_origin.is_some() {
+                    if self.state.active_tab.is_none() {
+                        self.reveal_origin(app);
+                    } else {
+                        self.pending_origin = None;
+                    }
+                }
             }
             Loaded::Source(artifact_id, Err(e)) => {
                 self.set_body(None);
@@ -1344,6 +1423,43 @@ impl Workbench {
         }
     }
 
+    /// Opens what the process was launched with.
+    ///
+    /// This is the double-click entry: Windows starts the exe with the jar's path as
+    /// its only argument, and the terminal equivalent is `--open <path>`. The paths go
+    /// through [`Workbench::apply_drop`] rather than a second submission chain, so a
+    /// jar arriving from the shell is classified, queued and reported exactly like one
+    /// dragged onto the window (§5.4, single-screen flow).
+    ///
+    /// A launch, unlike a drag, arrives before the session's project does: `new` has
+    /// only queued the read that will find or create it. Submitting into that gap
+    /// registers the input against a project the store rejects, so the paths are held
+    /// in [`Workbench::pending_open`] and [`Workbench::flush_pending_open`] releases
+    /// them the moment a project exists to own them.
+    ///
+    /// No launch notice is written here on purpose. The runtime answers within the
+    /// first message — project, then `running · <stage>` — and a sentence that is
+    /// overwritten before the shell has painted once is decoration the user cannot
+    /// read, not a report. An empty vector is the ordinary start and does nothing.
+    pub fn open_startup_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.state.selected_project.is_some() {
+            self.apply_drop(paths);
+        } else {
+            self.pending_open = paths;
+        }
+    }
+
+    /// Releases launched paths now that a project exists to own them. Both places
+    /// where `selected_project` goes from none to one call this, so the wait ends on
+    /// the fact that makes a submission valid rather than on a timer (§5.4).
+    fn flush_pending_open(&mut self) {
+        if self.pending_open.is_empty() || self.state.selected_project.is_none() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.pending_open);
+        self.apply_drop(paths);
+    }
+
     // --- font fallback (TECH-019 §10.5) ---
 
     /// The host platform, for the shortcut labels and the font candidate list.
@@ -1359,6 +1475,46 @@ impl Workbench {
     #[must_use]
     pub fn find_query(&self) -> &str {
         &self.search
+    }
+
+    /// The text the decompile field holds, as the shell saw it. The only outside
+    /// view of a submitted path, which is what lets a test prove that a path
+    /// arriving from the command line reached the same field a drag writes (§13.1).
+    #[must_use]
+    pub fn decompile_field(&self) -> &str {
+        self.paths.get(PathSlot::Decompile)
+    }
+
+    /// The task the shell is following. A launched path that only filled the field
+    /// leaves this `None`, so this is the difference between "the argument arrived"
+    /// and "the workbench is working on it" — the second half is what the reported
+    /// bug was missing (§13.1).
+    #[must_use]
+    pub fn selected_task(&self) -> Option<&str> {
+        self.state.selected_task.as_deref()
+    }
+
+    /// Launched paths that are still waiting for an owning project. Non-zero right
+    /// after a launch is correct; non-zero once a project exists means the launch was
+    /// dropped on the floor, which is the regression this counts (§5.4).
+    #[must_use]
+    pub fn pending_open_count(&self) -> usize {
+        self.pending_open.len()
+    }
+
+    /// Whether the session has an owning project yet — the exact precondition a
+    /// launched submission waits on, so a test has to be able to see it (§5.4).
+    #[must_use]
+    pub fn has_project(&self) -> bool {
+        self.state.selected_project.is_some()
+    }
+
+    /// How many source tabs the shell has opened. This is the far end of the chain a
+    /// double-click starts: a task that registered but never produced a readable file
+    /// would still leave the reader staring at the open prompt (§5.6).
+    #[must_use]
+    pub fn open_tab_count(&self) -> usize {
+        self.state.tabs.len()
     }
 
     /// Records what the font fallback decided, once. Failure is a report, never a
@@ -1586,6 +1742,103 @@ impl Workbench {
                 view::scan_source_packages(&services, &task_id),
             )
         });
+    }
+
+    /// Which file of the loaded index holds the class the reader clicked, when a
+    /// widened submission named one (§5.7).
+    ///
+    /// A generated source is filed under its *simple* type name — `Counter.java`, not
+    /// `com.example.util.Counter.java` — so the match runs through
+    /// [`view::source_matches_class`], which also lets an outer class answer for its
+    /// `$Nested` members. When two packages hold that name, the tie is broken by the
+    /// package the file itself declared, read off its own bytes; nothing is decided by
+    /// preferring one over the other.
+    fn origin_hit(&self) -> OriginHit {
+        let Some(origin) = self.pending_origin.as_deref() else {
+            return OriginHit::None;
+        };
+        let ViewState::Ready(rows) = &self.artifact_index else {
+            // The index is still on a worker, and its arrival runs this again.
+            return OriginHit::Waiting;
+        };
+        let hits: Vec<(ArtifactId, String)> = rows
+            .iter()
+            .filter(|(_, name)| view::source_matches_class(name, origin))
+            .cloned()
+            .collect();
+        match hits.as_slice() {
+            [] => OriginHit::Absent,
+            [only] => OriginHit::One(only.0.clone(), only.1.clone()),
+            many => {
+                // More than one file carries the type name, so only the package each
+                // one declared separates them; before that read lands, an answer would
+                // be a coin flip (§9.3).
+                if matches!(self.package_scan, PackageScan::Idle | PackageScan::Reading) {
+                    return OriginHit::Waiting;
+                }
+                let Some((package, _simple)) = origin.rsplit_once('.') else {
+                    // A name with no package left has nothing to separate them with.
+                    return OriginHit::Absent;
+                };
+                let mut agreed = many
+                    .iter()
+                    .filter(|(id, _)| {
+                        matches!(
+                            self.source_packages.get(id.as_str()),
+                            Some(PackageClaim::Declared(declared)) if *declared == package
+                        )
+                    })
+                    .cloned();
+                let Some(chosen) = agreed.next() else {
+                    return OriginHit::Absent;
+                };
+                // Two files still claim the same package and name: no way to tell them
+                // apart, so the ordinary first file takes over.
+                if agreed.next().is_some() {
+                    return OriginHit::Absent;
+                }
+                OriginHit::One(chosen.0, chosen.1)
+            }
+        }
+    }
+
+    /// Lands the editor on the class the reader clicked.
+    ///
+    /// Returns whether a file was opened. A request that cannot be settled gives up on
+    /// the spot and falls back to the default first file, because the clicked class may
+    /// simply have produced no source, and an empty editor explains nothing while a
+    /// wrong file at least shows what the run generated (§9.3).
+    fn reveal_origin(&mut self, app: &mut App) -> bool {
+        match self.origin_hit() {
+            OriginHit::None | OriginHit::Waiting => false,
+            OriginHit::One(id, name) => {
+                self.pending_origin = None;
+                self.open_source_tab(id.as_str(), &name, app);
+                true
+            }
+            OriginHit::Absent => {
+                self.pending_origin = None;
+                self.open_first_source(app)
+            }
+        }
+    }
+
+    /// Opens the index's first file, which is how the single-screen flow has always
+    /// reached a source without a second click (§5.6). Guarded on there being no tab
+    /// yet, so a reader who is already reading something keeps it.
+    fn open_first_source(&mut self, app: &mut App) -> bool {
+        if !self.state.tabs.is_empty() {
+            return false;
+        }
+        let first = match &self.artifact_index {
+            ViewState::Ready(rows) => rows.first().cloned(),
+            _ => None,
+        };
+        if let Some((id, name)) = first {
+            self.open_source_tab(id.as_str(), &name, app);
+            return true;
+        }
+        false
     }
 
     /// Opens (or focuses) a source tab and makes the viewer active; loading a
@@ -2157,6 +2410,11 @@ impl Workbench {
             source: detect_input_source(Path::new(&source_path)),
             options: self.options,
         };
+        // A new intent supersedes whatever the previous submission was still waiting
+        // to reveal: the worker answers with a fresh `InputPlaced`, and an archive or
+        // directory answers with none, so the old request must not outlive this call
+        // (§5.7).
+        self.pending_origin = None;
         self.runner.submit_decompile(spec);
     }
 
@@ -3127,6 +3385,13 @@ impl Workbench {
         if let Some(report) = &self.font_report {
             lines.push(format!("字体链：{report}"));
         }
+        // What the last submission was opened as outlives its rail notice, which the
+        // first progress event overwrites. A widened class and a class that could not
+        // be widened are different facts, and both belong where a reader
+        // troubleshooting a run can still read them afterwards (§5.3, §16.3).
+        if let Some(report) = &self.input_report {
+            lines.push(format!("输入：{report}"));
+        }
         // The notice is echoed because a notice *is* this workbench's log line: the
         // reason a press did nothing exists nowhere else once the rail gives it up.
         if let Some(notice) = &self.notice {
@@ -4044,6 +4309,181 @@ mod tests {
         assert!(
             view.read_with(cx, |this, _| matches!(this.artifact_index, ViewState::Idle)),
             "and nothing is re-read for a list that arrived"
+        );
+    }
+
+    /// Folds the worker's placement report in the way `drive` sends it, before a task
+    /// id exists at all (§5.3).
+    fn place(cx: &mut TestAppContext, view: &Entity<Workbench>, origin: Option<&str>) {
+        view.update(cx, |this, _| {
+            this.apply_message(DesktopMessage::InputPlaced {
+                origin: origin.map(str::to_owned),
+                notice: "已按包根展开：pkg（com.example.util，2 个 class）".into(),
+            });
+        });
+    }
+
+    /// The file the editor is showing, which is what a reveal either lands or fails
+    /// to land.
+    fn active(cx: &mut TestAppContext, view: &Entity<Workbench>) -> Option<String> {
+        view.read_with(cx, |this, _| this.state.active_tab.clone())
+    }
+
+    #[gpui::test]
+    fn a_widened_class_lands_the_editor_on_the_class_that_was_clicked(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        place(cx, &view, Some("com.example.util.Counter"));
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::ArtifactIndex(Ok(vec![
+                    (ArtifactId::from("g"), "Greeter.java".into()),
+                    (ArtifactId::from("c"), "Counter.java".into()),
+                ])),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view).as_deref(),
+            Some("c"),
+            "the clicked class outranks whichever file the store happened to list \
+             first (§5.7)"
+        );
+        assert!(
+            view.read_with(cx, |this, _| this.pending_origin.is_none()),
+            "a settled request is not left behind to fire at a later task's index"
+        );
+        assert!(
+            view.read_with(cx, |this, _| this.output_lines())
+                .iter()
+                .any(|line| line.starts_with("输入：已按包根展开")),
+            "the scope stays readable in 输出 after progress messages take the rail (§5.3)"
+        );
+    }
+
+    #[gpui::test]
+    fn two_files_of_one_name_wait_for_the_package_that_separates_them(cx: &mut TestAppContext) {
+        // Generated sources are named after the simple type, so a tree holding both
+        // `com.other.Counter` and `com.example.util.Counter` lists two `Counter.java`.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.state.selected_task = Some("task-1".into());
+            this.package_scan = PackageScan::Reading;
+        });
+        place(cx, &view, Some("com.example.util.Counter"));
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::ArtifactIndex(Ok(vec![
+                    (ArtifactId::from("other"), "Counter.java".into()),
+                    (ArtifactId::from("mine"), "Counter.java".into()),
+                ])),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view),
+            None,
+            "opening one of two same-named files would be a coin flip, and holding \
+             the frame costs one read (§9.3)"
+        );
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::Packages(
+                    "task-1".into(),
+                    Ok(vec![
+                        (ArtifactId::from("other"), declared("com.other")),
+                        (ArtifactId::from("mine"), declared("com.example.util")),
+                    ]),
+                ),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view).as_deref(),
+            Some("mine"),
+            "the package the file's own bytes declared is what settles the wait"
+        );
+    }
+
+    #[gpui::test]
+    fn a_package_read_that_never_answers_ends_the_wait_on_the_first_file(cx: &mut TestAppContext) {
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, _| {
+            this.state.selected_task = Some("task-1".into());
+            this.package_scan = PackageScan::Reading;
+        });
+        place(cx, &view, Some("com.example.util.Counter"));
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::ArtifactIndex(Ok(vec![
+                    (ArtifactId::from("other"), "Counter.java".into()),
+                    (ArtifactId::from("mine"), "Counter.java".into()),
+                ])),
+                app,
+            );
+        });
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::Packages(
+                    "task-1".into(),
+                    Err(crate::view::ViewError::new(
+                        "CV-APP-ART-001",
+                        "the store is closed",
+                    )),
+                ),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view).as_deref(),
+            Some("other"),
+            "a failed disambiguation is reported as a failed read; the wait itself \
+             cannot be allowed to leave the editor empty"
+        );
+        assert!(
+            view.read_with(cx, |this, _| this.pending_origin.is_none()),
+            "and the wait is over, not deferred to some later index"
+        );
+    }
+
+    #[gpui::test]
+    fn a_class_that_produced_no_source_falls_back_instead_of_hanging(cx: &mut TestAppContext) {
+        // The clicked class may have failed to decompile while its package mates
+        // succeeded. Revealing nothing is not an answer the reader can read.
+        let (view, _tmp) = workbench(cx);
+        place(cx, &view, Some("com.example.util.Counter"));
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::ArtifactIndex(Ok(vec![(ArtifactId::from("g"), "Greeter.java".into())])),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view).as_deref(),
+            Some("g"),
+            "the file that exists beats the file that was asked for"
+        );
+        assert!(view.read_with(cx, |this, _| this.pending_origin.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_submission_that_was_never_widened_keeps_opening_the_first_file(cx: &mut TestAppContext) {
+        // The jar and directory flows are the common case, and their convenience —
+        // one click from finishing a run to reading a source — is not negotiable.
+        let (view, _tmp) = workbench(cx);
+        view.update(cx, |this, app| {
+            this.apply_loaded(
+                Loaded::ArtifactIndex(Ok(vec![
+                    (ArtifactId::from("g"), "Greeter.java".into()),
+                    (ArtifactId::from("c"), "Counter.java".into()),
+                ])),
+                app,
+            );
+        });
+        assert_eq!(
+            active(cx, &view).as_deref(),
+            Some("g"),
+            "with no clicked class, the first file the run produced is still the one \
+             that opens"
         );
     }
 

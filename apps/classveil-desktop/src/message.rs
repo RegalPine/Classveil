@@ -49,6 +49,23 @@ pub enum DesktopMessage {
     TaskFinished(TaskOutcome),
     /// A background action failed with a user-facing message (§9.1).
     ActionFailed { message: String },
+    /// What the chosen path was finally opened as, reported while the task is
+    /// still starting (§5.3).
+    ///
+    /// A single class file may be widened to the package tree it declares itself a
+    /// member of, and widening is a decision made on the worker — the UI thread
+    /// cannot read the file to find out (§7.1). The message carries both halves of
+    /// what the reader needs: the sentence explaining the submitted scope, and the
+    /// class they actually chose so the result view can reveal its source instead
+    /// of leaving them to hunt for it.
+    InputPlaced {
+        /// The chosen class's declared name, when a class file was widened to its
+        /// package tree. `None` when nothing was widened, so the normal flow is
+        /// left to its own default of opening the first file.
+        origin: Option<String>,
+        /// The explanation to show, phrased by the worker that measured the tree.
+        notice: String,
+    },
 }
 
 impl DesktopMessage {
@@ -58,7 +75,7 @@ impl DesktopMessage {
             Self::TaskSubmitted { task_id }
             | Self::TaskProgress { task_id, .. }
             | Self::TaskFinished(TaskOutcome { task_id, .. }) => Some(task_id),
-            Self::ActionFailed { .. } => None,
+            Self::ActionFailed { .. } | Self::InputPlaced { .. } => None,
         }
     }
 }
@@ -77,6 +94,24 @@ mod tests {
             message: "nope".into(),
         };
         assert_eq!(failed.task_id(), None);
+    }
+
+    #[test]
+    fn placement_is_not_task_scoped_but_keeps_its_origin() {
+        // The worker reports the widened scope before a task id exists, so the
+        // message must not be mistaken for one that follows a task.
+        let placed = DesktopMessage::InputPlaced {
+            origin: Some("com.example.util.Counter".into()),
+            notice: "已按包根展开".into(),
+        };
+        assert_eq!(placed.task_id(), None);
+        match placed {
+            DesktopMessage::InputPlaced { origin, notice } => {
+                assert_eq!(origin.as_deref(), Some("com.example.util.Counter"));
+                assert!(!notice.is_empty());
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

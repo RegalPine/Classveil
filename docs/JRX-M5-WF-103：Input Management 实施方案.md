@@ -287,6 +287,24 @@ flowchart TD
 - 文件内容交由 M1 完整解析。
 - 不因文件头正确就宣称 Class 结构有效。
 
+### 5.4 入口语义：一个 class 文件不等于一个类（2026-12-02）
+
+本适配器把 `InputSource::ClassFile` 处理成**恰好一个 entry**，这条契约不变：CLI 的
+`decompile class <path>`（冻结契约 cli-contract-v1）与任何直接调用者都依赖它。
+
+「打开一个类」在**入口侧**通常意味着它所在的包树——`Outer.class` 与
+`Outer$Inner.class` 是同一次编译的产物，被点类型的协作者就在包根下面的子目录里。桌面的
+处理方式是：先按 §4.5「以经过验证的实际内容为准」读出该类自己声明的 `this_class`，核对
+上级目录后把提交物换成 `InputSource::Directory(包根)`，即复用 §7.1 已实现的递归扫描，
+不在输入层新增任何扫描能力。判定位置与回退规则见 JRX-TECH-013 §5.5.2。
+
+两条与本规范相关的边界：
+
+- 该判定需要解析类结构，因此**不属于**输入层（§1.1）：落在
+  `classveil-application::pipeline_engine`，那里是唯一既能看见 engine 又能落盘的位置。
+- §8.2 的 `maximum_entry_count` 超限返回整体 `Err(resource_limited)`，不是部分成功，
+  因此调用方在展开前必须自己做有界计数，不能拿这条限制当兜底。
+
 ---
 
 ## 6. Archive Adapter

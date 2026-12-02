@@ -957,7 +957,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "classveil-application"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "classveil-domain",
  "classveil-engine",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "classveil-cli"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "clap",
  "classveil-application",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "classveil-desktop"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "classveil-application",
  "classveil-infrastructure",
@@ -995,18 +995,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "zip",
 ]
 
 [[package]]
 name = "classveil-domain"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "classveil-engine"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1015,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "classveil-infrastructure"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "classveil-application",
  "classveil-domain",
@@ -1032,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "classveil-platform"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "directories",
  "tempfile",
