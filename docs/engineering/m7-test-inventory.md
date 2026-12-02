@@ -77,7 +77,7 @@ ST-001/007/008/012 需要真实 ZIP 读取器、SQLite 句柄与磁盘 Artifact 
 用例落在 `crates/classveil-infrastructure/tests/stability.rs`，其余八个留在
 `crates/classveil-application/tests/stability.rs`，共用同一 ST-xxx 序列号。
 
-apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract`（CT-001…006）、
+apps 集成测试文件（7）：`agent_skill`（SK-001…024）、`cli_contract`（CT-001…008）、
 `cli_integration`（20 条端到端）、`cross_entry_consistency`（CE-001…006）、
 `desktop_integration`（DT-xxx，28 条）、两个 `version`（各 3 例，含 JRX-TECH-018 §3.4
 八项版本标识在两个二进制上的对称断言）。
@@ -112,9 +112,9 @@ apps 集成测试文件（7）：`agent_skill`（SK-001…020）、`cli_contract
 
 | ID 前缀 | 位置 | 契约来源 |
 |---|---|---|
-| `CT-001…006` | `apps/classveil-cli/tests/cli_contract.rs` | CLI Contract v1（命令树、退出码、envelope、JSONL） |
+| `CT-001…008` | `apps/classveil-cli/tests/cli_contract.rs` | CLI Contract v1（命令树、退出码、envelope、JSONL、Skill 交付面） |
 | `CE-001…006` | `apps/classveil-cli/tests/cross_entry_consistency.rs` | M6 三形态一致性（CLI/Desktop/Skill） |
-| `SK-001…020` | `apps/classveil-cli/tests/agent_skill.rs` | JRX-TECH-015 Agent Skill 集成 |
+| `SK-001…024` | `apps/classveil-cli/tests/agent_skill.rs` | JRX-TECH-015 Agent Skill 集成 |
 | `DT-xxx` | `apps/classveil-desktop/tests/desktop_integration.rs` | JRX-TECH-013 桌面架构 |
 | `CLI-xxx` | `apps/classveil-cli/tests/cli_integration.rs` | JRX-TECH-014 命令行架构 |
 | `APP-xxx` | `crates/classveil-application/tests/application_services.rs` | JRX-TECH-006 应用服务 |

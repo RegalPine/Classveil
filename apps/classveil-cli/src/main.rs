@@ -20,7 +20,7 @@ mod commands;
 mod error;
 mod output;
 
-use cli::{Cli, Commands};
+use cli::Cli;
 use error::CliError;
 
 fn main() -> ExitCode {
@@ -43,8 +43,10 @@ fn main() -> ExitCode {
     let label = commands::label(&cli.command);
     let request_id = new_request_id();
 
-    // `version` never needs an application context (§4.3 lightweight mode).
-    if matches!(cli.command, Commands::Version) {
+    // `version` and `skill` answer without a composition root (§4.7 lightweight
+    // dispatch): resolving application paths for them would create a data root the
+    // command never uses.
+    if commands::is_context_free(&cli.command) {
         return run_without_context(&cli, &label, &request_id);
     }
 
@@ -122,12 +124,13 @@ fn emit_result(cli: &Cli, label: &str, request_id: &str, result: commands::Handl
     }
 }
 
-/// Runs the context-free `version` command (§4.3 lightweight mode).
+/// Runs a command that needs no composition root: `version`, and the `skill`
+/// commands, which move files between directories the user named (JRX-TECH-015
+/// §16.3). No data root is resolved, so neither leaves anything behind outside the
+/// agent directory it was asked to write.
 fn run_without_context(cli: &Cli, label: &str, request_id: &str) -> ExitCode {
-    let info = build_info();
-    let out = output::CommandOutput::success(output::to_data(&info), info.to_display());
-    output::emit(cli.output, label, request_id, &out);
-    code(out.exit_code)
+    let result = commands::dispatch_context_free(&cli.command);
+    code(emit_result(cli, label, request_id, result))
 }
 
 /// The shared build metadata, labelled as the CLI component (JRX-TECH-018 §3.4).

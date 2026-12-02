@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "command": "skill.install",
+  "status": "partial",
+  "data": {
+    "skill": "classveil-java-analysis",
+    "dry_run": false,
+    "source": {
+      "found": true,
+      "path": "/opt/classveil/skills/classveil-java-analysis",
+      "skill_version": "1.3.0",
+      "files": 22,
+      "bytes": 96674
+    },
+    "targets": [
+      {
+        "agent": "qoder",
+        "scope": "user",
+        "dir": "/home/user/.qoder/skills/classveil-java-analysis",
+        "status": "updated",
+        "written": 2,
+        "unchanged": 20,
+        "retired": 1,
+        "kept": 0,
+        "replaced": 0,
+        "detail": null
+      },
+      {
+        "agent": "claude",
+        "scope": "user",
+        "dir": "/home/user/.claude/skills/classveil-java-analysis",
+        "status": "conflict",
+        "written": 0,
+        "unchanged": 21,
+        "retired": 0,
+        "kept": 1,
+        "replaced": 0,
+        "detail": "conflict: 1 file(s) differ from the copy this command installed and are not being overwritten (SKILL.md) — re-run with --force to replace them (§16.4)"
+      }
+    ]
+  },
+  "error": null,
+  "meta": {
+    "request_id": "req-9c31-1a20bbf1683"
+  }
+}

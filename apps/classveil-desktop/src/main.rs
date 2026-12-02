@@ -5,9 +5,28 @@
 //! [`DesktopBootstrap`] builds the same [`ApplicationContext`] the CLI uses,
 //! and the gpui application loop takes over (§11.3). Window close runs the
 //! graceful shutdown exactly once (§3.3).
+//!
+//! A release build carries the GUI subsystem, so a double-click opens the
+//! workbench without a console window beside it; the output helpers below are what
+//! keeps a failed startup from turning into silence on that path.
 
 #![forbid(unsafe_code)]
+// A release build is a GUI application: the console subsystem would make
+// Windows open a terminal window next to the workbench on every double-click
+// (JRX-TECH-018 §6.3). Debug keeps the console, because `cargo run -p
+// classveil-desktop` is the development path and console output has no other
+// sink — logging is console-only by JRX-TECH-010 ADR-012.
+//
+// The cost is stated instead of hidden: a release exe launched from a terminal
+// owns no console handle, so its `--version` line appears only when the output
+// is redirected. Attaching the parent console would need `AttachConsole`, an FFI
+// call this workspace forbids (`unsafe_code = "forbid"`, JRX-TECH-002 §4.1 and
+// JRX-TECH-013 §3.2), and `classveil version` answers the same question from a
+// console-subsystem binary already.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,6 +46,114 @@ use gpui::{
 fn build_info() -> classveil_infrastructure::BuildInfo {
     classveil_infrastructure::build_info()
         .with_component("classveil-desktop", env!("CARGO_PKG_VERSION"))
+}
+
+/// One line to stdout, dropped when there is no sink that can take it.
+///
+/// Two different silences are handled here, and they are not the same failure:
+/// a write to a *broken* pipe returns an error, which is what makes `println!`
+/// panic ("failed printing to stdout") and would turn a version query into a
+/// crash, while a process with no console handle at all gets a *success* from
+/// `std` for bytes it quietly discards. Attempting the write and dropping its
+/// result survives both, and keeps the WF-009 `--version` contract alive for the
+/// case that matters — a caller that handed the process a real pipe, which is how
+/// `scripts/package.py` reads the §5.5 identification out of the finished
+/// artifact.
+fn emit(line: &str) {
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+/// A startup failure, reported on stderr and — when nothing can read that — as a
+/// modal error dialog.
+///
+/// The write is still attempted first, and a supervisor that piped stderr gets
+/// the sentence there with no dialog: a modal box in front of a caller that
+/// already has the text would stop a scripted run until someone clicked, which is
+/// exactly how `scripts/package.py`'s §5.5 smoke and the MSI extraction probe call
+/// this binary — both through [`std::process`] pipes.
+///
+/// What decides the dialog is [`stderr_reachable`], *not* the write result; see
+/// that function for why the result cannot be trusted to mean "someone read it".
+fn report(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "classveil: {message}");
+    if !stderr_reachable() {
+        alert(message);
+    }
+}
+
+/// Whether a standard handle points at something that can be read.
+///
+/// `NULL` is a process launched with no console at all — the double-click case
+/// where stderr text is discarded — and `-1` (`INVALID_HANDLE_VALUE`) is its
+/// legacy spelling. Anything else is a console, a pipe or a file.
+#[cfg(windows)]
+fn handle_is_live(handle: isize) -> bool {
+    handle != 0 && handle != -1
+}
+
+/// Whether this process's stderr reaches a reader.
+///
+/// The write result cannot answer this: `std` notices an invalid standard handle
+/// and returns success for the write anyway, so a console-less process reports
+/// `Ok` for text that goes nowhere (measured: `--home` with a missing value
+/// under `DETACHED_PROCESS` exits 1 having "printed" nothing). The handle is
+/// still readable through a safe accessor, which keeps this out of FFI and
+/// therefore inside `unsafe_code = "forbid"`.
+#[cfg(windows)]
+fn stderr_reachable() -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    handle_is_live(std::io::stderr().as_raw_handle() as isize)
+}
+
+/// Off Windows there is no handle to interrogate, and a double-clicked bundle
+/// still has a stderr the system collects, so the report stays where it was.
+#[cfg(not(windows))]
+fn stderr_reachable() -> bool {
+    true
+}
+
+/// The caption and body for one failure.
+///
+/// The caption names the component rather than a state, because Windows dialogs
+/// carry the application in the title bar and the problem in the body; the body
+/// repeats the stderr sentence verbatim instead of inventing a generic one
+/// (§16.3: no meaningless prompt text), and adds which executable answered, so a
+/// machine with two installed copies identifies itself.
+///
+/// Split out from [`alert`] so the wording is covered by unit tests without a
+/// desktop session (§13.1: only the OS call is untested).
+fn alert_text(message: &str) -> (String, String) {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "classveil-desktop".to_string());
+    (
+        "Classveil Desktop".to_string(),
+        format!("{message}\n\nExecutable: {exe}\n\nInclude the text above when reporting this."),
+    )
+}
+
+/// Show [`alert_text`] through the platform's own dialog.
+///
+/// `rfd::MessageDialog` costs no new dependency and no FFI, and it dodges the
+/// apartment trap that the `filedialog` module had to work around: with this
+/// workspace's feature set (`common-controls-v6` off) rfd's Windows backend draws
+/// a message box with `MessageBoxW` rather than the COM shell, so it needs no
+/// STA thread. It is also only ever called from `main`'s own thread, never from
+/// gpui's background executor.
+///
+/// A backend that cannot present a dialog is swallowed on purpose: the non-zero
+/// exit code is the honest floor, and a report path must not become a second
+/// failure (`catch_unwind` because a dialog backend is allowed to panic).
+fn alert(message: &str) {
+    let (title, description) = alert_text(message);
+    let _shown = catch_unwind(AssertUnwindSafe(|| {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(title.as_str())
+            .set_description(description.as_str())
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }));
 }
 
 /// The initial window geometry, in **logical** points.
@@ -65,11 +192,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("{}", build_info().to_display());
+            emit(&build_info().to_display());
             return ExitCode::SUCCESS;
         }
         Some("--version-json") => {
-            println!("{}", build_info().to_json());
+            emit(&build_info().to_json());
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -83,7 +210,7 @@ fn main() -> ExitCode {
     let home = match startup_home(&args) {
         Ok(home) => home,
         Err(message) => {
-            eprintln!("classveil: {message}");
+            report(&message);
             return ExitCode::FAILURE;
         }
     };
@@ -92,7 +219,7 @@ fn main() -> ExitCode {
     let startup = match DesktopBootstrap::start_at(home) {
         Ok(startup) => startup,
         Err(error) => {
-            eprintln!("classveil: startup failed ({}): {error}", error.code());
+            report(&format!("startup failed ({}): {error}", error.code()));
             return ExitCode::FAILURE;
         }
     };
@@ -144,14 +271,14 @@ fn main() -> ExitCode {
             // No window means no event source, which means the loop would never
             // end on its own (§12.1). Report it the way a window error was
             // reported before and come back down through the same shutdown path.
-            eprintln!("classveil: window error: {error}");
+            report(&format!("window error: {error}"));
             app.quit();
         }
     });
 
     // §3.3 — graceful shutdown, releasing runtimes and flushing logs.
     if let Err(error) = startup.shutdown() {
-        eprintln!("classveil: shutdown failed ({}): {error}", error.code());
+        report(&format!("shutdown failed ({}): {error}", error.code()));
         return ExitCode::FAILURE;
     }
 
@@ -193,6 +320,9 @@ fn startup_home(args: &[String]) -> Result<Option<PathBuf>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::alert_text;
+    #[cfg(windows)]
+    use super::handle_is_live;
     use super::startup_home;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -236,5 +366,29 @@ mod tests {
                 .as_str(),
             "--home was given more than once"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_a_real_handle_counts_as_readable_stderr() {
+        // The two spellings of "this process has nowhere to write".
+        assert!(!handle_is_live(0));
+        assert!(!handle_is_live(-1));
+        // A console, a pipe or a file redirect is a reader.
+        assert!(handle_is_live(3));
+        assert!(handle_is_live(0x0000_0000_0042_00e8));
+    }
+
+    #[test]
+    fn the_alert_repeats_the_failure_instead_of_replacing_it() {
+        let (title, description) =
+            alert_text("startup failed (CV-2101): the data root is unwritable");
+        // The caption names the component, never a vague "Error".
+        assert_eq!(title, "Classveil Desktop");
+        // §16.3: the reason and its traceable code reach the user unchanged.
+        assert!(description.starts_with("startup failed (CV-2101): "));
+        assert!(description.contains("CV-2101"));
+        // And the box says which binary answered.
+        assert!(description.contains("Executable: "));
     }
 }

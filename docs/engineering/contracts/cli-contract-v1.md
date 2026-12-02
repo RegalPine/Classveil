@@ -22,10 +22,10 @@
 | `--verbose` | flag | off | 提高运行日志详细度 |
 | `--config <FILE>` | 路径 | 自动发现 | 显式配置文件（§5.1） |
 
-## 2. 命令树（封闭集，12 个叶子命令）
+## 2. 命令树（封闭集，15 个叶子命令）
 
 CT-001 断言 `--help` 输出恰好覆盖下列一级命令（`version`、`doctor`、
-`inspect`、`decompile`、`analyze`、`config` + clap 自带的 `help`），并且 9 个
+`inspect`、`decompile`、`analyze`、`config`、`skill` + clap 自带的 `help`），并且 9 个
 已退役命令族（`init`/`project`/`import`/`input`/`task`/`result`/`artifact`/
 `diagnostic`/`report`）仍被解析器拒绝（exit 2，而非被 help 兜底吞掉）；
 CT-002 对每个命令族做 `--help` 冒烟（exit 0、含 `Usage`、且不创建数据根）。
@@ -39,6 +39,13 @@ envelope `command` 字段使用表中点号标签（稳定，不随文案变化�
 | `decompile class\|jar\|directory <PATH> …` | `decompile.class` 等 | PATH | `-o/--output-dir DIR`；`--target-version N`；`--quality-report BOOL`（默认 true）；`--require-complete`；`--timeout S`（默认 300） |
 | `analyze class\|jar\|directory <PATH> …` | `analyze.class` 等 | PATH | `--profile quick\|standard\|deep`（默认 standard，封闭枚举）；`--timeout S`（默认 300）；**无** `-o`：analyze 报告结果，不交付文件 |
 | `config show` / `config validate` / `config path` | `config.show` 等 | — | — |
+| `skill install` / `skill list` / `skill uninstall` | `skill.install` 等 | — | 共用：`-a/--agent claude\|qoder\|kiro\|inagent\|auto`（可重复，封闭枚举，默认 auto）。install/uninstall 另有 `--scope user\|project`（默认 user）、`--dir <SKILLS ROOT>`。install 另有 `--source <DIR>`、`--force`、`--dry-run`；list 只接受 `--agent` |
+
+`skill` 族是 v1 冻结后的**加法变更**（JRX-TECH-015 §16.3/§16.4 的交付要求）：它不改动
+任何既有命令的参数、标签或退出码语义，只把一级命令集合从 6 个扩到 7 个，CT-001 的
+`COMMANDS` 常量随之登记。参数细节以
+`skills/classveil-java-analysis/references/cli-command-reference.md` 的 `## skill`
+章节为准。
 
 ### 2.1 一次性命令与存储命令的分界（精简修订）
 
@@ -48,8 +55,14 @@ project/input/task，运行结束后数据根里不留任何对象（CT-007 逐�
 一次性命令面不留库、不留 artifact）。`version` / `doctor` / `config` 的
 职责是描述持久化环境，走完整 `build`，首次调用按需完成 first-run 初始化；
 `classveil init` 已删除，重跑 `doctor` 就是它宣称的幂等再确认。
-`main` 依据 `commands::needs_store()` 路由，任一 dispatch 收到越界命令时报
-`CV-APP-OPS-001`，绝不静默降级。
+`main` 依据 `commands::is_context_free()` / `commands::needs_services()` 三条路径路由，
+任一 dispatch 收到越界命令时报 `CV-APP-OPS-001`，绝不静默降级。
+
+`version` 与 `skill` 族是**无上下文命令**：在装配根建立之前分派
+（`commands::dispatch_context_free`），因此既不解析应用路径也不创建数据根——
+`skill` 只在用户点名的两个目录之间搬文件，让它顺带建一个 `~/.classveil` 是没有
+资格的副作用（TECH-014 §4.7 轻量分派）。CT-002 的 `--help` 冒烟与 SK 系列用例都用
+“事先不存在的 `--home`”断言这一点。
 
 推论：一次性命令**没有**后续查询面。没有 `task show` 可轮询、没有
 `result inspect` 可回读、没有 `artifact list/export` 可取文件，`run_id` 也就
@@ -151,11 +164,11 @@ M6-WF-07 确立的两项同源约束仍然成立，只是对照面从“同一�
 | 退出码 | 名称 | 触发 |
 |---:|---|---|
 | 0 | SUCCESS | 成功 |
-| 1 | GENERAL_ERROR | 通用错误、冲突（`ApplicationError::Conflict` 等） |
-| 2 | ARGUMENT_ERROR | clap 解析失败、非法枚举值（`--profile`、`--quality-report` 的 BOOL）、已退役命令 |
-| 3 | INPUT_ERROR | 输入文件/数据错误（`ApplicationError::Domain`、路径不存在） |
+| 1 | GENERAL_ERROR | 通用错误、冲突（`ApplicationError::Conflict` 等）；`CV-CLI-SKL-003` |
+| 2 | ARGUMENT_ERROR | clap 解析失败、非法枚举值（`--profile`、`--quality-report` 的 BOOL、`--agent`）、已退役命令；`CV-CLI-SKL-004` |
+| 3 | INPUT_ERROR | 输入文件/数据错误（`ApplicationError::Domain`、路径不存在）；`CV-CLI-SKL-001` |
 | 4 | CONFIGURATION_ERROR | 配置错误（bootstrap/config） |
-| 5 | STORAGE_ERROR | 存储/工件错误（`Storage`）；**只有** `doctor`/`config` 可能触发，一次性运行不碰存储 |
+| 5 | STORAGE_ERROR | 存储/工件错误（`Storage`）；分析类一次性运行不碰存储，只有 `doctor`/`config` 与 `skill` 的目录/marker 写入（`CV-CLI-SKL-002`）可能触发 |
 | 6 | ANALYSIS_ERROR | 运行失败、引擎错误、`TimedOut`（超时前已写出的文件仍会在错误消息里报告） |
 | 7 | RESOURCE_ERROR | `ResourceLimited` |
 | 8 | CANCELLED | 运行真正进入 Cancelled 终态（§8.5，非取消请求发出时） |
@@ -166,6 +179,10 @@ M6-WF-07 确立的两项同源约束仍然成立，只是对照面从“同一�
 
 Application Error → 退出码映射集中在 `error.rs::app_exit_code`，按错误
 类别（非消息字符串）选择；CLI 绝不泄漏 Rust 内部错误类型或 errno。
+
+`CV-CLI-SKL-001..004` 是 `skill` 族的本地编码，由 `commands::skill` 直接构造
+`CliError`，不经过 `ApplicationError`（该命令没有可映射的装配根）；失败信封 `data` 为
+`null`，逐项含义见 `docs/engineering/error-codes.md` 的 Presentation 一节。
 
 ## 6. 对 TECH-014 的登记偏差（修订说明）
 
@@ -208,22 +225,32 @@ diagnostic 管理命令，连同 `init` 与 `report`，在发布形态中**不�
 | 测试 | 内容 |
 |---|---|
 | CT-001 | 一级命令树封闭集（help 快照）+ 9 个已退役命令族仍 exit 2 |
-| CT-002 | 12 个命令族 `--help` 冒烟均 exit 0，且 `--help` 不创建数据根 |
+| CT-002 | 16 个命令族 `--help` 冒烟均 exit 0，且 `--help` 不创建数据根 |
 | CT-003 | `inspect <PATH> → decompile class <PATH> -o DIR` 无项目全链往返（json）：标签、计数、`exported_count`、package 树均文档一致 |
 | CT-004 | jsonl：`version` 单行 envelope；`decompile` 事件流结构（§4 序列契约，中间仅 `diagnostic`） |
 | CT-005 | 退出码抽查：非法 profile→2、缺输入→3、残留 `--project`→2、`--require-complete` partial→9 |
 | CT-006 | envelope 键集封闭（schema_version/command/status/data/error/meta） |
 | CT-007 | 一次性命令面不写库：`inspect`/`decompile -o`/`analyze` 跑完后数据根仍然为空，而导出确实发生了 |
+| CT-008 | `skill install/list/uninstall` 全往返：`--dry-run` 零写入、marker 落盘、重跑 `unchanged`、用户编辑→exit 1 `CV-CLI-SKL-003` 且文件原样保留、`--force` 单独计入 `replaced`、`list` 报告全部 4 个映射 agent、卸载 `removed` 且不留目录、未映射的 `--agent cursor`→exit 2，全程不创建数据根 |
 
 回归联动：`agent_skill.rs`、`cli_integration.rs`、`cross_entry_consistency.rs`
 断言与 §5 退出码表同步（Input=3、Analysis=6、Partial=9），并在每个一次性
 命令测试里附 `assert_no_store` 同类守卫。
 
 三形态一致性联动（M6-WF-07）：`cross_entry_consistency.rs` 的 CE-005 断言本契约
-§4 的事件序列与同输入的 Services 侧记录同源，CE-006 逐块解析七个 Skill workflow
-文档的 `Executable:`/`Arguments:` 块并真跑二进制，要求无一因参数解析失败退出 2，
+§4 的事件序列与同输入的 Services 侧记录同源，CE-006 逐块解析七个**分析类** Skill workflow
+文档（`WORKFLOWS` 常量）的 `Executable:`/`Arguments:` 块并真跑二进制，要求无一因参数解析失败退出 2，
 文档驱动的业务结论与直接执行、Application Services 路径完全相等，并且一次性
 那半文档块在一个全新数据根上跑完后根内不留任何文件。
+
+第八个 workflow 文档 `install-skill.md` 不在 CE-006 执行清单里：它的命令写的是 agent 目录，
+不能在别人的 `~/.claude` 上真跑。它由 `SK-024` 覆盖——占位符解析到临时 skills 根与真实
+载荷目录后逐块执行，断言没有任何一条因“命令或参数不存在”退出 2。
+
+豁免是**显式登记**而非目录扫描的副作用：`documented_commands()` 通读 `workflows/` 下全部
+markdown，把文件名列在 `WORKFLOWS`（执行）与 `NOT_CE006_EXECUTABLES`（声明跳过）之外的
+带块文档一律判失败，然后只把 `WORKFLOWS` 的块交给 CE-006。因此新增一份可执行 workflow
+文档时，要么它被真跑，要么作者必须写下跳过它的理由——不存在“放进目录就没人管”的第三态。
 
 ## 8. 版本历史
 
@@ -232,3 +259,4 @@ diagnostic 管理命令，连同 `init` 与 `report`，在发布形态中**不�
 | v1 | 2026-11-24 | M6-WF-04 首次冻结：新增 init/import/inspect/analyze/report 与 `--output jsonl`；退出码按 §8.2 重排（3=INPUT、4=CONFIG、5=STORAGE、6=ANALYSIS、9=PARTIAL、10=NOT_FOUND、11=INTEGRITY、12=INTERNAL）；envelope 形状保留 M5 基线并登记偏差 |
 | v1（WF-07 修订） | 2026-11-24 | M6-WF-07 一致性验收：冻结 `task_completed.success` 的显式状态集合（补上 `CompletedWithWarnings`）；明确 `diagnostic` 事件与 `diagnostic count/list` 同源（终态前 ingest）；明确 `progress.completed` 为成功单元计数；新增 CE-005/CE-006 作为契约回归锁定 |
 | v1（一次性命令面修订） | 2026-11-28 | 命令面从 31 个叶子命令精简为 12 个（§6.1）：删除 `init`/`project`/`import`/`input`/`task`/`result`/`artifact`/`diagnostic`/`report` 全族与所有 `--project`；新增 §2.1/§3.1/§6.1 与 CT-007。保留命令的位置参数、envelope 键集与退出码数值不变，故 `schema_version` 仍为 `"1"`：该 rc 二进制无外部调用方，而被删管理面“不得静默长回来”由 `RETIRED` 快照 + exit 2 断言升级为契约本身 |
+| v1（Skill 交付面加法） | 2026-12-02 | 新增 `skill install/list/uninstall` 三个叶子命令（12→15），envelope 标签 `skill.*`；§2.1 明确它们与 `version` 同为无上下文命令；§5 登记 `CV-CLI-SKL-001..004` 的退出码归属并修正 exit 5 的“只有 doctor/config”旧表述；新增 CT-008。既有命令的参数、标签、退出码数值与 envelope 键集逐项不变，`schema_version` 仍为 `"1"` |

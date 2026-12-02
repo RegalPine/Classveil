@@ -69,6 +69,38 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/check.ps1       # Windows (PowerShell)
 ```
 
+### Build and package
+
+```bash
+cargo build --release --locked    # target/release/classveil[.exe], classveil-desktop[.exe]
+python scripts/package.py         # release packages under dist/ (JRX-TECH-018)
+```
+
+`scripts/package.py` builds the workspace in release mode and lays out the
+§12.3 release directory: the §5.2 CLI package, the portable Desktop package,
+the Skill archive, `NOTICE` generated from the locked dependency graph (§15.2),
+`SHA256SUMS` (§12.2) and `release-manifest.json` (§14.1). Useful switches:
+`--components cli,desktop,skill`, `--target <triple>`, `--gates`, `--skip-build`,
+`--channel`, `--source-date-epoch`, `--installer`, `--icon`, `--sign-cmd`,
+`--require-clean`.
+
+One merged §6.2 native installer per release carries the CLI, the Desktop and the
+Skill payload: a per-machine `.msi` authored with WiX v3 (`candle` / `light` on
+PATH), or a Debian `.deb` written from the standard library alone. It installs the
+programs into `<root>/bin` and the skill into the sibling `<root>/skills`
+(`/usr/share/classveil/skills` on Linux), so the installed binary finds its own
+payload and no agent directory is touched until you ask:
+
+```bash
+classveil skill list
+classveil skill install --agent claude      # or qoder | kiro | inagent | auto
+classveil skill install --dir <SKILLS ROOT>  # an agent this build does not map
+```
+
+`.dmg` and `.AppImage` still need macOS/Linux tooling this repository does not
+carry, and signing (§12.4) needs a key that must never live here — both are
+recorded as `pending` / `unsigned` in the manifest instead of being pretended past.
+
 ## Architecture
 
 See the JRX architecture specifications in `docs/`.

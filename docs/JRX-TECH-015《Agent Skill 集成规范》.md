@@ -938,6 +938,10 @@ classveil-java-analysis/
 └── examples/
 ```
 
+同一份载荷还随每次发布的**合并安装包**分发（JRX-TECH-018 §6.2.1），位置与程序同级而不
+是写进任何 agent 目录：Windows `<安装目录>\skills\classveil-java-analysis`，
+Linux `/usr/share/classveil/skills/classveil-java-analysis`。
+
 ### 16.2 发布原则
 
 - Skill 不包含 Classveil Engine 二进制文件。
@@ -954,6 +958,22 @@ classveil-java-analysis/
 
 Classveil 不应假定所有 Agent 使用相同的 Skill 加载路径。
 
+实现基线（2026-12-02）：交付动作由 CLI 承担，`classveil skill install | list | uninstall`
+三条子命令，命令本身不创建应用数据根。
+
+| 参数 | 语义 |
+|---|---|
+| `-a/--agent` | `claude` \| `qoder` \| `kiro` \| `inagent` \| `auto`（默认）；可重复，`auto` 展开为本机已存在的 agent 目录 |
+| `--scope` | `user`（默认，`$HOME/.<agent>/skills`）\| `project`（`./<agent>/skills`） |
+| `--dir <SKILLS ROOT>` | 直接点名 skills 根，用于上表未登记的 agent；给出后收敛为单一目标 |
+| `--source <DIR>` | 指定载荷目录（安装包之外的分发方式） |
+| `--force` / `--dry-run` | 仅 `install`：越权覆盖用户编辑 / 只出计划不写盘 |
+
+已登记的目录来自真实安装，不是推测；不在表内的 agent 不是“不支持”，是“未登记”，由
+`--dir` 可达。载荷定位顺序：`--source` → `$CLASSVEIL_SKILL_DIR` → 可执行文件祖先目录的
+`skills/` → `$prefix/share/classveil/skills` → `/usr/local`、`/usr` → 当前目录祖先；
+因此安装完合并包后 `classveil skill install --agent <name>` 无需任何额外配置。
+
 ### 16.4 更新策略
 
 Skill 更新不得自动覆盖用户自定义内容。
@@ -964,6 +984,13 @@ Skill 更新不得自动覆盖用户自定义内容。
 - 更新日志。
 - CLI 兼容性说明。
 - 能力变更说明。
+
+实现基线（2026-12-02）：`install` 在目标目录写 `.classveil-install.json` marker，记录它
+实际写过的每个文件的路径、SHA-256 与大小。据此，一个内容不一致的文件被**分类**而不是
+猜测：与 marker 摘要相符的是我们发布的旧版，静默更新；不符的是用户改过的，默认保留并
+以 exit 1 `CV-CLI-SKL-003` 明确失败，只有 `--force` 能越过，且覆盖数单独计入
+`replaced` 而不是混进 `written`。`uninstall` 只删除 marker 能证明是自己写下的文件，
+没有 marker 就报 `refused`；载荷已不再提供的文件计为 `retired`。
 
 ---
 
@@ -1039,6 +1066,8 @@ Skill 更新不得自动覆盖用户自定义内容。
 - [ ] Skill 文档示例可以通过 CLI 验证。
 - [ ] Skill 与 CLI 版本兼容性明确。
 - [ ] Skill 可独立发布和安装。
+- [ ] `classveil skill install/list/uninstall` 覆盖 §16.3 登记的 agent，未登记者由 `--dir` 可达。
+- [ ] 冲突与卸载拒收由 marker 分类决定，用户自定义文件不被静默覆盖（§16.4）。
 - [ ] 外部 Agent 能够完成完整分析工作流。
 
 ---

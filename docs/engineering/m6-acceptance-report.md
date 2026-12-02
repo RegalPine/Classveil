@@ -272,3 +272,73 @@ CE-006 复用已有 dev-dependency（`zip`、`tempfile`）。M5/M1–M4 全部�
 `CompletedWithWarnings` 端到端样本、Multi-Release JAR 与加密 Entry 处理、发布签名与打包。
 上述条件不影响 M6 产品体验与三形态一致性的成立，故 M6 判定为 **有条件通过（Accepted with
 Conditions）**，具备进入 M7 Release & Stabilization 的准入条件。
+
+## 10. 增补记录（2026-12-02）：Skill 交付面与合并安装包
+
+本节记录 M6 验收结论之后落地的一项能力补齐，不改动第 3–9 节的判定与证据。
+
+### 10.1 CLI 新增 Skill 交付命令
+
+`classveil skill install | list | uninstall`（TECH-015 §16.3/§16.4 要求的交付动作）：
+
+- 一级命令树 6 → 7、叶子命令 12 → 15（契约 §2 的封闭集随之登记，`CT-001` 快照同步）。
+- `--agent claude|qoder|kiro|inagent|auto` 对应四套**实测确认**的目录布局，`auto` 展开为
+  本机已存在的 agent；未登记的 agent 由 `--dir <SKILLS ROOT>` 可达，`--scope project`
+  写项目级目录，多个 `--agent` 依次 fan-out。
+- 更新安全靠目标目录里的 `.classveil-install.json` marker：与 marker 摘要不符的文件判定为
+  用户内容 → 保留 + exit 1 `CV-CLI-SKL-003`，仅 `--force` 可越过并单独计 `replaced`；
+  卸载只删 marker 能证明的文件，无 marker 记 `refused`。
+- 三条命令都是 context-free 分派（`commands::is_context_free`），不创建应用数据根。
+- 新增错误码 `CV-CLI-SKL-001..004`，已登记到 `engineering/error-codes.md` 与契约 §5。
+- 本轮修复的真实缺陷：`SKILL.md` 用 `description: >` 折叠块时，frontmatter 解析被无冒号的
+  正文行短路，`skill list` 报 `skill_version: null`；已改为只认顶层键并补回归用例。
+
+回归绑定：`CT-008`（安装/幂等/冲突/force/卸载全往返 + 未映射 agent → exit 2 + 数据根不被创建）、
+`SK-001…024`（含 `install-skill.md` 工作流与 `skill-install-example.json` 示例的文档契约）。
+
+Skill 文档由七类工作流扩为八类：新增 `workflows/install-skill.md`（4 个 `Executable:` 块），
+`SKILL.md` 能力表加了「把 Skill 放进 agent 目录」一行，`references/cli-command-reference.md`
+新增 `## skill` 章节。CE-006 的 `WORKFLOWS` 清单仍是七个**分析类**文档——`install-skill.md`
+的命令写真实 agent 目录，不在测试里真跑，改由 `SK-024` 用临时 skills 根逐块执行。
+
+### 10.2 合并安装包（JRX-TECH-018 §6.2.1）
+
+一次发布只出一个安装包，CLI + Desktop + Skill 同包（Windows Installer 按组件引用计数文件，
+两个产品投同一个 `classveil.exe` 会在卸载后留下半套）。实测结果：
+
+| 项 | 实测值 |
+|---|---|
+| 制品 | `dist/classveil-windows-x64.msi`，6 602 752 字节，`SHA256 7eec32d275bc47cbe317da11c6d8fb54c7ab78dacdb1074d5fc9e209f31d650e`（clippy 修复后由 `python scripts/package.py --installer msi` 重新构建并复验的同号制品） |
+| 包内容 | 29 个暂存文件：`bin/classveil.exe`、`bin/classveil-desktop.exe`、`LICENSE`/`NOTICE`/`README.md`/`VERSION`、`skills/classveil-java-analysis/**` 23 个载荷文件 |
+| 解包验证 | `msiexec /a` admin 抽取后两个程序均可执行 `--version-json`，抽取目录布局与包内 File/Directory 表一致 |
+| 交付验证 | 从抽取出的安装树直接跑 `classveil skill list`（载荷因 `bin` 与 `skills` 同级而被自动定位）→ `skill install --dir <抽取内临时 skills 根>` 写入 23 个文件 → `skill uninstall` 报 `removed` 并清空该目录 |
+| deb 侧 | 合并布局 `/usr/bin/{classveil,classveil-desktop}` + `/usr/share/classveil/skills/classveil-java-analysis/**`（23 文件）+ `/usr/share/doc/classveil` + `.desktop`；本轮以标准库写入器 + 解析回读校验成员清单与 md5sums 一致，定位规则（`$prefix/share/classveil/skills`）与 CLI 侧一致 |
+
+`installer` 字段在 Release Manifest 的三个组件行（`classveil-cli`/`classveil-desktop`/`classveil`）
+记录同一份合并包状态，包自身的 `carries` 列出所载组件。
+
+### 10.3 未验证项
+
+- PATH 写入与撤销、真实安装/卸载/升级路径只在系统装机上发生，admin 抽取不覆盖；需要人工装机核验。
+- 合并包是新的产品标识，不会自动升级此前按组件发布的 `classveil-desktop` MSI，需先卸载旧产品
+  （已写入 manifest note 与 README）。
+- `.dmg` / `.AppImage` 仍无本仓库可用工具链，记 `pending`；deb 需要 Linux 主机（或交叉构建的二进制）
+  才能产出正式制品。
+- MSI 字节不可复现（Windows Installer 每库随机 revision GUID），归档与 deb 仍可复现。
+
+### 10.4 门禁复跑（Windows x64 宿主）
+
+| 门禁 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 0（先跑 `cargo fmt --all` 归位 skill.rs / cli_contract.rs 的排版） |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 error；唯一命中是 `prefixes_of` 的 `collapsible_if`，改为 let-chain 后复检干净 |
+| `python scripts/architecture-check.py` | `RESULT: PASS`（members 7/7、internal edges 9 全 ok） |
+| `cargo test --workspace --locked --no-fail-fast` | 1398 passed / 6 failed；改动面 5 个 target 全绿（CLI bin 单测 32、`agent_skill` 24、`cli_contract` 8、`cli_integration` 20、`cross_entry_consistency` 6），6 条失败全部落在**本次未改动的文件**上：5 条为 `m6-crossplatform-checklist.md` 顶注已登记的 Windows POSIX 绝对路径判定，1 条为 `st_006` 时序抖动（隔离复跑 3 次 = 失败/通过/失败）。逐条取证见该清单 §7 同日行 |
+| `cargo test --workspace --doc --locked` | 0 |
+| `python scripts/package.py --installer msi` | rc 0：release 重建 → 4 制品 + SHA256SUMS + manifest → WiX candle/light → `msiexec /a` 抽取 → 从安装树跑 skill install/uninstall 往返（23 文件写入并全部删除） |
+| `cargo deny` / `cargo audit` | 本机未装 `cargo-deny`，报 `no such command`，记为 tool missing 而非通过；上一轮在 macOS 宿主跑过（`m6-crossplatform-checklist.md` §7） |
+
+`--gates` 未使用：它把 `cargo test --workspace` 算作总体验收 gate，一失败就终止发布流程，
+而本机那 5 条已声明的 Windows 既存失败必然触发它。等价门禁因此逐项手工复跑并如实记录，
+`release-manifest.json` 的 `quality_gates` 留空（不写未经该路径验证的结论）。
+

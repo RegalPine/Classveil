@@ -1,6 +1,11 @@
 /target/
 **/*.rs.bk
 
+# Release output of scripts/package.py (JRX-TECH-018 §12.3): archives,
+# SHA256SUMS and release-manifest.json. Regenerated from one commit, never
+# committed (JRX-TECH-002 workspace layout).
+/dist/
+
 # cargo-fuzz build outputs, crash artifacts and evolved corpus.
 # Seeds are regenerated idempotently by scripts/test/fuzz.sh from the
 # tracked tests/corpus + tests/golden data, so fuzz/corpus stays untracked.

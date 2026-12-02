@@ -34,10 +34,15 @@ fn skill_dir() -> PathBuf {
 }
 
 /// Reads a Skill file to a string, panicking with context if absent.
+///
+/// Line endings are normalised because `core.autocrlf` is a checkout setting, not a
+/// property of the Skill: the frontmatter and the declared sections have to parse
+/// the same from an LF tree on Linux and a CRLF tree on Windows.
 fn skill_read(rel: &str) -> String {
     let path = skill_dir().join(rel);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("skill file {rel} must be readable ({path:?}): {e}"))
+        .replace("\r\n", "\n")
 }
 
 /// Absolute path to a Java 8 corpus class at the repository root.
@@ -169,7 +174,7 @@ fn live_labels() -> Vec<String> {
     let mut labels = Vec::new();
     for top in listed_commands(&help(&["--help"])) {
         labels.push(top.clone());
-        for sub in ["decompile", "analyze", "config"] {
+        for sub in ["decompile", "analyze", "config", "skill"] {
             if top != sub {
                 continue;
             }
@@ -218,8 +223,11 @@ fn listed_commands(help: &str) -> Vec<String> {
     names
 }
 
-/// Everything under `dir`, recursively, as paths relative to it. Used to prove
-/// a one-shot run leaves no store residue and writes exactly the tree asked for.
+/// Everything under `dir`, recursively, as POSIX-style paths relative to it. Used to
+/// prove a one-shot run leaves no store residue and writes exactly the tree asked
+/// for. The separator is canonicalised because the declared form — in the Skill, in
+/// every manifest, and in the unit paths the CLI reports — uses `/`, while a
+/// Windows directory listing uses `\`.
 fn tree_entries(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -233,7 +241,8 @@ fn tree_entries(dir: &Path) -> Vec<String> {
                 .strip_prefix(dir)
                 .unwrap_or(&path)
                 .display()
-                .to_string();
+                .to_string()
+                .replace('\\', "/");
             if path.is_dir() {
                 stack.push(path);
             } else {
@@ -333,11 +342,13 @@ fn sk002_skill_directory_is_complete() {
         "workflows/analyze-results.md",
         "workflows/inspect-diagnostics.md",
         "workflows/export-artifacts.md",
+        "workflows/install-skill.md",
         "examples/inspect-example.json",
         "examples/task-example.json",
         "examples/result-example.json",
         "examples/diagnostic-example.json",
         "examples/environment-check-example.json",
+        "examples/skill-install-example.json",
         "schemas/envelope.schema.json",
     ];
     for rel in required {
@@ -361,6 +372,7 @@ fn sk003_cli_is_discoverable() {
         "decompile",
         "analyze",
         "config",
+        "skill",
     ] {
         assert!(
             listed.iter().any(|c| c == cmd),
@@ -893,6 +905,7 @@ fn sk014_examples_conform_to_the_envelope_contract() {
         "examples/result-example.json",
         "examples/diagnostic-example.json",
         "examples/environment-check-example.json",
+        "examples/skill-install-example.json",
     ] {
         let text = skill_read(rel);
         let doc: Value =
@@ -1336,6 +1349,7 @@ fn sk024_documented_commands_are_executable() {
         "workflows/analyze-results.md",
         "workflows/inspect-diagnostics.md",
         "workflows/export-artifacts.md",
+        "workflows/install-skill.md",
     ] {
         let text = skill_read(rel);
         let blocks = documented_arguments(&text);
@@ -1345,7 +1359,7 @@ fn sk024_documented_commands_are_executable() {
             // every other placeholder gets a neutral temp value so the docs are
             // exercised without touching read-only files or live ids.
             let mut saw_command = false;
-            let mut args: Vec<String> = tokens
+            let args: Vec<String> = tokens
                 .iter()
                 .map(|t| {
                     if !t.starts_with('<') {
@@ -1353,25 +1367,28 @@ fn sk024_documented_commands_are_executable() {
                         return t.clone();
                     }
                     let inner = t.trim_matches(|c| c == '<' || c == '>');
-                    let value = inner.split('|').next().unwrap_or(inner);
-                    match value {
+                    // `<a|b|c>` documents a *choice* among real values — a
+                    // subcommand or an enum member — not a path. Take the first
+                    // member verbatim, so the command is executed rather than
+                    // rejected for the wrong reason.
+                    if inner.contains('|') {
+                        return inner.split('|').next().unwrap_or(inner).to_string();
+                    }
+                    match inner {
                         "PATH" => class.to_str().unwrap().to_string(),
                         "NAME" => "doc".to_string(),
-                        "PATH.jar" | "PATH-dir" | "DEST_PATH" | "DEST_DIR" | "DIR" => home
+                        // The real payload, so the documented install line can be run.
+                        "SKILL_DIR" => skill_dir().display().to_string(),
+                        "SKILLS_DIR" | "PATH.jar" | "PATH-dir" | "DEST_PATH" | "DEST_DIR"
+                        | "DIR" => home
                             .join(format!("doc-{}", sanitize(rel)))
                             .display()
                             .to_string(),
-                        _ => format!("doc-{value}"),
+                        _ => format!("doc-{inner}"),
                     }
                 })
                 .collect();
             assert!(saw_command, "{rel}: empty Arguments block in {tokens:?}");
-            // A documented subcommand *alternation* (`<class|jar|directory>`)
-            // is a choice, not a value — take a real member so the command
-            // itself is executed rather than rejected for the wrong reason.
-            if args.get(1).is_some_and(|a| a == "doc-class") {
-                args[1] = "class".to_string();
-            }
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let r = classveil(home, &refs);
             // Exit 2 means the documented command/flag does not exist at all.
@@ -1430,6 +1447,7 @@ fn documented_invocations() -> Vec<(String, Vec<String>)> {
         "workflows/analyze-results.md",
         "workflows/inspect-diagnostics.md",
         "workflows/export-artifacts.md",
+        "workflows/install-skill.md",
     ]
     .into_iter()
     .flat_map(|rel| {

@@ -371,6 +371,46 @@ stateDiagram-v2
 
 不得在窗口关闭回调中无限等待任务完成。
 
+### 5.5 进程形态与输出面
+
+发布构建以 GUI 子系统链接（`apps/classveil-desktop/src/main.rs` 的
+`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`）。依据是
+JRX-TECH-018 §6.3 的桌面应用形态要求：从资源管理器或开始菜单启动时不得附带一个
+控制台窗口。
+
+| 构建 | 子系统 | 控制台输出 |
+|---|---|---|
+| debug（`cargo run -p classveil-desktop`） | console | 可见；tracing 日志的唯一落点（JRX-TECH-010 ADR-012） |
+| release（发布包） | GUI | 仅当调用方重定向 stdio 时可得——`scripts/package.py` 的 §5.5 冒烟走管道 |
+
+三条由此产生的实现约束：
+
+- `--version` / `--version-json` 与所有启动失败提示必须走丢弃写入结果的 `emit` /
+  `report`，不得用 `println!` / `eprintln!`。两个宏在写入返回错误时 panic
+  （“failed printing to stdout”），调用方提前关掉管道就是这种情形。但无控制台句柄
+  是**另一种**失效：`std` 对无效标准句柄直接返回写入成功、字节被丢弃，既不崩也没人
+  看得见——不要把“没 panic”误读为“送到了”。
+- 不用 `AttachConsole` 把 release 进程接回父控制台。那是 FFI 调用，违反 §3.2 与
+  JRX-TECH-002 §4.1 的 `unsafe_code = "forbid"`（调整它需要专项架构决策，不是局部
+  绕过）。终端里确认构建身份用 `classveil version`，CLI 是 console 子系统。
+- `report` 先写 stderr，再用 `stderr_reachable` 判断这句话有没有人读得到，读不到
+  才用 `rfd::MessageDialog` 弹原生错误框（`main.rs` 的 `alert`）。不能用写入结果做
+  判据：`std` 发现标准句柄无效时会直接返回写入成功（“假装已写入”），实测无控制台的
+  进程跑 `--home`（缺值）退出码为 1且声称写成功——必须问句柄本身（`as_raw_handle`，
+  安全 API，不进 FFI）：`NULL` / `-1` 就是双击启动那个“无处可写”的情形。
+  接成管道的调用方（`scripts/package.py` 的 §5.5 冒烟、MSI 解包验证）句柄有效，
+  本来就拿得到文本，不会额外挨一个模态框。
+  用 `rfd::MessageDialog` 而不是新引依赖或 `MessageBoxW` FFI 的理由：本 workspace 的
+  rfd feature 组合关掉了 `common-controls-v6`，其 Windows 后端因此走 `MessageBoxW`
+  而非 COM shell，不需要 STA 公寓线程，绕开了文件对话框在 gpui MTA 后台执行器上被
+  静默吞掉的陷阱（见 `app.rs` 的 `browse`）；调用点只出现在 `main` 自己的线程上。
+  弹框本身失败被吞掉，非零退出码是兜底（§16.3 不隐藏错误，但报告路径不得变成第二个
+  故障）。本行为限于 Windows；macOS / Linux 无句柄可问，仍只走 stderr。
+
+保留的代价只有一项：release 版在终端里直跑 `--version-json` 看不到输出（它没有自己
+的控制台句柄，必须重定向或交给管道）。启动失败不再静默——双击场景由错误框承接，
+管道场景由调用方读取。
+
 ---
 
 ## 6. 应用窗口与工作区

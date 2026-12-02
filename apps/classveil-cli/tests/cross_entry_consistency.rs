@@ -845,6 +845,14 @@ const WORKFLOWS: &[&str] = &[
     "inspect-input",
 ];
 
+/// Documents that carry executable blocks CE-006 must not run. `install-skill.md`
+/// names an agent's real skills directory (`~/.claude/skills` and friends), and no
+/// test has business writing there; its blocks are driven against a temporary
+/// skills root by SK-024 in `agent_skill.rs` instead. The hold-out is declared, not
+/// silent — `documented_commands` still fails on any document that lands in neither
+/// list.
+const NOT_CE006_EXECUTABLES: &[&str] = &["install-skill"];
+
 /// Splits one documented argument line into argv tokens, stopping at a trailing
 /// `#` comment.
 fn doc_tokens(line: &str) -> Vec<String> {
@@ -854,7 +862,8 @@ fn doc_tokens(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Collects every structured command block from the seven workflow documents.
+/// Collects every structured command block from the workflow documents, keeps the
+/// seven CE-006 drives and rejects any executable document that is in neither list.
 ///
 /// A block counts as *structured* when its fenced body carries at least one
 /// `Arguments:` line: those are the blocks the Skill instructs an Agent to
@@ -895,6 +904,17 @@ fn documented_commands() -> Vec<DocCommand> {
         }
         assert!(!in_fence, "{name}: unterminated code fence");
     }
+    let unregistered: Vec<&str> = out
+        .iter()
+        .map(|cmd| cmd.file.as_str())
+        .filter(|file| !WORKFLOWS.contains(file) && !NOT_CE006_EXECUTABLES.contains(file))
+        .collect();
+    assert!(
+        unregistered.is_empty(),
+        "{} document executable blocks that CE-006 neither runs nor declares",
+        unregistered.join(", ")
+    );
+    out.retain(|cmd| WORKFLOWS.contains(&cmd.file.as_str()));
     out
 }
 

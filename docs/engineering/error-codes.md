@@ -358,25 +358,36 @@ CLI 不伪造业务编码：`ApplicationError` 经 `CliError::from_app` 保留�
 | 编码 | 含义 |
 |---|---|
 | CV-CLI-ARG-001 | CLI 参数错误（保留：仅当需要 CLI 专有业务码时启用；当前解析期错误由 clap 直接返回 Exit 2） |
+| CV-CLI-SKL-001 | `skill` 载荷不可用：`--source` 指向的目录或搜索到的候选根不含 `SKILL.md`（Exit 3） |
+| CV-CLI-SKL-002 | `skill` 写入或 provenance 记录失败：目录创建、复制、删除、marker 落盘出错（Exit 5） |
+| CV-CLI-SKL-003 | `skill` 目标被拒：安装遇到用户自定义文件差异（JRX-TECH-015 §16.4），或卸载无 marker 可证明（Exit 1） |
+| CV-CLI-SKL-004 | `skill` 无目标：`--agent`/`--scope` 推不出任何目录，且未给 `--dir`（Exit 2） |
 
-### CLI Exit Code 契约（JRX-M5-WF-109 §15.1，发布后语义稳定）
+`skill` 是 context-free 命令（不启动 ApplicationBootstrap、不创建数据根），因此 `CV-CLI-SKL-*` 由 CLI 自身产生，不映射任何 `ApplicationError` 变体；失败信封的 `data` 为 `null`，原因写在 `error.code`/`error.message`。
 
-| Code | 名称 | 触发条件（ApplicationError 类别） |
+### CLI Exit Code 契约（`contracts/cli-contract-v1.md` §5 冻结，发布后语义稳定）
+
+下表按契约 v1 的编号列出。JRX-M5-WF-109 §15.1 早期草案曾把 3/4 命名为
+Configuration/Input、把 5–11 记为 Task 语义，`error.rs::exit` 与契约 v1 均已冻结为
+下列名称，实现基线以代码为准（`apps/classveil-cli/src/error.rs`）。
+
+| Code | 名称 | 触发条件 |
 |---|---|---|
-| 0 | Success | 命令成功，或流程完整且用户接受部分结果（JSON `status=partial`） |
-| 1 | General Error | `NotFound` / `Conflict` / `Runtime` / `OperationFailed` / `PortFailed` |
-| 2 | Invalid Arguments | `Validation`；clap 参数解析失败 |
-| 3 | Configuration Error | BootstrapError 含 `CFG` 编码（`CV-APP-CFG-*`/`CV-INF-CFG`） |
-| 4 | Input Error | `Domain`；输入路径不存在（`CV-APP-NOT-001`） |
-| 5 | Task Failed | Task 终态 Failed；`Engine`；`TimedOut` |
-| 6 | Task Cancelled | `Cancelled`；Task 终态 Cancelled |
-| 7 | Resource Limit | `ResourceLimited`；Task 终态 ResourceLimited |
-| 8 | Artifact Error | `Storage`；Artifact 导出/校验/写入失败（`CV-APP-ART-001`/`CV-APP-STO-001`） |
-| 9 | Data Integrity Error | `Repository`（持久化/完整性问题） |
-| 10 | Internal Error | `Internal`；非 CFG 类 BootstrapError |
-| 11 | Partial（require-complete） | 用户使用 `--require-complete` 且出现 Partial（§15.2 扩展） |
+| 0 | SUCCESS | 命令成功，或流程完整且用户接受部分结果（JSON `status=partial`） |
+| 1 | GENERAL_ERROR | `Conflict` / `OperationFailed` / `PortFailed` 等通用错误；`CV-CLI-SKL-003`（§16.4 冲突、卸载拒收） |
+| 2 | ARGUMENT_ERROR | `Validation`；clap 参数解析失败、非法枚举值；`CV-CLI-SKL-004` |
+| 3 | INPUT_ERROR | `Domain`；输入路径不存在（`CV-APP-NOT-001`）；`CV-CLI-SKL-001`（Skill 载荷缺失） |
+| 4 | CONFIGURATION_ERROR | BootstrapError 含 `CFG` 编码（`CV-APP-CFG-*`/`CV-INF-CFG`） |
+| 5 | STORAGE_ERROR | `Storage`；`CV-CLI-SKL-002`（目标目录/marker 写入失败）。一次性分析运行不碰存储 |
+| 6 | ANALYSIS_ERROR | Task 终态 Failed；`Engine`；`TimedOut` |
+| 7 | RESOURCE_ERROR | `ResourceLimited`；Task 终态 ResourceLimited |
+| 8 | CANCELLED | `Cancelled`；Task 真正进入 Cancelled 终态 |
+| 9 | PARTIAL_SUCCESS | 用户使用 `--require-complete` 且出现 Partial；信封照常返回真实 `data` |
+| 10 | NOT_FOUND | 对象不存在；一次性命令面无 id 查询，保留给存储型命令 |
+| 11 | INTEGRITY_ERROR | `Repository`（持久化/完整性问题） |
+| 12 | INTERNAL_ERROR | `Internal`；非 CFG 类 BootstrapError |
 
-> Exit Code 与 JSON `status` 必须一致（§15.2）：`success`↔0、`partial`↔0 或 11、`error`↔非零。
+> Exit Code 与 JSON `status` 必须一致（§15.2）：`success`↔0、`partial`↔0 或 9、`error`↔非零。
 
 ### Desktop 错误呈现（JRX-M5-WF-110 §9.1，无新增业务编码）
 

@@ -75,13 +75,14 @@ fn classveil(home: &Path, args: &[&str]) -> Run {
 }
 
 /// The first-level commands the published CLI accepts, and nothing else.
-const COMMANDS: [&str; 6] = [
+const COMMANDS: [&str; 7] = [
     "version",
     "doctor",
     "inspect",
     "decompile",
     "analyze",
     "config",
+    "skill",
 ];
 
 /// Command families that were removed with the store-backed project/input/task
@@ -176,6 +177,10 @@ fn ct002_help_works_for_every_command_family() {
         vec!["analyze", "directory"],
         vec!["config"],
         vec!["config", "show"],
+        vec!["skill"],
+        vec!["skill", "install"],
+        vec!["skill", "list"],
+        vec!["skill", "uninstall"],
     ] {
         let mut args = family.clone();
         args.push("--help");
@@ -466,6 +471,161 @@ fn ct007_decompile_leaves_no_store_behind() {
         std::fs::read_dir(&out_dir).is_ok_and(|mut entries| entries.next().is_some()),
         "the decompile export wrote no files: {}",
         list_tree(&out_dir)
+    );
+}
+
+// --- CT-008: the skill commands deliver a payload and never touch the data root ---
+
+/// The provenance file `skill install` leaves behind (JRX-TECH-015 §16.4).
+const SKILL_MARKER: &str = ".classveil-install.json";
+
+/// The published skill directory name (§16.1).
+fn skill_source() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills/classveil-java-analysis")
+}
+
+/// `status` of the first target in an envelope.
+fn first_target(output: &Run) -> Value {
+    output.data()["targets"][0].clone()
+}
+
+#[test]
+fn ct008_skill_install_list_uninstall_round_trip() {
+    let tmp = tempfile::tempdir().expect("temp");
+    // A home that no skill command may create: they answer without a composition
+    // root, so the data root stays untouched (§4.3 lightweight mode).
+    let home = tmp.path().join("unused-home");
+    let root = tmp.path().join("skills");
+    let root_text = root.to_string_lossy().into_owned();
+    let source_text = skill_source().to_string_lossy().into_owned();
+    let install = [
+        "skill",
+        "install",
+        "--dir",
+        &root_text,
+        "--source",
+        &source_text,
+    ];
+
+    // A plan writes nothing, anywhere.
+    let mut args = vec!["--output", "json"];
+    args.extend_from_slice(&install);
+    args.push("--dry-run");
+    let planned = classveil(&home, &args);
+    assert_eq!(planned.status, 0, "{}\n{}", planned.stdout, planned.stderr);
+    assert_eq!(
+        planned.json()["command"],
+        Value::String("skill.install".into())
+    );
+    assert_eq!(planned.data()["dry_run"], Value::Bool(true));
+    assert_eq!(
+        first_target(&planned)["status"],
+        Value::String("would_install".into())
+    );
+    assert!(
+        !root.exists(),
+        "--dry-run wrote a skill tree:\n{}",
+        list_tree(&root)
+    );
+
+    let mut plain = vec!["--output", "json"];
+    plain.extend_from_slice(&install);
+    let installed = classveil(&home, &plain);
+    assert_eq!(
+        installed.status, 0,
+        "{}\n{}",
+        installed.stdout, installed.stderr
+    );
+    assert_eq!(
+        first_target(&installed)["status"],
+        Value::String("installed".into())
+    );
+    let dest = root.join("classveil-java-analysis");
+    assert!(
+        dest.join("SKILL.md").is_file(),
+        "no SKILL.md: {}",
+        list_tree(&dest)
+    );
+    assert!(
+        dest.join(SKILL_MARKER).is_file(),
+        "no provenance marker, so §16.4 cannot be enforced"
+    );
+
+    // Re-running says so instead of rewriting every file.
+    let again = classveil(&home, &plain);
+    assert_eq!(
+        first_target(&again)["status"],
+        Value::String("unchanged".into()),
+        "{}",
+        again.stdout
+    );
+    assert_eq!(first_target(&again)["written"], Value::from(0));
+
+    // A file the user edited is theirs: it survives, and the run fails loudly
+    // rather than silently keeping or replacing it (§16.4).
+    std::fs::write(dest.join("SKILL.md"), "# hand-tuned\n").expect("edit");
+    let conflicted = classveil(&home, &plain);
+    assert_eq!(conflicted.status, 1, "{}", conflicted.stdout);
+    assert_eq!(
+        conflicted.json()["error"]["code"],
+        Value::String("CV-CLI-SKL-003".into())
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("SKILL.md")).expect("read"),
+        "# hand-tuned\n"
+    );
+
+    // --force is the only way over it, and it reports the override separately.
+    let mut forced = vec!["--output", "json"];
+    forced.extend_from_slice(&install);
+    forced.push("--force");
+    let replaced = classveil(&home, &forced);
+    assert_eq!(replaced.status, 0, "{}", replaced.stdout);
+    assert_eq!(
+        first_target(&replaced)["status"],
+        Value::String("updated".into())
+    );
+    assert_eq!(first_target(&replaced)["replaced"], Value::from(1));
+
+    let listed = classveil(&home, &["--output", "json", "skill", "list"]);
+    assert_eq!(listed.status, 0, "{}", listed.stdout);
+    // Every mapped agent is reported whether or not it is installed here (§16.3).
+    assert_eq!(listed.data()["agents"].as_array().map(Vec::len), Some(4));
+    assert_eq!(
+        listed.data()["skill"],
+        Value::String("classveil-java-analysis".into())
+    );
+
+    let removed = classveil(
+        &home,
+        &[
+            "--output",
+            "json",
+            "skill",
+            "uninstall",
+            "--dir",
+            &root_text,
+        ],
+    );
+    assert_eq!(removed.status, 0, "{}\n{}", removed.stdout, removed.stderr);
+    assert_eq!(
+        first_target(&removed)["status"],
+        Value::String("removed".into())
+    );
+    assert!(
+        !dest.exists(),
+        "uninstall left a tree behind:\n{}",
+        list_tree(&dest)
+    );
+
+    // An agent this build does not map is a parser error, never a guess (§16.3).
+    let unknown = classveil(&home, &["skill", "install", "--agent", "cursor"]);
+    assert_eq!(unknown.status, 2, "{}", unknown.stdout);
+    // And no skill command resolved a data root on the way past any of this.
+    assert!(
+        !home.exists(),
+        "a skill command created the data root:\n{}",
+        list_tree(&home)
     );
 }
 

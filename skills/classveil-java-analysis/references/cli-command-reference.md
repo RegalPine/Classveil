@@ -38,6 +38,7 @@ Available on every command (place before or after the subcommand):
 | `classveil inspect <PATH>` | One-shot structure summary of a class/JAR/directory. Writes nothing. |
 | `classveil decompile …` | Recover Java source, optionally exported under `-o`. |
 | `classveil analyze …` | Run the same pipeline under a named profile (quick/standard/deep). |
+| `classveil skill …` | Deliver this Skill into an agent's skill directory (install / list / uninstall). |
 
 The project / import / input / task / result / artifact / diagnostic / report /
 init families were removed together with the persisted decompilation model. A
@@ -145,6 +146,51 @@ subject is the runtime environment. `classveil init` is gone and nothing replace
 it: the boot creates no directory, database or log file, and a decompile needs no
 initialization at all.
 
+## skill
+
+Delivers *this* Skill to an agent (JRX-TECH-015 §16.3, §16.4). It is the only
+command family that writes outside the directory it was pointed at, and the only
+one that runs without the application: no data root, no database, no log file.
+
+| Command | Arguments | Notes |
+|---|---|---|
+| `skill install` | `--agent`, `--scope`, `--dir`, `--source`, `--force`, `--dry-run` | Copies the payload to `<skills root>/classveil-java-analysis` for every selected target. |
+| `skill list` | `--agent` | Reports the payload and each mapped agent's `user_dir` / `project_dir` / detected / installed state. Writes nothing. |
+| `skill uninstall` | `--agent`, `--scope`, `--dir` | Removes only files the install marker can prove this command wrote. |
+
+`--agent` is a **closed enum**: `claude`, `qoder`, `kiro`, `inagent`, `auto`
+(default, every mapped agent whose configuration directory exists). It is
+repeatable. Anything else is a parser error (exit 2) — the command never guesses a
+directory name from an unknown agent. `--scope` is `user` (default) or `project`.
+
+`--dir <SKILLS ROOT>` overrides the table for an unmapped agent and **collapses the
+selection to one target**; it names the skills root, and the command appends the
+skill directory itself.
+
+The payload is located without being told: `$CLASSVEIL_SKILL_DIR`, beside the binary
+(a release tree with `bin/` and `skills/`), the FHS data directory
+(`$prefix/share/classveil/skills`), the working directory, in that order.
+`--source <DIR>` overrides all of them. If `skill list` reports
+`data.source.found` = `false`, ask the user where the Skill lives rather than
+guessing — the message lists what was tried.
+
+`data` fields (`install` / `uninstall`):
+
+```
+skill, dry_run, source {found, path, skill_version, files, bytes} | {found: false,
+looked_in []}, targets [{agent, scope, dir, status, written, unchanged, retired,
+kept, replaced, detail}]
+```
+
+`targets[].status` is one of `installed`, `updated`, `unchanged`, `conflict`,
+`would_install`, `would_update`, `would_conflict`, `removed`, `partly_removed`,
+`absent`, `refused`, `failed`. Mixed outcomes across targets give `status:
+"partial"` and exit 1, not a failure that hides what did land.
+
+`.classveil-install.json` inside the installed directory is the provenance record
+§16.4 is enforced with; it is not part of the payload and must not be written by
+hand. See `workflows/install-skill.md`.
+
 ## Exit codes
 
 Published contract, frozen by M6-WF-04
@@ -154,11 +200,11 @@ Published contract, frozen by M6-WF-04
 | Code | Name | Trigger |
 |---|---|---|
 | 0 | Success | Command succeeded (or a partial outcome the user accepts without `--require-complete`). |
-| 1 | General Error | Conflict / OperationFailed / PortFailed. |
-| 2 | Invalid Arguments | clap parse failure; unknown enum value (profile); a removed command (`project`, `task`, `artifact`, …); the retired `--project` flag. |
-| 3 | Input Error | Domain error; input path missing (`CV-APP-NOT-001`). |
+| 1 | General Error | Conflict / OperationFailed / PortFailed; a `skill install` conflict or an `uninstall` refusal (`CV-CLI-SKL-003`). |
+| 2 | Invalid Arguments | clap parse failure; unknown enum value (profile, `--agent`); a removed command (`project`, `task`, `artifact`, …); the retired `--project` flag; a `skill` request that resolves to no target (`CV-CLI-SKL-004`). |
+| 3 | Input Error | Domain error; input path missing (`CV-APP-NOT-001`); the Skill payload not found (`CV-CLI-SKL-001`). |
 | 4 | Configuration Error | Bootstrap `CV-…-CFG…`. |
-| 5 | Storage Error | Published (frozen contract); unreachable in this build, since no command opens storage. |
+| 5 | Storage Error | Published (frozen contract). No analysis command opens storage; a `skill` target directory that cannot be written reports `CV-CLI-SKL-002`. |
 | 6 | Analysis Error | Terminal Failed; Engine; TimedOut (`--timeout`). |
 | 7 | Resource Limit | ResourceLimited. |
 | 8 | Cancelled | The run reached the terminal `Cancelled` state. |

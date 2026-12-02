@@ -84,6 +84,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Deliver the Agent Skill to an external agent's skill directory.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
 }
 
 /// `classveil analyze ...` (§4.6). Profile names are a closed enum; analysis
@@ -179,9 +184,89 @@ pub enum ConfigCommand {
     Path,
 }
 
+/// `classveil skill ...` (JRX-TECH-015 §16.3). The Skill ships with the release;
+/// this moves it into the directory an agent actually reads, so the user does not
+/// have to know that `~/.claude/skills` and `~/.qoder/skills` are different paths.
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    /// Copy the skill into an agent's skill directory.
+    Install(SkillInstallArgs),
+    /// Report the agents this build knows and what each one already holds.
+    List(SkillListArgs),
+    /// Remove a skill copy that `install` wrote here.
+    Uninstall(SkillTargetArgs),
+}
+
+/// The agents whose skill-directory layout this build maps (§16.3). It is a table
+/// of layouts confirmed on a real installation, not an inference from a name: an
+/// agent missing from it is still reachable, through `--dir <SKILLS ROOT>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Agent {
+    /// Claude Code: `~/.claude/skills`, project `.claude/skills`.
+    Claude,
+    /// Qoder: `~/.qoder/skills`, project `.qoder/skills`.
+    Qoder,
+    /// Kiro: `~/.kiro/skills`, project `.kiro/skills`.
+    Kiro,
+    /// InAgent: `~/.inagent/skills`, project `.inagent/skills`.
+    Inagent,
+    /// Every mapped agent whose configuration directory already exists.
+    Auto,
+}
+
+/// Which agent configuration the skill is written into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SkillScope {
+    /// The user's own agent directory.
+    User,
+    /// The current project's agent directory.
+    Project,
+}
+
+/// Shared target selection for `skill install` and `skill uninstall`.
+#[derive(Debug, clap::Args)]
+pub struct SkillTargetArgs {
+    /// Agent to target; repeatable. `auto` expands to every detected agent.
+    #[arg(long, short = 'a', value_enum, default_values = ["auto"])]
+    pub agent: Vec<Agent>,
+    /// Write into the user's (`user`) or the project's (`project`) agent directory.
+    #[arg(long, value_enum, default_value_t = SkillScope::User)]
+    pub scope: SkillScope,
+    /// Use this skill root instead of the agent's own directory (§16.3: the path
+    /// belongs to the agent, so an unmapped agent is named here).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+}
+
+/// `classveil skill install ...` — target selection plus where the payload comes from.
+#[derive(Debug, clap::Args)]
+pub struct SkillInstallArgs {
+    /// Where the skill goes.
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+    /// Skill directory to read; by default the one shipped beside this binary.
+    #[arg(long)]
+    pub source: Option<PathBuf>,
+    /// Replace files that differ from what this command installed, accepting that
+    /// a newer release and a user edit look identical from here (§16.4).
+    #[arg(long)]
+    pub force: bool,
+    /// Print the plan and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// `classveil skill list ...`.
+#[derive(Debug, clap::Args)]
+pub struct SkillListArgs {
+    /// Restrict the report to these agents; repeatable.
+    #[arg(long, short = 'a', value_enum, default_values = ["auto"])]
+    pub agent: Vec<Agent>,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, DecompileCommand};
+    use super::{Agent, Cli, Commands, DecompileCommand, SkillCommand, SkillScope};
 
     use clap::Parser;
 
@@ -237,6 +322,60 @@ mod tests {
                 "maybe"
             ])
             .is_err()
+        );
+    }
+
+    /// §16.3: the agent set is closed, `--agent` accumulates, and the default is
+    /// the detection path rather than a guessed single agent.
+    #[test]
+    fn skill_targets_parse_as_a_closed_agent_set() {
+        let cli = Cli::try_parse_from([
+            "classveil",
+            "skill",
+            "install",
+            "--agent",
+            "claude",
+            "--agent",
+            "qoder",
+            "--scope",
+            "project",
+            "--dir",
+            "elsewhere",
+            "--dry-run",
+        ])
+        .expect("`skill install` must parse");
+        let Commands::Skill {
+            command: SkillCommand::Install(args),
+        } = &cli.command
+        else {
+            panic!("expected `skill install`");
+        };
+        assert_eq!(args.target.agent, vec![Agent::Claude, Agent::Qoder]);
+        assert_eq!(args.target.scope, SkillScope::Project);
+        assert_eq!(
+            args.target.dir.as_deref(),
+            Some(std::path::Path::new("elsewhere"))
+        );
+        assert!(args.dry_run);
+        assert!(!args.force);
+        assert!(args.source.is_none());
+
+        let plain = Cli::try_parse_from(["classveil", "skill", "list"]).expect("`skill list`");
+        let Commands::Skill {
+            command: SkillCommand::List(list),
+        } = &plain.command
+        else {
+            panic!("expected `skill list`");
+        };
+        assert_eq!(list.agent, vec![Agent::Auto], "the default detects");
+
+        // An unmapped agent is rejected by the parser (exit 2) instead of being
+        // silently treated as `--dir .`, which would write somewhere arbitrary.
+        assert!(
+            Cli::try_parse_from(["classveil", "skill", "install", "--agent", "cursor"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["classveil", "skill", "install", "--scope", "system"]).is_err()
         );
     }
 }

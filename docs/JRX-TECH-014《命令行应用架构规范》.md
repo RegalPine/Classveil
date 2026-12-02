@@ -264,10 +264,13 @@ Command Handler 只能负责编排：
 ### 4.2 一级命令
 
 > **已实施命令面以 `docs/engineering/contracts/cli-contract-v1.md` §2 为准**（v1 一次性
-> 命令面修订，2026-11-28）。CLI 实际交付的一级命令为 `decompile`、`analyze`、`inspect`、
-> `version`、`config`、`doctor`：一次调用读入输入、恢复源码、写出结果并退出，不创建
+> 命令面修订，2026-11-28；Skill 交付面加法，2026-12-02）。CLI 实际交付的一级命令为
+> `decompile`、`analyze`、`inspect`、`version`、`config`、`doctor`、`skill`：分析类命令
+> 一次调用读入输入、恢复源码、写出结果并退出，不创建
 > project/input/task，因此下表中的 `init`、`project`、`import`、`artifact`、`task`、
-> `report` 以及 `result`、`diagnostic` 均未实现，传入即返回退出码 2。本表保留原设计以便
+> `report` 以及 `result`、`diagnostic` 均未实现，传入即返回退出码 2。`skill` 是 §4.7
+> 轻量模式的第三个分派面（与 `version` 同属 context-free），负责把 Agent Skill 载荷
+> 投递到目标 agent 自己的目录（JRX-TECH-015 §16.3/§16.4）。本表保留原设计以便
 > 追溯，不作为实现依据。
 
 V1 建议定义以下一级命令：
@@ -388,6 +391,27 @@ classveil analyze ./example.jar \
 ```
 
 分析能力选项必须映射到正式定义的 Analysis Profile，不允许任意字符串直接传递给 Engine。
+
+### 4.7 轻量分派（实现基线，2026-12-02）
+
+`main` 按命令需要多少运行时分成三条路径，判据集中在 `commands::is_context_free` 与
+`commands::needs_services`，二者互斥：
+
+| 分派 | 命令 | 建立什么 |
+|---|---|---|
+| context-free | `version`、`skill install\|list\|uninstall` | 不解析应用路径、不建装配根、不创建数据根 |
+| one-shot | `inspect`、`decompile`、`analyze` | `ApplicationBootstrap::build_oneshot`，不打开也不创建 SQLite |
+| services | `doctor`、`config` | 完整 `build`，按需完成 first-run 初始化 |
+
+放在装配根之前分派的理由是**副作用**而不是性能：`version` 只报告编译进去的信息，
+`skill` 只在用户点名的两个目录之间搬文件，为它们解析应用路径会凭空创建一个
+`~/.classveil`（JRX-TECH-010 ADR-012 的可弃数据根语义）。任何越界命令进入 dispatch 时报
+`CV-APP-OPS-001`，不静默降级。
+
+`skill` 族的语义边界由 JRX-TECH-015 §16.3/§16.4 定义（目标目录属于 agent、更新不得覆盖
+用户内容），CLI 侧的契约登记见 `docs/engineering/contracts/cli-contract-v1.md` §2 与 §5
+（`CV-CLI-SKL-001..004`）。它不新增业务面：命令不读 Engine、不写存储，因此与一次性命令
+一样接受“跑完不留对象”的同一组断言。
 
 ---
 

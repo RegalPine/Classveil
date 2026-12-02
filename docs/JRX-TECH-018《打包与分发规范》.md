@@ -361,6 +361,27 @@ Desktop 产品名称：
 
 具体格式根据平台发布和维护成本确定。
 
+### 6.2.1 合并安装包（实现基线，2026-12-02）
+
+`scripts/package.py` 每次发布只产出**一个**原生安装包，同时携带 CLI、Desktop 与
+Skill 载荷，制品名为 `classveil-<platform>.msi` / `classveil-<platform>.deb`：
+
+- 不再为 CLI 与 Desktop 各出一个安装包。Windows Installer 按**组件**引用计数文件，
+  两个产品把同一个 `classveil.exe` 放进同一目录时，卸载其中一个会让另一半留在磁盘上；
+  单产品单包从根上消除这一状态。
+- 安装布局：程序进 `<安装目录>/bin`，Skill 载荷进与其同级的 `<安装目录>/skills`
+  （Linux 走文件系统层次：`/usr/bin` 与 `/usr/share/classveil/skills`）。这一 sibling
+  布局正是 `classveil skill` 无需任何配置就能定位载荷所依赖的条件（TECH-015 §16.3）。
+- 安装包只把 `bin` 加进 PATH（MSI 用 Environment 表，卸载时自动撤销），**不**写任何
+  agent 目录：Skill 与 agent 目录的关系由 `classveil skill install --agent <name>`
+  建立，因为目录布局属于 agent（§7.4）。
+- 便携归档（§5.2/§6.6 的 zip/tar.gz）继续独立发布，与合并安装包并行。
+- Release Manifest 里 CLI/Desktop 两个组件行的 `installer` 字段记录的是这个合并包的
+  状态；包本身另占一个 `classveil` 组件行，`carries` 列出它装了什么。
+- 未覆盖项如实记录：`.dmg`/`.AppImage` 在本仓库没有可用工具链时记 `pending`；
+  MSI 数据库含随机 revision GUID，字节不可复现（§4.1 例外）；合并包是新的产品标识，
+  不会自动升级此前按组件发布的 MSI，需先卸载旧产品。
+
 ### 6.3 Windows
 
 要求：
@@ -457,6 +478,12 @@ Agent 环境必须：
 2. 具备执行本地 CLI 的能力。
 3. 获得用户授权的文件访问权限。
 4. 能够处理 CLI 的结构化输出。
+
+Skill 交付到 agent 目录由 CLI 完成，不由安装包完成（TECH-015 §16.3）：合并安装包只
+保证载荷与程序同包（§6.2.1），`classveil skill install --agent <name>` 才决定它在
+某个 agent 里的位置，`--dir <SKILLS ROOT>` 覆盖未登记的 agent，`--scope project`
+写入项目级 agent 目录。安装写 provenance marker，因此更新能区分“我们发布的旧版”与
+“用户改过的文件”，后者默认保留（TECH-015 §16.4）。
 
 ### 7.5 Skill 与 CLI 版本
 
@@ -671,10 +698,12 @@ flowchart TD
 
 ```text
 release/
-├── classveil-desktop-windows-x64.msi
+├── classveil-windows-x64.msi            # 合并安装包：CLI + Desktop + Skill（§6.2.1）
+├── classveil-linux-x64.deb
 ├── classveil-desktop-macos-aarch64.dmg
 ├── classveil-desktop-linux-x64.AppImage
 ├── classveil-cli-windows-x64.zip
+├── classveil-desktop-windows-x64.zip
 ├── classveil-cli-macos-aarch64.tar.gz
 ├── classveil-cli-linux-x64.tar.gz
 ├── classveil-java-analysis.zip
@@ -685,6 +714,9 @@ release/
 ```
 
 具体文件名必须与实际构建目标一致。
+
+> 修订（2026-12-02）：Windows/Linux 的原生安装包由 `classveil-desktop-<platform>.msi`
+> 更名为合并包 `classveil-<platform>.<msi|deb>`（§6.2.1），便携归档名不变。
 
 ### 12.4 签名要求
 
@@ -1065,6 +1097,8 @@ flowchart TD
 - [ ] Linux 分发包生成。
 - [ ] 各平台启动验证通过。
 - [ ] 用户数据与应用安装目录分离。
+- [ ] 每次发布只出一个合并安装包，CLI/Desktop/Skill 同包（§6.2.1）。
+- [ ] 安装包解包后的布局可被 `classveil skill list` 直接识别（无需环境变量）。
 
 ### Skill
 
@@ -1072,6 +1106,8 @@ flowchart TD
 - [ ] Skill 独立分发。
 - [ ] Skill 与 CLI 版本兼容关系明确。
 - [ ] 示例工作流验证通过。
+- [ ] `classveil skill install --agent <name>` 覆盖已登记 agent，未登记 agent 由 `--dir` 可达（§7.4）。
+- [ ] 安装记录 provenance marker，用户改过的文件不被静默覆盖，卸载只删可证明的文件。
 
 ### 数据与升级
 

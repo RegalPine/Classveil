@@ -46,6 +46,7 @@ be registered and nothing has to be persisted first.
 | Read diagnostics of a run | the `data.diagnostics` of that run |
 | Export recovered source | `-o <DIR>` on the decompile command |
 | Inspect configuration | `classveil config …` |
+| Install this Skill into an agent | `classveil skill install --agent <NAME>` |
 
 The Skill only uses commands that exist in the installed CLI. Never invent a
 business command. Full parameter list: [references/cli-command-reference.md](references/cli-command-reference.md).
@@ -101,6 +102,7 @@ mode to the request; see [references/workflow-guide.md](references/workflow-guid
 | Read / explain results | [workflows/analyze-results.md](workflows/analyze-results.md) |
 | Troubleshoot a failed or partial run | [workflows/inspect-diagnostics.md](workflows/inspect-diagnostics.md) |
 | Export source to a package tree | [workflows/export-artifacts.md](workflows/export-artifacts.md) |
+| Put the Skill in an agent's directory | [workflows/install-skill.md](workflows/install-skill.md) |
 
 ## CLI Invocation Rules
 
